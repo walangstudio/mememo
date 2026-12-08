@@ -421,6 +421,7 @@ def test_start_command_and_lock_throttle(monkeypatch, home):
     cmd, kw = started[0]
     assert cmd[:3] == ["py", "-I", "-c"] and "vectors.main()" in cmd[3] and os.path.isdir(cmd[4])
     assert kw["cwd"] == str(home)  # never the project folder: Windows could not delete or rename it meanwhile
+    assert kw["env"]["OPENBLAS_NUM_THREADS"] == "1"
     assert kw["env"]["MEMEMO_HOME"] == str(home) and kw["stdout"] == vectors.subprocess.DEVNULL
     if os.name == "nt":
         assert kw["creationflags"] & vectors._NO_WINDOW
@@ -697,3 +698,17 @@ def test_off_survives_the_process_removing_its_own_run_file(monkeypatch):
     monkeypatch.setattr(os, "remove", deny)
     vectors.cmd(type("A", (), {"action": "off"}))
     assert vectors.config() is None
+
+
+@pytest.mark.parametrize("keep", [0, 8192])
+def test_rebuild_repairs_a_damaged_index(keep):
+    note("rel", SHIP).close()
+    with open(index.db_path(), "rb") as f:
+        good = f.read(keep)
+    for suffix in ("-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(index.db_path() + suffix)
+    with open(index.db_path(), "wb") as f:
+        f.write(good + b"not a database " * 4000)
+    assert index.reindex() == 1
+    assert ids(search.search(index.connect(), "ship tagging main")) == [SHIP]

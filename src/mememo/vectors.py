@@ -180,7 +180,8 @@ def start():
     code = _boot() + "from mememo import vectors; vectors.main()"
     home = os.path.abspath(store.home())
     kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    kw["env"] = {**os.environ, "MEMEMO_HOME": home}
+    # numpy's OpenBLAS reserves memory per core (646 MB here, 74 MB with one thread); one query needs no more
+    kw["env"] = {**os.environ, "MEMEMO_HOME": home, "OPENBLAS_NUM_THREADS": "1"}
     kw["cwd"] = home  # not the project: Windows cannot delete or rename a folder a process sits in
     if os.name == "nt":
         flags = _NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -421,6 +422,7 @@ def load_encoder(model_dir, threads=2):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = threads
     opts.log_severity_level = 3
+    opts.enable_cpu_mem_arena = False  # the arena keeps the memory of the longest note ever embedded
     sess = ort.InferenceSession(
         os.path.join(model_dir, "model_quantized.onnx"), opts, providers=["CPUExecutionProvider"]
     )
