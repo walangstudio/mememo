@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import __version__, index, live, search, store
+from . import __version__, binding, index, live, notes, search, store
 
 
 def _lane(arg):
@@ -134,6 +134,19 @@ def cmd_live(a):
     print(live.block(pick[0], max_age=0))
 
 
+def cmd_notes(a):
+    con = index.connect()
+    index.sweep(con)
+    found = notes.collect(con, a.repo)
+    if a.json:
+        print(json.dumps(found, ensure_ascii=False, indent=2))
+        return
+    if not found:
+        print(f"no live notes about {a.repo}")
+    for n in found:
+        print(f"[{n['ref']} {n['type']} {n['date'] or 'undated'} | {n['path']}] {n['claim']}")
+
+
 def cmd_show(a):
     con = index.connect()
     index.sweep(con)
@@ -206,12 +219,12 @@ def cmd_restore(a):
     index.sweep()
 
 
-def hook_command():
-    return search.cli_command().replace(search.base_python(), search.base_python(windowed=True), 1)
+def hook_command(home=None):
+    return search.cli_command(home).replace(search.base_python(), search.base_python(windowed=True), 1)
 
 
-def hooks_config():
-    cmd = hook_command()
+def hooks_config(home=None):
+    cmd = hook_command(home)
     h = lambda **kw: [{**kw, "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]  # noqa: E731
     stop = [{"hooks": [{"type": "command", "command": cmd, "timeout": 60, "async": True}]}]
     return {"SessionStart": h(matcher="startup|clear|compact"), "UserPromptSubmit": h(), "Stop": stop}
@@ -219,13 +232,17 @@ def hooks_config():
 
 def cmd_install(a):
     path = os.path.expanduser(a.settings)
+    try:
+        home = binding.check(binding.clean(a.home)) if a.home else None
+    except ValueError as e:
+        sys.exit(f"mememo: {e}")
     cfg = {}
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
         shutil.copy2(path, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}")
     hooks = cfg.setdefault("hooks", {})
-    for event, entries in hooks_config().items():
+    for event, entries in hooks_config(home).items():
         kept = [
             e
             for e in hooks.get(event, [])
@@ -239,7 +256,11 @@ def cmd_install(a):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
-    print(f"installed mememo hooks into {path}" + ("" if a.keep_auto_memory else " (autoMemoryEnabled=false)"))
+    print(
+        f"installed mememo hooks into {path}"
+        + (f" bound to {home}" if home else "")
+        + ("" if a.keep_auto_memory else " (autoMemoryEnabled=false)")
+    )
 
 
 def main(argv=None):
@@ -269,6 +290,10 @@ def main(argv=None):
     s = sub.add_parser("live", help="ask a repo's remote for its branches and tags now")
     s.add_argument("repo", nargs="?", help="name or owner/name of a checkout mememo has seen; default: this folder")
     s.set_defaults(fn=cmd_live)
+    s = sub.add_parser("notes", help="list every live note about a repo or lane")
+    s.add_argument("repo", help="repo name, owner/name or lane")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_notes)
     s = sub.add_parser("show", help="print a card (m-...) or memory file path")
     s.add_argument("ref")
     s.set_defaults(fn=cmd_show)
@@ -286,6 +311,9 @@ def main(argv=None):
     s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("install", help="add hooks to a Claude Code settings file")
     s.add_argument("--settings", default="~/.claude/settings.json")
+    s.add_argument(
+        "--home", help="memory folder these hooks use, e.g. for one project; default: MEMEMO_HOME or ~/.mememo"
+    )
     s.add_argument("--keep-auto-memory", action="store_true")
     s.set_defaults(fn=cmd_install)
     for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to cp1252
