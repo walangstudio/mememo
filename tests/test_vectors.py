@@ -1,0 +1,482 @@
+import contextlib
+import hashlib
+import json
+import math
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import zlib
+
+import pytest
+
+SRC = os.path.join(os.path.dirname(__file__), "..", "src")
+sys.path.insert(0, SRC)
+
+from mememo import index, search, store, vectors  # noqa: E402
+
+SAME = {"ship": "release", "shipping": "release", "deploy": "release", "bug": "defect", "glitch": "defect"}
+FILLER = set("how do we to the a by of is it what did".split())
+
+
+def embed(text, query=False):
+    v = [0.0] * 64
+    for w in re.findall("[a-z]+", text.lower()):
+        w = SAME.get(w, w)
+        if w not in FILLER:
+            v[zlib.crc32(w.encode()) % 64] += 1
+    n = math.sqrt(sum(x * x for x in v)) or 1
+    return [x / n for x in v]
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMEMO_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(vectors, "start", lambda: calls.append("start"))
+    calls.clear()
+    return tmp_path / "home"
+
+
+calls = []
+
+
+def note(topic, claim, lane="global", supersedes=None):
+    store.add_card(lane, topic, "project", claim, "", supersedes)
+    con = index.connect()
+    index.sweep(con)
+    return con
+
+
+def prose(name, text):
+    p = os.path.join(store.mem_root(), "global", f"{name}.md")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(f"---\ndescription: {name}\n---\n{text}\n")
+    con = index.connect()
+    index.sweep(con)
+    return con
+
+
+def turn_on():
+    vectors._write_private(vectors._path("vectors.json"), json.dumps({"python": "py", "model": "m"}))
+
+
+def ready(n, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            r = vectors._call({"q": ""})
+            if r["have"] == n and r["todo"] == 0:
+                return
+        except Exception:
+            pass
+        time.sleep(0.02)
+    raise AssertionError("server did not finish embedding")
+
+
+@contextlib.contextmanager
+def server(**kw):
+    s = vectors.Server(embed, poll=0.05, **kw)
+    t = threading.Thread(target=s.run, daemon=True)
+    t.start()
+    end = time.time() + 5
+    while not os.path.exists(vectors._path("vectors.run")) and time.time() < end:
+        time.sleep(0.01)
+    try:
+        yield s
+    finally:
+        s.reason = s.reason or "stop"
+        t.join(5)
+
+
+def ids(hits):
+    return [h["claim"] for h in hits]
+
+
+SHIP = "We ship by tagging main."
+
+
+def test_finds_a_note_asked_with_other_words():
+    con = note("rel", SHIP)
+    assert search.search(con, "how to release") == []
+    turn_on()
+    with server():
+        ready(1)
+        assert ids(search.search(con, "how to release")) == [SHIP]
+
+
+def test_off_means_exactly_today(monkeypatch):
+    con = note("rel", SHIP)
+    monkeypatch.setattr(vectors, "ask", lambda q: pytest.fail("asked while off"))
+    assert search.search(con, "how to release") == []
+    assert ids(search.search(con, "tagging main")) == [SHIP]
+
+
+def test_state_questions_keep_their_path_and_old_search_skips_vectors(monkeypatch):
+    con = note("rocket", "Rocket is at version 3 and shipped.")
+    monkeypatch.setattr(vectors, "lookup", lambda q: pytest.fail("asked"))
+    want = ids(search.search(con, "what is the latest version of rocket", semantic=False))
+    assert want and ids(search.search(con, "what is the latest version of rocket")) == want
+    search.search(con, "how to release", include_old=True)
+    search.search(con, "how to release", semantic=False)
+
+
+def test_a_state_question_with_no_answer_of_its_own_may_use_meaning(monkeypatch):
+    con = note("rel", SHIP)
+    sha = sha_of(con, SHIP)
+    q = "what is the current way we release"
+    assert search.search(con, q) == []
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha, 0.8)])
+    assert ids(search.search(con, q)) == [SHIP]
+
+
+def blend(con, monkeypatch, q, vec, lane=None):
+    monkeypatch.setattr(vectors, "lookup", lambda _q: vec)
+    return search.search(con, q, lane)
+
+
+def sha_of(con, claim):
+    return con.execute("select sha from chunks where claim=?", (claim,)).fetchone()[0]
+
+
+ZEBRA = "The zebra cache is flushed nightly by cron."
+ACME = "Unrelated trivia about the acme rocket launch."
+
+
+def test_keep_rule_cosine_or_most_of_the_words(monkeypatch):
+    note("a", ZEBRA)
+    con = note("b", ACME)
+    a, b = sha_of(con, ZEBRA), sha_of(con, ACME)
+    assert ids(blend(con, monkeypatch, "zebra cache cron nightly", [(b, 0.3)])) == [ZEBRA]  # all words, no vector
+    assert ids(blend(con, monkeypatch, "something else entirely", [(b, 0.5), (a, 0.3)])) == [ACME]
+    assert blend(con, monkeypatch, "something else entirely", [(b, 0.41)]) == []
+    assert ids(blend(con, monkeypatch, "zebra cache jam", [(b, 0.1)])) == []  # 2 of 3 words is not enough
+
+
+def test_score_is_cosine_plus_a_small_keyword_term(monkeypatch):
+    note("a", "Alpha rocket gets tagged weekly.")
+    con = note("b", "Beta rocket gets tagged weekly.")
+    a, b = sha_of(con, "Alpha rocket gets tagged weekly."), sha_of(con, "Beta rocket gets tagged weekly.")
+    assert ids(blend(con, monkeypatch, "alpha rocket tagged", [(a, 0.6), (b, 0.6)]))[0].startswith("Alpha")
+    assert ids(blend(con, monkeypatch, "alpha rocket tagged", [(a, 0.5), (b, 0.7)]))[0].startswith("Beta")
+
+
+def test_lane_boost_does_not_bury_a_much_better_match(monkeypatch):
+    mine, other = "Zebra deploy goes through the blue pipeline.", "Zebra deploy runs from the green pipeline."
+    note("a", mine, lane="dirs/mine")
+    con = note("b", other, lane="dirs/other")
+    a, b = sha_of(con, mine), sha_of(con, other)
+    assert ids(blend(con, monkeypatch, "zebra deploy", [(a, 0.5), (b, 0.52)], "dirs/mine"))[0] == mine
+    assert ids(blend(con, monkeypatch, "zebra deploy", [(a, 0.45), (b, 0.7)], "dirs/mine"))[0] == other
+
+
+def test_at_most_two_chunks_per_file_and_k(monkeypatch):
+    con = prose("many", "\n\n".join(f"Section {i} about rocket tagging number {i}. " * 40 for i in range(6)))
+    shas = [r[0] for r in con.execute("select sha from chunks")]
+    assert len(shas) > 2
+    assert len(blend(con, monkeypatch, "rocket tagging", [(s, 0.8) for s in shas])) == 2
+
+
+def test_superseded_and_deleted_never_come_back_through_vectors(monkeypatch):
+    cid, _ = store.add_card("global", "rel", "project", SHIP, "")
+    con = index.connect()
+    index.sweep(con)
+    old = sha_of(con, SHIP)
+    assert ids(blend(con, monkeypatch, "how to release", [(old, 0.9)])) == [SHIP]
+    note("rel2", "Releases now go through the pipeline.", supersedes=cid)
+    assert old not in [h["id"] for h in blend(con, monkeypatch, "how to release", [(old, 0.9)])]
+    con = prose("x", "Cows eat grass.")
+    gone = con.execute("select sha from chunks where body like 'Cows%'").fetchone()[0]
+    os.remove(os.path.join(store.mem_root(), "global", "x.md"))
+    index.sweep(con)
+    assert gone not in [h["id"] for h in blend(con, monkeypatch, "how to release", [(gone, 0.9)])]
+
+
+def test_server_follows_the_index():
+    con = note("rel", SHIP)
+    turn_on()
+    with server():
+        ready(1)
+        note("bug", "The login glitch came from an expired cookie.")
+        ready(2)
+        assert ids(search.search(con, "what was the login defect")) == ["The login glitch came from an expired cookie."]
+        os.remove(os.path.join(store.mem_root(), "global", "bug.md"))
+        index.sweep(con)
+        ready(1)
+        assert search.search(con, "what was the login defect") == []
+
+
+def test_vectors_survive_a_restart_without_embedding_again():
+    note("rel", SHIP)
+    with server():
+        ready(1)
+    seen = []
+    s = vectors.Server(lambda *a: seen.append(a) or embed(*a), poll=0.05)
+    t = threading.Thread(target=s.run, daemon=True)
+    t.start()
+    time.sleep(0.3)
+    ready(1)
+    s.reason = "stop"
+    t.join(5)
+    assert not [a for a in seen if not a[1]]
+
+
+def raw(frame, token=None):
+    info = json.load(open(vectors._path("vectors.run")))
+    with socket.create_connection(("127.0.0.1", info["port"]), timeout=2) as s:
+        s.sendall(frame if isinstance(frame, bytes) else vectors._frame(token or info["token"], frame))
+        s.settimeout(1)
+        try:
+            return s.recv(65536)
+        except OSError:
+            return b""
+
+
+def test_a_request_with_the_wrong_token_gets_no_answer():
+    note("rel", SHIP)
+    with server():
+        ready(1)
+        assert raw({"v": vectors.__version__, "n": "1", "q": "release"}, token="nope") == b""
+        assert raw(b"hello\n") == b""
+        assert raw(b'{"q":"x"}\n') == b""
+        assert raw({"v": vectors.__version__, "n": "1", "q": "release"}) != b""
+
+
+def test_run_file_is_private(home):
+    note("rel", SHIP)
+    with server():
+        mode = os.stat(vectors._path("vectors.run")).st_mode & 0o777
+        if os.name != "nt":
+            assert mode == 0o600
+
+
+def test_second_process_for_the_same_home_does_not_run():
+    note("rel", SHIP)
+    with server():
+        assert vectors.Server(embed, poll=0.05).run() == "running"
+
+
+def test_stale_lock_is_recovered_and_a_fresh_one_respected():
+    lock = vectors._path("vectors.lock")
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    open(lock, "w").close()
+    assert vectors._claim(lock) is False
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    assert vectors._claim(lock) is True
+    os.remove(lock)
+
+
+def test_a_server_from_another_version_is_told_to_leave():
+    note("rel", SHIP)
+    s = vectors.Server(embed, version="0.0.1", poll=0.05)
+    t = threading.Thread(target=s.run, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    turn_on()
+    assert vectors.lookup("how to release") is None
+    t.join(5)
+    assert s.reason == "version" and not os.path.exists(vectors._path("vectors.run"))
+
+
+def test_idle_server_exits_and_cleans_up():
+    s = vectors.Server(embed, idle=0.2, poll=0.05)
+    assert s.run() == "idle"
+    assert not os.path.exists(vectors._path("vectors.run"))
+
+
+def test_off_stops_the_process(capsys):
+    note("rel", SHIP)
+    turn_on()
+    with server() as s:
+        vectors.cmd(type("A", (), {"action": "off"}))
+        time.sleep(0.2)
+        assert s.reason == "stop"
+    assert vectors.config() is None
+
+
+class Stranger(threading.Thread):
+    """Something that is not our server answering on the port from the run file."""
+
+    def __init__(self, behave):
+        super().__init__(daemon=True)
+        self.srv = socket.create_server(("127.0.0.1", 0))
+        self.behave, self.token = behave, "t" * 32
+        vectors._write_private(
+            vectors._path("vectors.run"), json.dumps({"port": self.srv.getsockname()[1], "token": self.token})
+        )
+        self.start()
+
+    def run(self):
+        for _ in range(4):
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            with c:
+                c.settimeout(2)
+                try:
+                    line = c.recv(65536)
+                    self.behave(c, line, self.token)
+                except OSError:
+                    pass
+
+    def close(self):
+        self.srv.close()
+
+
+def signed(obj):
+    return lambda c, line, token: c.sendall(vectors._frame(token, obj(line)))
+
+
+def reply(line, **kw):
+    return {"n": json.loads(line.split(b" ", 1)[1])["n"], **kw}
+
+
+BEHAVIOURS = {
+    "garbage": lambda c, line, token: c.sendall(b"<html>hello</html>\n"),
+    "silent": lambda c, line, token: time.sleep(1.5),
+    "dies": lambda c, line, token: None,
+    "wrong key": lambda c, line, token: c.sendall(vectors._frame("other", reply(line, r=[["a" * 64, 0.9]]))),
+    "replayed": lambda c, line, token: c.sendall(vectors._frame(token, {"n": "old", "r": [["a" * 64, 0.9]]})),
+    "bad shape": signed(lambda line: reply(line, r="oops")),
+    "bad hit": signed(lambda line: reply(line, r=[["not a sha", 0.9]])),
+    "bad score": signed(lambda line: reply(line, r=[["a" * 64, 7]])),
+    "no result": signed(lambda line: reply(line)),
+}
+
+
+@pytest.mark.parametrize("name", BEHAVIOURS)
+def test_a_bad_server_still_gets_keyword_results(name):
+    con = note("rel", SHIP)
+    turn_on()
+    s = Stranger(BEHAVIOURS[name])
+    try:
+        t = time.perf_counter()
+        assert ids(search.search(con, "tagging main")) == [SHIP]
+        assert time.perf_counter() - t < vectors.BUDGET + 0.5
+    finally:
+        s.close()
+
+
+def test_a_dead_port_or_missing_file_starts_the_process_and_still_answers():
+    con = note("rel", SHIP)
+    turn_on()
+    assert ids(search.search(con, "tagging main")) == [SHIP]
+    assert calls == ["start"]
+    s = socket.create_server(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    vectors._write_private(vectors._path("vectors.run"), json.dumps({"port": port, "token": "x"}))
+    assert ids(search.search(con, "tagging main")) == [SHIP]
+    assert calls == ["start", "start"]
+
+
+def test_a_slow_or_outdated_server_is_not_replaced():
+    con = note("rel", SHIP)
+    turn_on()
+    s = Stranger(BEHAVIOURS["silent"])
+    try:
+        search.search(con, "tagging main")
+    finally:
+        s.close()
+    assert calls == []
+
+
+def test_start_command_and_lock_throttle(monkeypatch, home):
+    monkeypatch.undo()
+    monkeypatch.setenv("MEMEMO_HOME", str(home))
+    started = []
+    monkeypatch.setattr(vectors.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
+    assert vectors.start() is False  # not turned on
+    turn_on()
+    assert vectors.start() is True
+    cmd, kw = started[0]
+    assert cmd[:3] == ["py", "-I", "-c"] and "vectors.main()" in cmd[3] and os.path.isdir(cmd[4])
+    assert kw["env"]["MEMEMO_HOME"] == str(home) and kw["stdout"] == vectors.subprocess.DEVNULL
+    if os.name == "nt":
+        assert kw["creationflags"] & vectors._NO_WINDOW
+    open(vectors._path("vectors.lock"), "w").close()
+    assert vectors.start() is False and len(started) == 1
+
+
+def test_hook_prompt_without_a_server_answers_from_keywords(home):
+    note("rel", SHIP)
+    turn_on()
+    import subprocess
+
+    hook = os.path.join(SRC, "mememo", "hook.py")
+    payload = {"hook_event_name": "UserPromptSubmit", "prompt": "tagging main", "cwd": os.getcwd(), "session_id": "s"}
+    r = subprocess.run(
+        [sys.executable, "-I", "-S", hook],
+        input=json.dumps(payload).encode(),
+        capture_output=True,
+        env={**os.environ, "MEMEMO_HOME": str(home)},
+    )
+    assert r.returncode == 0 and SHIP in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+# ---- installing the model ----
+
+
+def fake_files(tmp_path, monkeypatch, layout="flat"):
+    src = tmp_path / "src"
+    table = {}
+    for name, (_, remote) in vectors.FILES.items():
+        data = name.encode() * 10
+        p = src / (name if layout == "flat" else remote)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        table[name] = (hashlib.sha256(data).hexdigest(), remote)
+    monkeypatch.setattr(vectors, "FILES", table)
+    return src
+
+
+@pytest.mark.parametrize("layout", ["flat", "hub"])
+def test_model_is_copied_verified_and_reused(tmp_path, monkeypatch, layout):
+    src = fake_files(tmp_path, monkeypatch, layout)
+    dest = tmp_path / "models"
+    vectors._get_model(str(dest), str(src))
+    assert sorted(os.listdir(dest)) == sorted(vectors.FILES)
+    stamp = os.stat(dest / "tokenizer.json").st_mtime_ns
+    vectors._get_model(str(dest), str(tmp_path / "nowhere"))
+    assert os.stat(dest / "tokenizer.json").st_mtime_ns == stamp
+
+
+def test_a_file_with_the_wrong_hash_is_not_installed(tmp_path, monkeypatch):
+    src = fake_files(tmp_path, monkeypatch)
+    (src / "tokenizer.json").write_bytes(b"tampered")
+    dest = tmp_path / "models"
+    with pytest.raises(SystemExit, match="SHA-256"):
+        vectors._get_model(str(dest), str(src))
+    assert "tokenizer.json" not in os.listdir(dest) and not [n for n in os.listdir(dest) if n.endswith(".part")]
+
+
+def test_pinned_download_is_https_and_hashes_are_sha256():
+    assert vectors.REPO.startswith("https://") and re.search(r"/resolve/[0-9a-f]{40}/$", vectors.REPO)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", h) for h, _ in vectors.FILES.values())
+
+
+def test_on_without_the_packages_says_how_to_install(monkeypatch):
+    monkeypatch.setattr(vectors, "_find_python", lambda explicit=None: None)
+    a = type("A", (), {"action": "on", "python": None, "models": None, "source": None})
+    with pytest.raises(SystemExit, match=r"mememo\[vectors\]"):
+        vectors.cmd(a)
+    assert vectors.config() is None
+
+
+def test_on_records_the_interpreter_and_status_reports(tmp_path, monkeypatch, capsys):
+    src = fake_files(tmp_path, monkeypatch)
+    monkeypatch.setattr(vectors, "_find_python", lambda explicit=None: "/venv/python")
+    a = type("A", (), {"action": "on", "python": None, "models": str(tmp_path / "m"), "source": str(src)})
+    vectors.cmd(a)
+    cfg = vectors.config()
+    assert cfg["python"] == "/venv/python" and cfg["model"].startswith(str(tmp_path / "m"))
+    assert calls == ["start"]
+    vectors.cmd(type("A", (), {"action": "status"}))
+    assert "not running" in capsys.readouterr().out
+    vectors.cmd(type("A", (), {"action": "off"}))
+    vectors.cmd(type("A", (), {"action": "status"}))
+    assert capsys.readouterr().out.strip().endswith("vectors: off")
