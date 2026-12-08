@@ -3,6 +3,7 @@
 import datetime
 import os
 import re
+import sqlite3
 import sys
 
 from . import store, vectors
@@ -118,11 +119,29 @@ def _blend(con, rows, ts, vec, lane, k, skip, where):
             r + (0.0,) for r in con.execute(f"select {_COLS} from chunks c where c.sha in ({marks}) {where}", extra)
         ]
     best = max((r[10] for r in rows), default=0) or 1.0
-    low = min(cos.values(), default=0.0)  # a note without a vector yet is as close as the weakest hit
+    low = min(cos.values(), default=0.0)  # a note with a vector, but outside the best 50, is no closer than the 50th
+    rest = [r[0] for r in rows if r[0] not in cos]
+    try:
+        marks = ",".join("?" * len(rest))
+        embedded = {
+            s
+            for (s,) in con.execute(
+                f"select sha from embeddings where model=? and sha in ({marks})", [vectors.MODEL, *rest]
+            )
+        }
+    except sqlite3.Error:
+        embedded = set()
     hits = []
     for r in rows:
         c = cos.get(r[0])
-        if r[4] and r[4] == skip or (c is None or c < COS_MIN) and _matched(ts, r[6] + " " + r[7]) < COVER * len(ts):
+        if r[4] and r[4] == skip:
+            continue
+        if c is None and r[0] not in embedded:  # not embedded yet: today's keyword rule, so recall never drops
+            matched = _matched(ts, r[6] + " " + r[7])
+            if not _relevant(matched, len(ts), r[10]):
+                continue
+            c = COS_MIN  # ranks as if on the keep line: higher buried vector matches in the half-built measurement
+        elif (c is None or c < COS_MIN) and _matched(ts, r[6] + " " + r[7]) < COVER * len(ts):
             continue
         score = (low if c is None else c) + KW_WEIGHT * r[10] / best
         hits.append({**dict(zip(_KEYS, r)), "score": _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)})

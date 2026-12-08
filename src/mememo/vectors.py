@@ -23,6 +23,7 @@ FILES = {  # local name: (sha256, path in the repo)
         "onnx/model_quantized.onnx_data",
     ),
 }
+INSTALL = 'uv tool install --force "mememo[vectors] @ git+https://github.com/walangstudio/mememo"'
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 BUDGET = 0.25  # seconds the hook may spend on the whole lookup
 STARTUP_GRACE = 30  # a lock younger than this is a server still loading (or one that just crashed: retry later)
@@ -160,15 +161,27 @@ def _fresh(path):
         return False
 
 
+def _boot():
+    """Import the hook's own mememo by file, so an older copy in the interpreter wins nothing and no folder that
+    holds numpy or onnxruntime is put in front of the interpreter's own."""
+    return (
+        "import sys, importlib.util as u; p = sys.argv[1]; "
+        "s = u.spec_from_file_location('mememo', p + '/__init__.py', submodule_search_locations=[p]); "
+        "m = u.module_from_spec(s); sys.modules['mememo'] = m; s.loader.exec_module(m); "
+    )
+
+
 def start():
     """Launch the background process detached and without waiting. The process itself refuses to run twice."""
     cfg = config()
     if not cfg or _fresh(_path("vectors.lock")):
         return False
-    src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    code = "import sys;sys.path.append(sys.argv[1]);from mememo import vectors;vectors.main()"
+    pkg = os.path.dirname(os.path.abspath(__file__))
+    code = _boot() + "from mememo import vectors; vectors.main()"
+    home = os.path.abspath(store.home())
     kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    kw["env"] = {**os.environ, "MEMEMO_HOME": store.home()}
+    kw["env"] = {**os.environ, "MEMEMO_HOME": home}
+    kw["cwd"] = home  # not the project: Windows cannot delete or rename a folder a process sits in
     if os.name == "nt":
         flags = _NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)  # leave the agent's job object if it allows
@@ -178,7 +191,7 @@ def start():
         attempts = [0]
     for flags in attempts:
         try:
-            subprocess.Popen([cfg["python"], "-I", "-c", code, src], creationflags=flags, **kw)
+            subprocess.Popen([cfg["python"], "-I", "-c", code, pkg], creationflags=flags, **kw)
             return True
         except OSError as e:
             _log(f"start failed: {e}")
@@ -231,12 +244,20 @@ def _dots(mat, q):
     return (mat @ q).tolist()
 
 
+def _unlock(lock):
+    try:
+        os.remove(lock)
+    except OSError:
+        pass
+
+
 class Server:
-    def __init__(self, encode, version=__version__, idle=IDLE, poll=1.0):
-        """encode(text, query) -> normalized floats. Injectable so tests need no model."""
+    def __init__(self, encode, version=__version__, idle=IDLE, poll=1.0, watch=False):
+        """encode(text, query) -> normalized floats. Injectable so tests need no model. watch: leave once
+        vectors.json is gone (`mememo vectors off`)."""
         import threading
 
-        self.encode, self.version, self.idle, self.poll = encode, version, idle, poll
+        self.encode, self.version, self.idle, self.poll, self.watch = encode, version, idle, poll, watch
         self.lock, self.changed = threading.Lock(), threading.Event()
         self.vecs, self.todo, self.sig, self.cache, self.reason = {}, 0, None, None, None
 
@@ -291,13 +312,15 @@ class Server:
 
     def _worker(self):
         while not self.reason:
-            self.changed.wait(self.poll)
+            if not self.changed.wait(self.poll):
+                continue
             self.changed.clear()
             try:
                 self.sync()
-            except Exception as e:  # a locked or half-built index: try again on the next change or tick
+            except Exception as e:  # a locked or half-built index: try again shortly
                 _log(f"sync failed: {type(e).__name__}: {e}")
                 time.sleep(self.poll)
+                self.changed.set()
 
     def rank(self, query):
         q = array("f", self.encode(query, True)).tolist()
@@ -310,10 +333,9 @@ class Server:
         return [[shas[i], round(scores[i], 5)] for i in best]
 
     def _handle(self, conn, token):
-        conn.settimeout(2)
         try:
-            req = _unframe(token, _readline(conn, time.monotonic() + 2, 1 << 16))
-        except (ValueError, OSError):
+            req = _unframe(token, _readline(conn, time.monotonic() + BUDGET, 1 << 16))
+        except (_Quiet, ValueError, OSError):
             return  # not our client: no answer
         reply = {"n": req.get("n")}
         if req.get("op") == "stop":
@@ -339,6 +361,9 @@ class Server:
         if not claimed:
             if alive() or not _claim(lock):
                 return "running"
+        if self.watch and not config():  # turned off while this process was starting
+            _unlock(lock)
+            return "off"
         srv = socket.create_server(("127.0.0.1", 0))
         srv.settimeout(self.poll)
         token = secrets.token_hex(16)
@@ -350,28 +375,32 @@ class Server:
             "pid": os.getpid(),
         }
         _write_private(_path("vectors.run"), json.dumps(info))
-        try:
-            os.remove(lock)
-        except OSError:
-            pass
+        _unlock(lock)
         threading.Thread(target=self._worker, daemon=True).start()
         self.changed.set()
-        seen = time.monotonic()
+        seen = checked = time.monotonic()
         try:
             while not self.reason:
+                if self.watch and not os.path.exists(_path("vectors.json")):
+                    self.reason = "off"
+                    break
+                if time.monotonic() - checked >= self.poll:  # also while busy: queries must not hide index changes
+                    checked, sig = time.monotonic(), self._sig()
+                    if sig != self.sig:
+                        self.sig = sig
+                        self.changed.set()
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     if time.monotonic() - seen > self.idle:
                         self.reason = "idle"
-                    sig = self._sig()
-                    if sig != self.sig:
-                        self.sig = sig
-                        self.changed.set()
                     continue
                 seen = time.monotonic()
                 with conn:
-                    self._handle(conn, token)
+                    try:
+                        self._handle(conn, token)
+                    except Exception as e:  # one bad query must not end the process
+                        _log(f"query failed: {type(e).__name__}: {e}")
         finally:
             srv.close()
             try:
@@ -415,7 +444,7 @@ def main():
     if not cfg or alive() or not _claim(_path("vectors.lock")):
         return
     try:
-        reason = Server(load_encoder(cfg["model"])).run(claimed=True)
+        reason = Server(load_encoder(cfg["model"]), watch=True).run(claimed=True)
         _log(f"exit: {reason}")
     except BaseException as e:  # the lock stays, so the next attempt waits out the grace period
         _log(f"server failed: {type(e).__name__}: {e}")
@@ -478,14 +507,14 @@ def _has_packages(python):
         return False
 
 
-def _find_python(explicit=None):
+def _find_python():
     """An interpreter that has the extra installed. The CLI may run on the bare base python (as the hooks do), so also
     look at the uv tool environment: next to the mememo script on POSIX, under `uv tool dir` on Windows."""
     import shutil
 
     exe = "python.exe" if os.name == "nt" else "python"
     sub = "Scripts" if os.name == "nt" else "bin"
-    found = [explicit, sys.executable]
+    found = [sys.executable]
     script = shutil.which("mememo")
     if script:
         found.append(os.path.join(os.path.dirname(os.path.realpath(script)), exe))
@@ -500,20 +529,25 @@ def _find_python(explicit=None):
 
 
 def default_models():
-    return os.environ.get("MEMEMO_MODELS") or os.path.join(os.path.expanduser("~"), ".cache", "mememo", "models")
+    return os.environ.get("MEMEMO_MODELS") or os.path.join("~", ".cache", "mememo", "models")
+
+
+def _abs(path):
+    return os.path.abspath(os.path.expanduser(path))
 
 
 def cmd(a):
     if a.action == "off":
         try:
+            os.remove(_path("vectors.json"))  # first: the process also leaves by itself once this is gone
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            sys.exit(f"mememo: could not remove {_path('vectors.json')} ({e}); vectors are still on")
+        try:
             _call({"op": "stop"}, 2)
         except Exception:
-            pass
-        for name in ("vectors.json", "vectors.run"):
-            try:
-                os.remove(_path(name))
-            except FileNotFoundError:  # the process may just have removed its own
-                pass
+            pass  # not running, still loading, or slow: it sees the missing file and exits within seconds
         return print("vectors off (stored vectors stay in index.db; `vectors on` reuses them)")
     cfg = config()
     if a.action == "status":
@@ -526,13 +560,16 @@ def cmd(a):
         except Exception as e:
             print(f"process: not running ({type(e).__name__}); the next prompt starts it")
         return
-    python = _find_python(a.python)
+    if a.python:
+        python = _abs(a.python)
+        if not (os.path.exists(python) and _has_packages(python)):
+            sys.exit(f"mememo: --python {python} cannot import onnxruntime, tokenizers and numpy")
+    else:
+        python = _find_python()
     if not python:
-        sys.exit(
-            "mememo: onnxruntime, tokenizers and numpy are not importable. Install: uv tool install 'mememo[vectors]'"
-        )
-    model = os.path.join(a.models or default_models(), MODEL)
-    _get_model(model, a.source)
+        sys.exit(f"mememo: onnxruntime, tokenizers and numpy are not importable. Install: {INSTALL}")
+    model = os.path.join(_abs(a.models or default_models()), MODEL)
+    _get_model(model, _abs(a.source) if a.source else None)
     _write_private(_path("vectors.json"), json.dumps({"python": python, "model": model}))
     print(f"vectors on: {MODEL}, run by {python}. Building in the background; see `mememo vectors status`.")
     start()
