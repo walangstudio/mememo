@@ -981,7 +981,7 @@ def test_a_batch_that_always_fails_does_not_block_the_queue_forever():
     ],
 )
 def test_the_runner_tells_bad_answers_from_a_failing_cli(monkeypatch, code, reply, error):
-    monkeypatch.setattr("shutil.which", lambda _: "claude")
+    monkeypatch.setattr(capture, "find_claude", lambda: "claude")
     done = subprocess.CompletedProcess([], code, json.dumps(reply), "")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
     with pytest.raises(error):
@@ -1155,3 +1155,25 @@ def test_the_session_notice_limits_what_the_agent_may_do():
     capture.run(settle([old]))
     text = capture.notice()
     assert "only for the numbers the user names in this conversation" in text
+
+
+def test_messages_deleted_while_the_database_was_busy_are_wiped_later(home):
+    import sqlite3
+
+    turn("The zebra marker is QUAGGAQUAGGA for the port")
+    reader = sqlite3.connect(capture._path("capture.db"), isolation_level=None)
+    reader.execute("begin")
+    reader.execute("select * from turns").fetchall()
+    con = capture._db()
+    capture.purge(con, everything=True)
+    assert capture._meta(con, "compact") == "1"
+    reader.execute("rollback")
+    reader.close()
+    capture.purge_daily(con)
+    assert capture._meta(con, "compact") == "0"
+    con.close()
+    for suffix in ("", "-wal"):
+        path = capture._path("capture.db" + suffix)
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                assert b"QUAGGAQUAGGA" not in f.read()

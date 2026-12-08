@@ -178,7 +178,7 @@ def cmd_status(a):
     con = index.connect()
     index.sweep(con)
     q = lambda s: con.execute(s).fetchone()[0]  # noqa: E731
-    print(f"mememo {__version__}  home {store.home()}")
+    print(f"mememo {__version__}  home {store.home()} ({binding.why})")
     print(
         f"files {q('select count(*) from files')}  chunks live {q('select count(*) from chunks where current=1 and superseded=0')}"
         f"  superseded {q('select count(*) from chunks where superseded=1')}  old {q('select count(*) from chunks where current=0')}"
@@ -200,6 +200,8 @@ def cmd_status(a):
 
 def cmd_import(a):
     src = os.path.expanduser(a.src)
+    if not store.valid_lane(_lane(a.lane)):
+        sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
     dest = os.path.join(store.mem_root(), *_lane(a.lane).split("/"))
     os.makedirs(dest, exist_ok=True)
     n = 0
@@ -219,12 +221,13 @@ def cmd_restore(a):
     index.sweep()
 
 
-def hook_command(home=None):
-    return search.cli_command(home).replace(search.base_python(), search.base_python(windowed=True), 1)
+def hook_command(home=None, project=False):
+    cmd = search.cli_command(home) + (" --project" if project else "")
+    return cmd.replace(search.base_python(), search.base_python(windowed=True), 1)
 
 
-def hooks_config(home=None):
-    cmd = hook_command(home)
+def hooks_config(home=None, project=False):
+    cmd = hook_command(home, project)
     h = lambda **kw: [{**kw, "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]  # noqa: E731
     stop = [{"hooks": [{"type": "command", "command": cmd, "timeout": 60, "async": True}]}]
     return {"SessionStart": h(matcher="startup|clear|compact"), "UserPromptSubmit": h(), "Stop": stop}
@@ -242,7 +245,8 @@ def cmd_install(a):
             cfg = json.load(f)
         shutil.copy2(path, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}")
     hooks = cfg.setdefault("hooks", {})
-    for event, entries in hooks_config(home).items():
+    project = not binding._same(path, binding.user_settings())
+    for event, entries in hooks_config(home, project).items():
         kept = [
             e
             for e in hooks.get(event, [])
@@ -263,9 +267,27 @@ def cmd_install(a):
     )
 
 
+def _pick_home(explicit):
+    """--home, else MEMEMO_HOME, else the home the project's settings name for this folder, else ~/.mememo."""
+    if explicit:
+        binding.bind(explicit)
+    elif binding.bound:  # the hook entry already bound it
+        return
+    elif os.environ.get("MEMEMO_HOME"):
+        binding.why = "MEMEMO_HOME"
+    else:
+        try:
+            found = binding.project_home(os.getcwd())
+        except OSError as e:
+            sys.exit(f"mememo: cannot tell whose memory this folder uses: {e}. Name it with --home <folder>.")
+        if found:
+            binding.bind(found[0], f"bound by {found[1]}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mememo", description="Unlimited local memory for coding agents.")
     p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--home", dest="use_home", help="memory folder to use; see 'status' for which one is in effect")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("add", help="save a memory card")
     s.add_argument("--claim", required=True)
@@ -334,6 +356,8 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     a = p.parse_args(argv)
+    if a.fn is not cmd_install:
+        _pick_home(a.use_home)
     a.fn(a)
 
 

@@ -285,13 +285,18 @@ def purge(con, everything=False):
     n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
     _set_meta(con, purged_at=time.time())
     if n:
-        with contextlib.suppress(sqlite3.OperationalError):  # another process reading: the next purge gets it
+        _set_meta(con, compact=1)
+    if _meta(con, "compact") == "1":
+        con.execute("pragma busy_timeout=500")
+        with contextlib.suppress(sqlite3.OperationalError):  # another process is reading: the next purge tries again
             con.execute("vacuum")
-            con.execute("pragma wal_checkpoint(truncate)")
+            if con.execute("pragma wal_checkpoint(truncate)").fetchone()[0] == 0:
+                _set_meta(con, compact=0)
+        con.execute("pragma busy_timeout=5000")
 
 
 def purge_daily(con):
-    if time.time() - float(_meta(con, "purged_at") or 0) > 86400:
+    if time.time() - float(_meta(con, "purged_at") or 0) > 86400 or _meta(con, "compact") == "1":
         purge(con)
 
 
@@ -385,22 +390,10 @@ def _single():
 
 
 def find_claude():
-    """The claude executable from PATH, never from the current folder (Windows looks there first)."""
-    # not shutil.which: on Windows it looks in the current folder first, and before 3.12 it ignores PATHEXT for a full path
-    exts = (
-        [e.lower() for e in (os.environ.get("PATHEXT") or ".exe;.cmd;.bat").split(";") if e]
-        if os.name == "nt"
-        else [""]
-    )
-    here = os.path.normcase(os.path.abspath(os.getcwd()))
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d or not os.path.isabs(d) or os.path.normcase(os.path.abspath(d)) == here:
-            continue
-        for ext in exts:
-            found = os.path.join(d, "claude" + ext)
-            if os.path.isfile(found) and os.access(found, os.X_OK):
-                return found
-    raise CliError("claude CLI not found")
+    exe = store.which("claude")
+    if not exe:
+        raise CliError("claude CLI not found")
+    return exe
 
 
 def claude_runner(model, prompt, schema):
@@ -678,7 +671,7 @@ def _evidence(it, suspect):
     except Exception as e:
         _log(f"live check failed: {type(e).__name__}: {e}")
         why.append("the remote could not be checked")
-    if "could not be reached" in block:
+    if re.search("The remote (?:could not be reached|is not asked)", block):
         why.append("the remote could not be checked")
     elif it["kind"] == "state_change":  # the remote answering is not the remote confirming this claim
         why.append(

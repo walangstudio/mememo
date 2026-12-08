@@ -1,8 +1,8 @@
 """Bind hooks and the advertised command to one memory home, so work and personal memory never mix. Stdlib only.
 
 Claude Code merges user, project and local hooks and runs every match, so a global install and a project install both
-fire in a project. A hook therefore looks for a mememo hook in the project's own settings: when that names another home,
-the hook stays silent and only the more specific home answers.
+fire in a project. A hook without --project (the global one) therefore looks for a mememo hook in the project's own
+settings and stays silent when it finds one: the project hook answers, whatever home it is bound to.
 """
 
 import json
@@ -11,7 +11,9 @@ import re
 
 from . import store
 
-bound = None
+bound = None  # the home given with --home (or inferred for a human), else the default
+project = False  # this hook was installed in a project's settings: it always answers
+why = "default"
 _UNSAFE = re.compile(r'["`$%\r\n]')  # inside double quotes in bash, PowerShell or cmd these would be expanded
 _HOME_ARG = re.compile(r'--home\s+"([^"]+)"')
 
@@ -26,66 +28,90 @@ def check(path):
     return path
 
 
-def bind(path):
-    global bound
-    bound = os.environ["MEMEMO_HOME"] = clean(path)
+def bind(path, reason="--home"):
+    global bound, why
+    bound, why = clean(path), reason
+    os.environ["MEMEMO_HOME"] = bound
 
 
 def argument():
     return f' --home "{bound}"' if bound else ""
 
 
+def user_settings():
+    return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")
+
+
 def _same(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
-def _installed_home(path, default):
-    """The home the first mememo hook in a settings file is bound to, or None without one."""
-    with open(path, encoding="utf-8-sig") as f:
-        text = f.read()
-    try:
-        cfg = json.loads(text)
-    except ValueError:  # Claude Code may skip this file, but another home's notes must still stay out of the project
-        if not ("mememo" in text and "hook.py" in text):
-            return None
-        m = _HOME_ARG.search(text.replace('\\"', '"'))
-        return m.group(1) if m else default
-    for entries in cfg.get("hooks", {}).values():
-        for entry in entries:
-            for hook in entry.get("hooks", []):
-                cmd = hook.get("command", "")
-                if "mememo" in cmd and "hook.py" in cmd:
-                    m = _HOME_ARG.search(cmd)
-                    return m.group(1) if m else default
+def _hook_in(cmd, default):
+    """(home, installed in a project) for a mememo hook command, else None."""
+    if isinstance(cmd, str) and "mememo" in cmd and "hook.py" in cmd:
+        m = _HOME_ARG.search(cmd)
+        return (m[1] if m else default), bool(re.search(r"\s--project\b", cmd))
     return None
 
 
-def _owner(cwd, default):
-    """The home bound by the project's own settings (local before shared), or None."""
-    user = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")
-    root = os.environ.get("CLAUDE_PROJECT_DIR")
-    d = os.path.abspath(root or cwd or os.getcwd())
+def _installed(path, default):
+    """The first mememo hook in a settings file as (home, project flag), or None."""
+    with open(path, "rb") as f:
+        text = f.read().decode("utf-8-sig", "replace").replace("\0", "")  # PowerShell may save UTF-16: still readable
+    try:
+        cfg = json.loads(text)
+    except ValueError:  # Claude Code may skip this file, but another home's notes must still stay out of the project
+        return _hook_in(text.replace('\\"', '"'), default) if "mememo" in text else None
+    hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
+    for entries in hooks.values() if isinstance(hooks, dict) else ():
+        for entry in entries if isinstance(entries, list) else ():
+            inner = entry.get("hooks") if isinstance(entry, dict) else None
+            for hook in inner if isinstance(inner, list) else ():
+                found = _hook_in(hook.get("command") if isinstance(hook, dict) else None, default)
+                if found:
+                    return found
+    return None
+
+
+def owner(start, default):
+    """(home, project flag, settings file) of the nearest mememo hook in settings at or above start, local first."""
+    users = (user_settings(), os.path.expanduser("~/.claude/settings.json"))  # a folder above the project may be ~
+    d = os.path.abspath(start)
     while True:
-        files = [os.path.join(d, ".claude", n) for n in ("settings.local.json", "settings.json")]
-        files = [p for p in files if os.path.isfile(p) and not _same(p, user)]
-        for p in files:
-            try:
-                home = _installed_home(p, default)
-            except (OSError, ValueError, AttributeError, TypeError):
-                continue
-            if home:
-                return home
+        for name in ("settings.local.json", "settings.json"):
+            p = os.path.join(d, ".claude", name)
+            if os.path.isfile(p) and not any(_same(p, u) for u in users):
+                found = _installed(p, default)
+                if found:
+                    return (*found, p)
         parent = os.path.dirname(d)
-        # ponytail: without CLAUDE_PROJECT_DIR the nearest folder with project settings stands in for the project root
-        if files or root or parent == d:
+        if parent == d:
             return None
         d = parent
 
 
 def yields(data, default):
-    """True when another home is bound by this project's own settings and this hook is not it."""
-    try:
-        owner = _owner(data.get("cwd"), default)
-        return bool(owner) and not _same(owner, store.home())
-    except Exception:
-        return False
+    """True when this hook must stay silent because another hook of the project answers instead.
+
+    Every hook looks above both CLAUDE_PROJECT_DIR and its cwd. It yields to a hook bound to another home, even one
+    Claude did not load because it was started elsewhere: then nothing answers. With one shared home there is nothing
+    to separate, so a global hook yields only to the hook in the folder Claude was started in, which is loaded too.
+    """
+    root = os.environ.get("CLAUDE_PROJECT_DIR")
+    for start in (root, data.get("cwd") or os.getcwd()):
+        found = owner(start, default) if start else None
+        if found and not _same(found[0], store.home()):
+            return True
+        if found and root and found[1] and not project and _same(os.path.dirname(os.path.dirname(found[2])), root):
+            return True
+    return False
+
+
+def project_home(cwd):
+    """(home, settings file) the project settings name for cwd, for a human typing a command there."""
+    default = os.environ.get("MEMEMO_HOME") or os.path.join(os.path.expanduser("~"), ".mememo")
+    for start in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd):
+        found = owner(start, default) if start else None
+        if found:
+            return found[0], found[2]
+    return None

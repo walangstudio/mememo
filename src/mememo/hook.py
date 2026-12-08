@@ -82,9 +82,13 @@ def _capture(name, data):
 def main():
     if os.environ.get("MEMEMO_CAPTURE_CHILD"):  # the capture model's own session
         return
-    t = time.perf_counter()
+    t, started = time.perf_counter(), time.time()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
-    if binding.yields(data, DEFAULT_HOME):
+    try:
+        if binding.yields(data, DEFAULT_HOME):
+            return
+    except Exception as e:  # not knowing whose memory this is, say nothing rather than the wrong home's notes
+        _log(f"ERROR binding {type(e).__name__}: {e}")
         return
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
@@ -97,7 +101,7 @@ def main():
         ctx, n = _session_start(data)
     elif event == "Stop":
         index.sweep()
-        _capture("on_stop", data)
+        _capture("on_stop", {**data, "hook_started": started})
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
         sys.stdout.buffer.write(json.dumps(out).encode())
@@ -114,9 +118,12 @@ def _log(line):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[:1] == ["--home"] and len(args) > 1:  # hooks and the advertised command are bound to one home
-        binding.bind(args[1])
-        args = args[2:]
+    while args[:1] in (["--home"], ["--project"]) and (args[0] == "--project" or len(args) > 1):
+        if args[0] == "--home":  # hooks and the advertised command are bound to one home
+            binding.bind(args[1])
+            args = args[2:]
+        else:  # installed in a project's settings
+            binding.project, args = True, args[1:]
     if args:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
         from mememo import cli
 
