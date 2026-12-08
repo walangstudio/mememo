@@ -20,6 +20,8 @@ from mememo import index, search, store, vectors  # noqa: E402
 SAME = {"ship": "release", "shipping": "release", "deploy": "release", "bug": "defect", "glitch": "defect"}
 FILLER = set("how do we to the a by of is it what did".split())
 
+vectors._matrix([bytes(4)])  # loads numpy now, as the real process does, not inside the first timed query
+
 
 def embed(text, query=False):
     v = [0.0] * 64
@@ -230,7 +232,7 @@ def test_vectors_survive_a_restart_without_embedding_again():
     ready(1)
     s.reason = "stop"
     t.join(5)
-    assert not [a for a in seen if not a[1]]
+    assert [a for a in seen if not a[1]] == [("size", False)]
 
 
 def raw(frame, token=None):
@@ -885,3 +887,26 @@ def test_rebuild_replaces_an_index_whose_embeddings_pages_are_really_corrupt():
     assert index.reindex() == 1
     con = index.connect()
     assert con.execute("select count(*) from chunks where current=1").fetchone()[0] == 1
+
+
+def test_stored_vectors_of_another_size_are_embedded_again():
+    con = note("rel", SHIP)
+    note("db", "The database is postgres.")
+    turn_on()
+    with server():
+        ready(2)
+    sha = con.execute("select sha from chunks where claim=?", (SHIP,)).fetchone()[0]
+    con.execute("update embeddings set v=? where sha=?", (b"\0" * 3072, sha))
+    con.commit()
+    with server():
+        ready(2)
+        assert ids(search.search(con, "how to release")) == [SHIP]
+    assert con.execute("select distinct length(v) from embeddings").fetchall()[0][0] == 256
+
+
+def test_the_worker_has_ended_when_the_server_returns():
+    note("rel", SHIP)
+    before = set(threading.enumerate())
+    with server():
+        ready(1)
+    assert not [t for t in threading.enumerate() if t not in before and "_worker" in t.name]

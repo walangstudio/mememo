@@ -735,3 +735,10 @@ def test_secrets_are_found_and_plain_values_are_not():
         "see http://host:80/a",
     ):
         assert not store.find_secret(fine), fine
+
+
+def test_ids_made_in_one_clock_tick_keep_their_order(monkeypatch):
+    now = store.time.time_ns()
+    monkeypatch.setattr(store.time, "time_ns", lambda: now)
+    made = [store.new_id() for _ in range(50)]
+    assert made == sorted(made)
