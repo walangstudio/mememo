@@ -114,7 +114,8 @@ def _boost(score, here, glob):
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where):
-    """Meaning (cosine) plus a small keyword term; rows are the keyword hits, vec is [(sha, cosine)] from vectors.ask."""
+    """Meaning (cosine) plus a small keyword term; rows are the keyword hits, vec is [(sha, cosine)] from vectors.ask.
+    No subject word (ts empty, a bare "what is the status?"): only real cosine matches of this lane and global."""
     cos = dict(vec)
     seen = {r[0] for r in rows}
     extra = [s for s in cos if s not in seen]
@@ -141,7 +142,10 @@ def _blend(con, rows, ts, vec, lane, k, skip, where):
         c = cos.get(r[0])
         if r[4] and r[4] == skip:
             continue
-        if c is None and r[0] not in embedded:  # not embedded yet: today's keyword rule, so recall never drops
+        if not ts:
+            if c is None or c < COS_MIN or r[2] not in (lane, store.GLOBAL):
+                continue
+        elif c is None and r[0] not in embedded:  # not embedded yet: today's keyword rule, so recall never drops
             matched = _matched(ts, r[6] + " " + r[7])
             if not _relevant(matched, len(ts), r[10]):
                 continue
@@ -159,14 +163,14 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
     semantic: also ask the vector process (if `mememo vectors on`); a state question only when its own path found nothing.
     """
     state = is_state(prompt) if state is None else state
-    vec = None
+    vec, fallback = None, False
     if state and semantic and not include_old:  # the newest-note path stays; only an empty answer may ask by meaning
         kept = search(con, prompt, lane, k, include_old, True, skip, semantic=False)
         vec = None if kept else vectors.lookup(prompt)
         if kept or vec is None:
             return kept
-        state = False
-    ts = terms(prompt, _STATE_WORDS if state else frozenset())
+        state, fallback = False, True
+    ts = terms(prompt, _STATE_WORDS if state or fallback else frozenset())
     if vec is None and ts and semantic and not state and not include_old:
         vec = vectors.lookup(prompt)
     where = "and c.current=1 and c.superseded=0"
@@ -188,6 +192,8 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
             f"select {_COLS}, 1.0 from chunks c where c.lane=? and c.type='project' {where} order by c.date desc limit 60",
             (lane,),
         ).fetchall()
+    elif fallback:  # nothing but state words: ask by meaning alone
+        rows = []
     else:
         return []
     if vec is not None:

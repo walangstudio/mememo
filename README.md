@@ -52,6 +52,7 @@ mememo vectors status | off
 ```
 
 A background process on 127.0.0.1 keeps the model loaded (about 110 MB), starts when needed and exits after 30 idle minutes. If it is missing or slow, the prompt gets keyword results. Nothing is sent anywhere.
+A bare question without a subject ("what is the status?") only matches this project's and global notes. `mememo sweep --rebuild` also repairs a damaged vector table.
 
 ## Capture
 

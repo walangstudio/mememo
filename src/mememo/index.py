@@ -238,6 +238,9 @@ def _rebuild():
         con.execute("delete from chunks")
         con.execute("delete from files")
         con.execute("pragma user_version=0")
+        from . import vectors  # a damaged vectors table alone is recreated, not a reason to lose the whole index
+
+        vectors.repair(con)
         con.execute("commit")
         return sweep(con)
     finally:

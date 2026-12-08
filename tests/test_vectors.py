@@ -712,3 +712,176 @@ def test_rebuild_repairs_a_damaged_index(keep):
         f.write(good + b"not a database " * 4000)
     assert index.reindex() == 1
     assert ids(search.search(index.connect(), "ship tagging main")) == [SHIP]
+
+
+def test_a_bare_state_question_does_not_pull_in_another_projects_note(monkeypatch):
+    mine, theirs, shared = "dirs/mine", "dirs/theirs", "global"
+    note("other", "Other project status: the build is green.", lane=theirs)
+    note("rules", "Global status page lives on the wiki.", lane=shared)
+    con = note("here", "This project status: the parser is half done.", lane=mine)
+    other, glob, here = (
+        sha_of(con, c)
+        for c in (
+            "Other project status: the build is green.",
+            "Global status page lives on the wiki.",
+            "This project status: the parser is half done.",
+        )
+    )
+    con.execute("delete from chunks where sha=?", (here,))  # this project has no notes
+    con.commit()
+    q = "what is the status?"
+    assert ids(blend(con, monkeypatch, q, [(other, 0.3)], mine)) == []  # not even the 80% rule with "status"
+    assert ids(blend(con, monkeypatch, q, [(other, 0.8)], mine)) == []  # another lane's note is not this project's
+    assert ids(blend(con, monkeypatch, q, [(glob, 0.8)], mine)) == ["Global status page lives on the wiki."]
+    assert ids(blend(con, monkeypatch, q, [(glob, 0.3)], mine)) == []
+
+
+def test_a_state_question_with_a_subject_still_finds_it_by_words(monkeypatch):
+    con = note("zeb", "Zebra status: the cache is rebuilt nightly.", lane="dirs/theirs")
+    assert ids(
+        blend(
+            con,
+            monkeypatch,
+            "what is the status of zebra?",
+            [(sha_of(con, "Zebra status: the cache is rebuilt nightly."), 0.1)],
+            "dirs/mine",
+        )
+    ) == ["Zebra status: the cache is rebuilt nightly."]
+
+
+def test_a_persistent_error_backs_off_and_is_logged_once():
+    note("rel", SHIP)
+    s = vectors.Server(embed, poll=0.02)
+    n = []
+
+    def broken(*a, **k):
+        n.append(time.monotonic())
+        raise OSError("disk image is broken")
+
+    s.sync = broken
+    t = run_server(s)
+    time.sleep(1.0)
+    s.reason = "stop"
+    t.join(5)
+    assert len(n) <= 7, len(n)
+    assert open(vectors._path("vectors.log")).read().count("disk image is broken") == 1
+
+
+def test_a_damaged_embeddings_table_alone_is_recreated_by_the_process_and_by_rebuild():
+    con = note("rel", SHIP)
+    con.execute("create table embeddings(oops)")  # an old or damaged shape; chunks are fine
+    con.commit()
+    s = vectors.Server(embed, poll=0.02)
+    t = run_server(s)
+    ready(1)
+    s.reason = "stop"
+    t.join(5)
+    con.execute("drop table embeddings")
+    con.execute("create table embeddings(oops)")
+    con.commit()
+    index.reindex()
+    assert con.execute("select count(*) from chunks where current=1").fetchone()[0] == 1
+    assert [r[1] for r in con.execute("pragma table_info(embeddings)")] == ["sha", "model", "v"]
+
+
+def planted(tmp_path, monkeypatch):
+    bad = tmp_path / "work"
+    bad.mkdir()
+    exe = ".exe" if os.name == "nt" else ""
+    for name in ("mememo", "uv", "python"):
+        (bad / (name + exe)).write_text("")
+        os.chmod(bad / (name + exe), 0o755)
+    (bad / "sub").mkdir()
+    (bad / "sub" / ("python" + exe)).write_text("")
+    monkeypatch.chdir(bad)
+    return bad
+
+
+def test_python_is_never_taken_from_the_current_folder(tmp_path, monkeypatch):
+    bad = planted(tmp_path, monkeypatch)
+    safe = tmp_path / "bin"
+    safe.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(bad), str(bad / "sub"), str(safe)]))
+    tried = []
+    monkeypatch.setattr(vectors, "_has_packages", lambda p: tried.append(p) or False)
+    ran = []
+    monkeypatch.setattr(vectors.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or type("R", (), {"stdout": ""})())
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "real-python"))
+    assert vectors._find_python() is None
+    assert not [p for p in tried + [c[0] for c in ran] if str(bad) in str(p)], (tried, ran)
+
+
+def test_a_mememo_script_on_the_real_path_still_leads_to_its_python(tmp_path, monkeypatch):
+    planted(tmp_path, monkeypatch)
+    env = tmp_path / "env"
+    env.mkdir()
+    exe = ".exe" if os.name == "nt" else ""
+    for name in ("mememo", "python"):
+        (env / (name + exe)).write_text("")
+        os.chmod(env / (name + exe), 0o755)
+    monkeypatch.setenv("PATH", str(env))
+    monkeypatch.setattr(vectors, "_has_packages", lambda p: os.path.dirname(p) == str(env))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "real-python"))
+    assert os.path.samefile(vectors._find_python(), env / ("python" + exe))
+
+
+def hold(n, port):
+    return [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(n)]
+
+
+def test_idle_connections_do_not_delay_a_query(monkeypatch):
+    monkeypatch.setattr(vectors.ask, "__defaults__", (vectors.BUDGET,))
+    note("rel", SHIP)
+    turn_on()
+    with server():
+        ready(1)
+        port = json.load(open(vectors._path("vectors.run")))["port"]
+        idle = hold(20, port)
+        try:
+            for _ in range(5):
+                t = time.perf_counter()
+                assert vectors.ask("release")
+                assert time.perf_counter() - t < 0.1
+        finally:
+            for c in idle:
+                c.close()
+
+
+def test_the_model_is_never_called_by_two_threads_at_once():
+    note("rel", SHIP)
+    note("bug", "The login glitch came from an expired cookie.")
+    inside, worst = [0], [0]
+
+    def slow(text, query=False):
+        inside[0] += 1
+        worst[0] = max(worst[0], inside[0])
+        time.sleep(0.02)
+        inside[0] -= 1
+        return embed(text, query)
+
+    s = vectors.Server(slow, poll=0.02)
+    t = run_server(s)
+    turn_on()
+    ready(2)
+    threads = [threading.Thread(target=lambda: vectors.ask("release", budget=3)) for _ in range(6)]
+    [x.start() for x in threads]
+    [x.join() for x in threads]
+    s.reason = "stop"
+    t.join(5)
+    assert worst[0] == 1
+
+
+def test_rebuild_replaces_an_index_whose_embeddings_pages_are_really_corrupt():
+    con = note("rel", SHIP)
+    con.execute("pragma journal_mode=delete")
+    con.execute(vectors.TABLE)
+    con.executemany("insert into embeddings values(?,?,?)", [(f"{i:064x}", "m", os.urandom(3000)) for i in range(400)])
+    con.commit()
+    con.close()
+    data = bytearray(open(index.db_path(), "rb").read())
+    for off in range(len(data) // 2, len(data) // 2 + 3 * 4096):
+        data[off] = 0xFF
+    open(index.db_path(), "wb").write(bytes(data))
+    assert index.reindex() == 1
+    con = index.connect()
+    assert con.execute("select count(*) from chunks where current=1").fetchone()[0] == 1

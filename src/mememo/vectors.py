@@ -3,6 +3,7 @@ to a background process on 127.0.0.1 that holds the embedder. Any failure there 
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -28,6 +29,9 @@ QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 BUDGET = 0.25  # seconds the hook may spend on the whole lookup
 STARTUP_GRACE = 30  # a lock younger than this is a server still loading (or one that just crashed: retry later)
 IDLE = 1800
+MAX_CLIENTS = 32  # connections served at once; more are dropped, the hook falls back to keywords
+MAX_BACKOFF = 300
+TABLE = "create table if not exists embeddings(sha text, model text, v blob, primary key(sha, model))"
 TOP = 50
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -245,6 +249,34 @@ def _dots(mat, q):
     return (mat @ q).tolist()
 
 
+def repair(con=None):
+    """Recreate the embeddings table when it alone is unreadable (or has an old shape). It only caches what the
+    notes say, so nothing is lost. A locked or busy database is not damage and raises."""
+    own = con is None
+    con = con or sqlite3.connect(index.db_path(), timeout=5)
+    try:
+        try:
+            con.execute("select count(*), sum(length(v)), min(sha), min(model) from embeddings").fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e):
+                con.execute(TABLE)
+                return False
+            if "locked" in str(e) or "busy" in str(e):
+                raise
+        except sqlite3.DatabaseError:
+            pass
+        else:
+            return False
+        con.execute("drop table if exists embeddings")
+        con.execute(TABLE)
+        if not con.in_transaction:
+            con.commit()
+        return True
+    finally:
+        if own:
+            con.close()
+
+
 def _unlock(lock):
     try:
         os.remove(lock)
@@ -260,7 +292,13 @@ class Server:
 
         self.encode, self.version, self.idle, self.poll, self.watch = encode, version, idle, poll, watch
         self.lock, self.changed = threading.Lock(), threading.Event()
+        self.model, self.slots = threading.Lock(), threading.BoundedSemaphore(MAX_CLIENTS)
         self.vecs, self.todo, self.sig, self.cache, self.reason = {}, 0, None, None, None
+        self.last_query = time.monotonic()
+
+    def _encode(self, text, query):
+        with self.model:  # one model call at a time: the session is not meant to be shared between threads
+            return self.encode(text, query)
 
     def _sig(self):
         out = []
@@ -273,10 +311,8 @@ class Server:
         return out
 
     def _connect(self):
-        import sqlite3
-
         con = sqlite3.connect(index.db_path(), timeout=5)
-        con.execute("create table if not exists embeddings(sha text, model text, v blob, primary key(sha, model))")
+        con.execute(TABLE)
         return con
 
     def sync(self, batch=16):
@@ -301,7 +337,7 @@ class Server:
                 rows = []
                 for sha in todo[i : i + batch]:
                     claim, body = con.execute("select claim, body from chunks where sha=?", (sha,)).fetchone()
-                    rows.append((sha, MODEL, array("f", self.encode(f"{claim}\n{body[:2500]}", False)).tobytes()))
+                    rows.append((sha, MODEL, array("f", self._encode(f"{claim}\n{body[:2500]}", False)).tobytes()))
                 with con:
                     con.executemany("insert or replace into embeddings values(?,?,?)", rows)
                 with self.lock:
@@ -311,20 +347,37 @@ class Server:
         finally:
             con.close()
 
+    def _nap(self, seconds):
+        end = time.monotonic() + seconds
+        while not self.reason and time.monotonic() < end:
+            time.sleep(min(0.2, self.poll))
+
     def _worker(self):
+        fails, last = 0, None
         while not self.reason:
             if not self.changed.wait(self.poll):
                 continue
             self.changed.clear()
             try:
                 self.sync()
-            except Exception as e:  # a locked or half-built index: try again shortly
-                _log(f"sync failed: {type(e).__name__}: {e}")
-                time.sleep(self.poll)
+                fails, last = 0, None
+            except Exception as e:  # a locked or damaged index: retry with a growing wait, say it once
+                fails += 1
+                said = f"{type(e).__name__}: {e}"
+                if isinstance(e, sqlite3.DatabaseError):
+                    try:
+                        if repair(None):
+                            fails -= 1
+                    except Exception:
+                        said += " (cannot repair in place; `mememo sweep --rebuild` replaces the index)"
+                if said != last:
+                    _log(f"sync failed: {said}")
+                    last = said
+                self._nap(min(self.poll * 2**fails, MAX_BACKOFF))
                 self.changed.set()
 
     def rank(self, query):
-        q = array("f", self.encode(query, True)).tolist()
+        q = array("f", self._encode(query, True)).tolist()
         with self.lock:
             if self.cache is None:
                 self.cache = (list(self.vecs), _matrix(list(self.vecs.values())) if self.vecs else [])
@@ -338,6 +391,7 @@ class Server:
             req = _unframe(token, _readline(conn, time.monotonic() + BUDGET, 1 << 16))
         except (_Quiet, ValueError, OSError):
             return  # not our client: no answer
+        self.last_query = time.monotonic()
         reply = {"n": req.get("n")}
         if req.get("op") == "stop":
             self.reason = "stop"
@@ -351,6 +405,15 @@ class Server:
             conn.sendall(_frame(token, reply))
         except OSError:
             pass
+
+    def _serve(self, conn, token):
+        try:
+            with conn:
+                self._handle(conn, token)
+        except Exception as e:  # one bad query must not end the process
+            _log(f"query failed: {type(e).__name__}: {e}")
+        finally:
+            self.slots.release()
 
     def run(self, claimed=False):
         import secrets
@@ -379,7 +442,7 @@ class Server:
         _unlock(lock)
         threading.Thread(target=self._worker, daemon=True).start()
         self.changed.set()
-        seen = checked = time.monotonic()
+        checked = time.monotonic()
         try:
             while not self.reason:
                 if self.watch and not os.path.exists(_path("vectors.json")):
@@ -393,15 +456,13 @@ class Server:
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
-                    if time.monotonic() - seen > self.idle:
+                    if time.monotonic() - self.last_query > self.idle:
                         self.reason = "idle"
                     continue
-                seen = time.monotonic()
-                with conn:
-                    try:
-                        self._handle(conn, token)
-                    except Exception as e:  # one bad query must not end the process
-                        _log(f"query failed: {type(e).__name__}: {e}")
+                if self.slots.acquire(blocking=False):  # a thread per connection, so a silent one waits alone
+                    threading.Thread(target=self._serve, args=(conn, token), daemon=True).start()
+                else:
+                    conn.close()
         finally:
             srv.close()
             try:
@@ -509,18 +570,38 @@ def _has_packages(python):
         return False
 
 
+def _inside(path, root):
+    try:
+        return os.path.commonpath([os.path.realpath(path), root]) == root
+    except ValueError:  # another drive
+        return False
+
+
+def _which(name):
+    """Like shutil.which, but never from the current folder (Windows looks there first) or below it: a planted
+    file in a project must not be run and remembered."""
+    cwd = os.path.realpath(os.getcwd())
+    exts = os.environ.get("PATHEXT", ".EXE").lower().split(";") if os.name == "nt" else [""]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or _inside(d, cwd):
+            continue
+        for ext in exts:
+            f = os.path.join(d, name + ext)
+            if os.path.isfile(f) and os.access(f, os.X_OK):
+                return f
+    return None
+
+
 def _find_python():
     """An interpreter that has the extra installed. The CLI may run on the bare base python (as the hooks do), so also
     look at the uv tool environment: next to the mememo script on POSIX, under `uv tool dir` on Windows."""
-    import shutil
-
     exe = "python.exe" if os.name == "nt" else "python"
     sub = "Scripts" if os.name == "nt" else "bin"
     found = [sys.executable]
-    script = shutil.which("mememo")
+    script = _which("mememo")
     if script:
         found.append(os.path.join(os.path.dirname(os.path.realpath(script)), exe))
-    uv = shutil.which("uv")
+    uv = _which("uv")
     if uv:
         try:
             tools = subprocess.run([uv, "tool", "dir"], capture_output=True, text=True, creationflags=_NO_WINDOW).stdout
