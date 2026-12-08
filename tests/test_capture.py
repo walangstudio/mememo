@@ -557,12 +557,12 @@ def test_odd_model_replies_cannot_end_a_run_or_leave_the_lock(monkeypatch):
         ]
 
     old = seed_note("The rocket build runs on host acme-1", body="b")
-    real = capture.search.search
+    real = capture._candidates
     monkeypatch.setattr(
-        capture.search,
-        "search",
-        lambda ix, claim, *a, **k: (
-            (_ for _ in ()).throw(RuntimeError("boom")) if "zebra" in claim else real(ix, claim, *a, **k)
+        capture,
+        "_candidates",
+        lambda ix, text, *a, **k: (
+            (_ for _ in ()).throw(RuntimeError("boom")) if "zebra" in text else real(ix, text, *a, **k)
         ),
     )
     fake = Fake(
@@ -579,4 +579,117 @@ def test_odd_model_replies_cannot_end_a_run_or_leave_the_lock(monkeypatch):
     assert (
         by["The zebra service listens on port 6543"]["status"] == "new"
         and by["The zebra service listens on port 6543"]["tries"] == 1
+    )
+
+
+def cand_ids(text, lane="global"):
+    ix = index.connect()
+    index.sweep(ix)
+    return [c["id"] for c in capture._candidates(ix, text, lane)]
+
+
+def test_candidates_find_the_note_by_a_rare_name_without_a_relevance_gate():
+    old = store.add_card("global", "z", "project", "zebra 0.4 released: tag v0.4 pushed, five assets", "b")[0]
+    for i in range(12):
+        store.add_card("global", f"other{i}", "project", f"Routine build {i} finished on the shared runner pool", "b")
+    claim = "The newest tag was created after the merge on main and the release assets were published later"
+    assert old in cand_ids(claim + " zebra done")  # one rare word among many generic ones: search.search drops it
+
+
+def test_candidates_include_newest_cards_of_the_same_project_by_name_or_path():
+    lane = "repos/acme/zebra"
+    a = store.add_card(lane, "state", "project", "Build is green on abc1234", "b")[0]  # the name is only in the path
+    b = store.add_card("global", "q", "project", "zebra tier one done", "b")[0]
+    c = store.add_card("global", "r", "project", "zebra tier two done", "b")[0]
+    for i in range(15):
+        store.add_card("global", f"o{i}", "project", f"Tagged {i} with pushed merged released words", "b")
+    ids = cand_ids("Tagged 0.5, pushed, merged and released words", lane)
+    assert a in ids and len(ids) <= 10 and len(ids) == len(set(ids))
+    ids = cand_ids("zebra 0.5 tagged pushed merged released", "global")
+    assert b in ids and c in ids
+
+
+def test_candidates_bodies_are_cut_and_prose_best_match_is_offered():
+    write_prose = os.path.join(store.mem_root(), "global", "zebra-notes.md")
+    os.makedirs(os.path.dirname(write_prose), exist_ok=True)
+    with open(write_prose, "w", encoding="utf-8") as f:
+        f.write(
+            "---\ndescription: zebra notes\n---\nThe zebra staging port is 5433 and the host is acme-1. " + "pad " * 400
+        )
+    store.add_card("global", "c", "project", "Unrelated card about rocket", "x" * 2000)
+    ix = index.connect()
+    index.sweep(ix)
+    got = capture._candidates(ix, "zebra staging port is 6543 now", "global")
+    assert got[0]["id"] == "global/zebra-notes.md" and not got[0]["id"].startswith("m-")
+    ask = capture._ask_note(ix, got[0])
+    assert len(ask["start"]) <= 600
+
+
+def test_candidates_merge_in_what_search_returns(monkeypatch):
+    extra = store.add_card("global", "e", "project", "completely different wording here", "b")[0]
+    real = capture.search.search
+    monkeypatch.setattr(
+        capture.search,
+        "search",
+        lambda ix, q, *a, **k: [h for h in real(ix, "wording here", None, state=False)],
+    )
+    assert extra in cand_ids("zebra zebra tag")
+
+
+def test_step_one_names_the_project_and_flags_unclear_ones(monkeypatch):
+    monkeypatch.setattr(live, "repos", lambda: {"repos/acme/rocket": "x"})
+    turn("is it pushed now", sid="a")
+    capture._db().execute("update turns set lane='repos/acme/zebra'")
+    turn("ok so what about the thing", reply="The rocket repo is clean", sid="b")
+    turn("it is pushed now, tag v1 is up", sid="b")
+    fake = Fake(
+        haiku=lambda b: [
+            {"n": b[2]["n"], "kind": "new_fact", "claim": "Tag v1 is pushed", "quote": "tag v1 is up", "unclear": True}
+        ]
+    )
+    capture.run(fake)
+    b = batch_of(fake)
+    assert b[0]["project"] == "zebra" and b[2]["project"] == "rocket"
+    assert "name its project" in capture.ONE
+    assert "unclear which project" in items("waiting")[0]["hold"]
+
+
+def test_every_older_state_note_is_asked_for_and_unsure_shows_the_closest_old_notes(capsys):
+    assert "EVERY" in capture.TWO
+    a = seed_note("The zebra service listens on port 5433", body="host acme-1")
+    b = seed_note("The zebra service listens on port 5434", body="host acme-2")
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle([a, b], op="unsure"))
+    (it,) = items("waiting")
+    assert set(json.loads(it["near"])) == {a, b}
+    text = capture.listing(capture._db())
+    assert a in text and b in text and "--replaces" in text
+    cli.main(["review", "accept", str(it["id"]), "--replaces", "m-notacandidate"])
+    assert not items("applied")
+    cli.main(["review", "accept", str(it["id"]), "--replaces", a])
+    assert [r["card"] is not None for r in items("applied")] == [True]
+    ix = index.connect()
+    index.sweep(ix)
+    from mememo import search
+
+    claims = [h["claim"] for h in search.search(ix, "zebra service port", state=False)]
+    assert "The zebra service listens on port 5433" not in claims and "The zebra service listens on port 5434" in claims
+
+
+def test_prose_replacement_is_proposed_for_review_only_and_says_so():
+    path = os.path.join(store.mem_root(), "global", "zebra-notes.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("---\ndescription: zebra notes\n---\n2026-01-01 The zebra staging port is 5433 on host acme-1.\n")
+    capture.set_mode("auto")
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle(["global/zebra-notes.md"]))
+    assert items("waiting") and not items("applied")
+    assert "an older file says" in capture.listing(capture._db()) and "zebra-notes.md" in capture.listing(capture._db())
+    con = capture._db()
+    capture.apply(con, items("waiting")[0]["id"])
+    ix = index.connect()
+    index.sweep(ix)
+    assert (
+        ix.execute("select count(*) from chunks where path like '%zebra-notes.md' and superseded=1").fetchone()[0] == 1
     )
