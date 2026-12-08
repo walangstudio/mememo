@@ -294,6 +294,7 @@ def main(argv=None):
     s = sub.add_parser("review", help="list, accept, reject or undo captured notes")
     s.add_argument("action", nargs="?", choices=["accept", "reject", "undo"])
     s.add_argument("ids", nargs="*", help="item numbers, or all")
+    s.add_argument("--replaces", action="append", help="with accept: a closest old card id shown by review")
     s.set_defaults(fn=capture.cmd_review)
     for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to cp1252
         if hasattr(stream, "reconfigure"):
