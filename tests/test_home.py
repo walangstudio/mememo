@@ -39,6 +39,7 @@ def world(tmp_path, monkeypatch):
         "proj": tmp_path / "proj",
         "other": tmp_path / "other",
     }
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(w["user_cfg"]))
     for key in ("user_cfg", "other"):
         w[key].mkdir(parents=True)
     (w["proj"] / ".claude").mkdir(parents=True)
@@ -84,7 +85,7 @@ def fire(w, event, prompt="", cwd=None, project=None, root=True, extra_env=None)
     ):
         if cfg.exists():
             try:
-                hooks = json.loads(cfg.read_text())["hooks"]
+                hooks = json.loads(cfg.read_text()).get("hooks", {})
             except ValueError:  # Claude Code runs no hooks from a file it cannot parse
                 continue
             for entry in hooks.get(event, []):
@@ -115,7 +116,9 @@ def test_install_binds_the_home_and_rejects_unsafe_ones(world):
     cfg = world["proj"] / ".claude" / "settings.json"
     install(cfg, world["work"])
     cmds = [h["command"] for es in json.loads(cfg.read_text())["hooks"].values() for e in es for h in e["hooks"]]
-    assert len(cmds) == 3 and all(c.endswith(f'--home "{str(world["work"]).replace(chr(92), "/")}"') for c in cmds)
+    assert len(cmds) == 3 and all(
+        c.endswith(f'--home "{str(world["work"]).replace(chr(92), "/")}" --project') for c in cmds
+    )
     install(cfg, world["personal"])  # rebinding replaces, never doubles
     assert len(json.loads(cfg.read_text())["hooks"]["UserPromptSubmit"]) == 1
     for bad in ('a"b', "a$HOME", "a`b", "100%"):
@@ -265,3 +268,97 @@ def test_vector_search_is_asked_only_in_the_project_home(world):
     assert "main office" in out and "garden office" not in out
     assert (world["work"] / "vectors.log").exists()
     assert tree(world["personal"]) == before
+
+
+def test_global_and_project_install_on_the_same_home_answer_once(world):
+    install(world["user_cfg"] / "settings.json", world["work"])
+    install(world["proj"] / ".claude" / "settings.json", world["work"])
+    assert len(fire(world, "SessionStart")) == 1
+    assert len(fire(world, "UserPromptSubmit", "when and where does standup happen")) == 1
+    assert len(fire(world, "UserPromptSubmit", "when and where does standup happen", cwd=world["other"])) == 1
+
+
+def test_lookup_goes_on_past_settings_without_a_mememo_hook(world):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    (world["proj"] / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"allow": []}}))
+    install(world["proj"] / ".claude" / "settings.local.json", world["work"])
+    out = "\n".join(fire(world, "UserPromptSubmit", "when and where does standup happen"))
+    assert "main office" in out and "garden office" not in out
+    sub = world["proj"] / "src"
+    sub.mkdir()
+    (sub / ".claude").mkdir()
+    (sub / ".claude" / "settings.json").write_text("{}")
+    out = "\n".join(
+        fire(world, "UserPromptSubmit", "when and where does standup happen", cwd=sub, project=world["proj"])
+    )
+    assert "main office" in out and "garden office" not in out
+
+
+def test_a_bound_project_below_where_claude_started_silences_the_global_home(world):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    nested = world["proj"] / "nested"
+    (nested / ".claude").mkdir(parents=True)
+    install(nested / ".claude" / "settings.json", world["work"])
+    ask = "when and where does standup happen"
+    assert fire(world, "UserPromptSubmit", ask, cwd=nested, project=world["other"]) == [] or all(
+        "garden office" not in x for x in fire(world, "UserPromptSubmit", ask, cwd=nested, project=world["other"])
+    )
+    assert tree(world["personal"]) == world["before"]["personal"]
+
+
+def test_an_error_in_the_check_means_silence_and_a_log_line(world):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    (world["proj"] / ".claude" / "settings.json").write_bytes(b"\xff\xfe\x00 not utf-8")
+    assert fire(world, "UserPromptSubmit", "when and where does standup happen") == []
+    assert "ERROR binding" in (world["personal"] / "hook.log").read_text()
+
+
+@pytest.fixture
+def human(world, monkeypatch):
+    from mememo import binding
+
+    monkeypatch.setattr(binding, "bound", None)
+    monkeypatch.setattr(binding, "why", "default")
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    install(world["proj"] / ".claude" / "settings.json", world["work"])
+    monkeypatch.chdir(world["proj"])
+    return world
+
+
+def status_home(capsys):
+    cli.main(["status"])
+    return capsys.readouterr().out.splitlines()[0]
+
+
+def test_a_human_in_a_bound_project_uses_that_projects_home(human, capsys):
+    line = status_home(capsys)
+    assert "work mem" in line and "bound by" in line and "settings.json" in line
+    cli.main(["add", "--claim", "Retro is on Thursdays", "--body", "noted"])
+    assert any("Retro" in (human["work"] / "memory" / "global" / f).read_text() for f in ["notes.md"])
+    assert not (human["personal"] / "memory" / "global" / "notes.md").exists()
+
+
+def test_home_precedence_flag_then_env_then_project_then_default(human, capsys, monkeypatch):
+    from mememo import binding
+
+    cli.main(["--home", str(human["personal"]), "status"])
+    out = capsys.readouterr().out
+    assert "personal mem" in out.splitlines()[0] and "(--home)" in out.splitlines()[0]
+    monkeypatch.setattr(binding, "bound", None)
+    monkeypatch.setenv("MEMEMO_HOME", str(human["personal"]))
+    line = status_home(capsys)
+    assert "personal mem" in line and "(MEMEMO_HOME)" in line
+    monkeypatch.delenv("MEMEMO_HOME")
+    monkeypatch.setattr(binding, "bound", None)
+    monkeypatch.setattr(binding, "why", "x")
+    monkeypatch.chdir(human["other"])  # no project settings here: the default home, which this test does not open
+    cli._pick_home(None)
+    assert binding.bound is None and binding.why == "x"
+    assert binding.project_home(str(human["other"])) is None
+
+
+def test_install_is_not_redirected_by_the_home_choice(human, tmp_path):
+    target = tmp_path / "x" / "settings.json"
+    cli.main(["--home", str(human["personal"]), "install", "--settings", str(target)])
+    text = target.read_text()
+    assert "--home" not in text and "--project" in text

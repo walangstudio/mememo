@@ -84,7 +84,11 @@ def main():
         return
     t = time.perf_counter()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
-    if binding.yields(data, DEFAULT_HOME):
+    try:
+        if binding.yields(data, DEFAULT_HOME):
+            return
+    except Exception as e:  # not knowing whose memory this is, say nothing rather than the wrong home's notes
+        _log(f"ERROR binding {type(e).__name__}: {e}")
         return
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
@@ -114,9 +118,12 @@ def _log(line):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[:1] == ["--home"] and len(args) > 1:  # hooks and the advertised command are bound to one home
-        binding.bind(args[1])
-        args = args[2:]
+    while args[:1] in (["--home"], ["--project"]) and (args[0] == "--project" or len(args) > 1):
+        if args[0] == "--home":  # hooks and the advertised command are bound to one home
+            binding.bind(args[1])
+            args = args[2:]
+        else:  # installed in a project's settings
+            binding.project, args = True, args[1:]
     if args:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
         from mememo import cli
 
