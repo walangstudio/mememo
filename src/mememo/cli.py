@@ -8,24 +8,107 @@ import sqlite3
 import sys
 import time
 
-from . import __version__, index, search, store
+from . import __version__, binding, capture, index, live, notes, search, store, vectors
 
 
 def _lane(arg):
     return store.GLOBAL if arg in (None, "global") else store.lane_for(os.getcwd()) if arg == "here" else arg
 
 
+def _check_refs(con, refs):
+    for ref in refs:
+        what = "card_id=?" if ref.startswith("m-") else "path=? and card_id is null"
+        if not con.execute(f"select 1 from chunks where {what}", (ref,)).fetchone():
+            sys.exit(
+                f"mememo: nothing to supersede at {ref!r}: use a card id (m-...), or the path of a file with prose"
+            )
+
+
+def _older_versions(con, cid, claim):
+    """Live notes that share most of the claim's words, so a forgotten --supersedes is noticed while it is cheap."""
+    ts = search.terms(claim)
+    out = {}
+    for h in search.search(con, claim, k=12, state=False, skip=cid, semantic=False):
+        if h["type"] == "project" and search._matched(ts, h["claim"]) * 2 >= len(ts) > 1:
+            out.setdefault(h["card_id"] or h["path"], h)
+    return list(out.items())[:3]
+
+
 def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
+    if a.supersedes:
+        refs = store.refs(a.supersedes)
+        try:
+            con = index.connect()
+            index.sweep(con)
+            _check_refs(con, refs)
+        except sqlite3.Error as e:  # saving the note matters more than checking the link
+            print(f"mememo: could not check --supersedes ({e})", file=sys.stderr)
+        a.supersedes = ", ".join(refs)
     try:
         cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, a.supersedes, a.src)
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
     try:
-        index.sweep()
+        con = index.connect()
+        index.sweep(con)
+        older = _older_versions(con, cid, a.claim) if a.type == "project" else []
     except sqlite3.Error as e:  # the card is on disk; the next sweep indexes it
         print(f"mememo: saved but not indexed yet ({e})", file=sys.stderr)
+        return
+    if older:
+        print(f"possible older versions, still live. If this replaces one: supersede {cid} <id or path>")
+        for ref, h in older:
+            scope = "" if h["card_id"] else " (replaces all prose in this file)"
+            print(f"  {ref}{scope} {h['date'] or 'undated'} {h['claim'][:160]}")
+
+
+def _replaces(con, start, target):
+    """Does any card in start replace target, directly or through other cards? That link back would hide both."""
+    todo, seen = list(start), set()
+    while todo:
+        ref = todo.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        for (linked,) in con.execute(
+            "select distinct supersedes from chunks where card_id=? and current=1 and supersedes is not null", (ref,)
+        ):
+            if target in store.refs(linked):
+                return True
+            todo += store.refs(linked)
+    return False
+
+
+def cmd_supersede(a):
+    con = index.connect()
+    index.sweep(con)
+    row = con.execute("select path from chunks where card_id=? and current=1", (a.new,)).fetchone()
+    if not row:
+        sys.exit(f"mememo: no card {a.new}")
+    old = store.refs(",".join(a.old))
+    if not a.undo:
+        _check_refs(con, old)
+        if a.new in old:
+            sys.exit("mememo: a card cannot supersede itself")
+        if _replaces(con, old, a.new):
+            sys.exit(
+                f"mememo: {a.new} is already replaced by one of those; undo that first: supersede --undo <new> <old>"
+            )
+    try:
+        store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo)
+    except (ValueError, OSError) as e:
+        sys.exit(f"mememo: {e}")
+    index.sweep(con)
+    print(f"{a.new} {'no longer' if a.undo else 'now'} supersedes {', '.join(old)}")
+    for ref in [r for r in old if not a.undo and not r.startswith("m-")]:
+        hidden, live = con.execute(
+            "select coalesce(sum(superseded), 0), coalesce(sum(1 - superseded), 0) from chunks"
+            " where current=1 and card_id is null and path=?",
+            (ref,),
+        ).fetchone()
+        print(f"  {ref}: {hidden} prose note(s) hidden, {live} dated later and still live; its cards are untouched")
 
 
 def cmd_search(a):
@@ -38,6 +121,30 @@ def cmd_search(a):
         print(f"{search._label(h)} {h['claim']}")
         if a.full and h["body"]:
             print("    " + h["body"].replace("\n", "\n    "))
+
+
+def cmd_live(a):
+    live.remember(os.getcwd())
+    known = live.repos()
+    here = store.lane_for(os.getcwd())
+    pick = [k for k in known if a.repo.lower() in (k, k[6:], k.rsplit("/", 1)[1])] if a.repo else [here]
+    if len(pick) != 1 or pick[0] not in known:
+        names = ", ".join(sorted(k[6:] for k in pick if k in known) or sorted(k[6:] for k in known)) or "none yet"
+        sys.exit(f"mememo: which repo is {a.repo or 'this folder'!r}? Known: {names}")
+    print(live.block(pick[0], max_age=0))
+
+
+def cmd_notes(a):
+    con = index.connect()
+    index.sweep(con)
+    found = notes.collect(con, a.repo, a.mentions)
+    if a.json:
+        print(json.dumps(found, ensure_ascii=False, indent=2))
+        return
+    if not found:
+        print(f"no live notes about {a.repo}")
+    for n in found:
+        print(f"[{n['ref']} {n['type']} {n['date'] or 'undated'} | {n['path']}] {n['claim']}")
 
 
 def cmd_show(a):
@@ -71,7 +178,7 @@ def cmd_status(a):
     con = index.connect()
     index.sweep(con)
     q = lambda s: con.execute(s).fetchone()[0]  # noqa: E731
-    print(f"mememo {__version__}  home {store.home()}")
+    print(f"mememo {__version__}  home {store.home()} ({binding.why})")
     print(
         f"files {q('select count(*) from files')}  chunks live {q('select count(*) from chunks where current=1 and superseded=0')}"
         f"  superseded {q('select count(*) from chunks where superseded=1')}  old {q('select count(*) from chunks where current=0')}"
@@ -93,6 +200,8 @@ def cmd_status(a):
 
 def cmd_import(a):
     src = os.path.expanduser(a.src)
+    if not store.valid_lane(_lane(a.lane)):
+        sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
     dest = os.path.join(store.mem_root(), *_lane(a.lane).split("/"))
     os.makedirs(dest, exist_ok=True)
     n = 0
@@ -112,12 +221,13 @@ def cmd_restore(a):
     index.sweep()
 
 
-def hook_command():
-    return search.cli_command().replace(search.base_python(), search.base_python(windowed=True), 1)
+def hook_command(home=None, project=False):
+    cmd = search.cli_command(home) + (" --project" if project else "")
+    return cmd.replace(search.base_python(), search.base_python(windowed=True), 1)
 
 
-def hooks_config():
-    cmd = hook_command()
+def hooks_config(home=None, project=False):
+    cmd = hook_command(home, project)
     h = lambda **kw: [{**kw, "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]  # noqa: E731
     stop = [{"hooks": [{"type": "command", "command": cmd, "timeout": 60, "async": True}]}]
     return {"SessionStart": h(matcher="startup|clear|compact"), "UserPromptSubmit": h(), "Stop": stop}
@@ -125,13 +235,18 @@ def hooks_config():
 
 def cmd_install(a):
     path = os.path.expanduser(a.settings)
+    try:
+        home = binding.check(binding.clean(a.home)) if a.home else None
+    except ValueError as e:
+        sys.exit(f"mememo: {e}")
     cfg = {}
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
         shutil.copy2(path, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}")
     hooks = cfg.setdefault("hooks", {})
-    for event, entries in hooks_config().items():
+    project = not binding._same(path, binding.user_settings())
+    for event, entries in hooks_config(home, project).items():
         kept = [
             e
             for e in hooks.get(event, [])
@@ -145,12 +260,36 @@ def cmd_install(a):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
-    print(f"installed mememo hooks into {path}" + ("" if a.keep_auto_memory else " (autoMemoryEnabled=false)"))
+    if home:
+        binding.remember_home(home)
+    print(
+        f"installed mememo hooks into {path}"
+        + (f" bound to {home}" if home else "")
+        + ("" if a.keep_auto_memory else " (autoMemoryEnabled=false)")
+    )
+
+
+def _pick_home(explicit):
+    """--home, else MEMEMO_HOME, else the home the project's settings name for this folder, else ~/.mememo."""
+    if explicit:
+        binding.bind(explicit)
+    elif binding.bound:  # the hook entry already bound it
+        return
+    elif os.environ.get("MEMEMO_HOME"):
+        binding.why = "MEMEMO_HOME"
+    else:
+        try:
+            found = binding.project_home(os.getcwd())
+        except (OSError, ValueError) as e:
+            sys.exit(f"mememo: cannot tell whose memory this folder uses: {e}. Name it with --home <folder>.")
+        if found:
+            binding.bind(found[0], f"bound by {found[1]}")
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="mememo", description="Unlimited local memory for coding agents.")
     p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--home", dest="use_home", help="memory folder to use; see 'status' for which one is in effect")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("add", help="save a memory card")
     s.add_argument("--claim", required=True)
@@ -158,15 +297,28 @@ def main(argv=None):
     s.add_argument("--type", default="project", choices=store.TYPES)
     s.add_argument("--topic", default="notes")
     s.add_argument("--lane", help="global (default), here, or an explicit lane path")
-    s.add_argument("--supersedes")
+    s.add_argument("--supersedes", help="card ids or memory file paths this replaces, comma-separated")
     s.add_argument("--src")
     s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("supersede", help="mark older notes as replaced by an existing card")
+    s.add_argument("new", help="card id (m-...)")
+    s.add_argument("old", nargs="+", help="card ids or memory file paths")
+    s.add_argument("--undo", action="store_true", help="remove the link instead")
+    s.set_defaults(fn=cmd_supersede)
     s = sub.add_parser("search", help="search memory")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
     s.add_argument("--full", action="store_true", help="print bodies")
     s.add_argument("--all", action="store_true", help="include superseded and deleted")
     s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("live", help="ask a repo's remote for its branches and tags now")
+    s.add_argument("repo", nargs="?", help="name or owner/name of a checkout mememo has seen; default: this folder")
+    s.set_defaults(fn=cmd_live)
+    s = sub.add_parser("notes", help="list every live note about a repo or lane")
+    s.add_argument("repo", help="repo name, owner/name or lane")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--mentions", action="store_true", help="also notes that name the repo only in their body")
+    s.set_defaults(fn=cmd_notes)
     s = sub.add_parser("show", help="print a card (m-...) or memory file path")
     s.add_argument("ref")
     s.set_defaults(fn=cmd_show)
@@ -174,6 +326,12 @@ def main(argv=None):
     s.add_argument("--rebuild", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+    s = sub.add_parser("vectors", help="optional meaning-based search (needs the mememo[vectors] extra)")
+    s.add_argument("action", choices=("on", "off", "status"))
+    s.add_argument("--from", dest="source", help="folder with the model files, for machines without internet")
+    s.add_argument("--models", help="where to keep the model (shared between homes); default ~/.cache/mememo/models")
+    s.add_argument("--python", help="interpreter that has the extra installed; default: found automatically")
+    s.set_defaults(fn=vectors.cmd)
     s = sub.add_parser("import", help="copy markdown memory files (e.g. a Claude memory dir)")
     s.add_argument("src")
     s.add_argument("--lane")
@@ -184,12 +342,25 @@ def main(argv=None):
     s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("install", help="add hooks to a Claude Code settings file")
     s.add_argument("--settings", default="~/.claude/settings.json")
+    s.add_argument(
+        "--home", help="memory folder these hooks use, e.g. for one project; default: MEMEMO_HOME or ~/.mememo"
+    )
     s.add_argument("--keep-auto-memory", action="store_true")
     s.set_defaults(fn=cmd_install)
+    s = sub.add_parser("capture", help="automatic capture of notes from finished turns (default off)")
+    s.add_argument("action", choices=["on", "auto", "off", "status", "run"])
+    s.set_defaults(fn=capture.cmd_capture)
+    s = sub.add_parser("review", help="list, accept, reject or undo captured notes")
+    s.add_argument("action", nargs="?", choices=["accept", "reject", "undo"])
+    s.add_argument("ids", nargs="*", help="item numbers, or all")
+    s.add_argument("--replaces", action="append", help="with accept: a closest old card id shown by review")
+    s.set_defaults(fn=capture.cmd_review)
     for stream in (sys.stdin, sys.stdout, sys.stderr):  # Windows pipes default to cp1252
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     a = p.parse_args(argv)
+    if a.fn is not cmd_install:
+        _pick_home(a.use_home)
     a.fn(a)
 
 

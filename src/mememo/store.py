@@ -1,5 +1,7 @@
 """Memory files: paths, lanes, frontmatter, cards, secrets. Stdlib only (hook path)."""
 
+import binascii
+import contextlib
 import hashlib
 import os
 import re
@@ -11,22 +13,82 @@ TYPES = ("user", "feedback", "project", "reference")
 
 _HEAD = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 _META = re.compile(r"^id:\s*(m-[0-9a-z]+)\s*(.*)$")
+_PASS = r"(?:passwords?|passwd|pwd)"
+_KEY = r"(?:secret|token|api_?key|access_?key|private_?key)"
+_VALUE = r"(?:(?=[^\s\"'`]{0,200}\d)[^\s\"'`,;<>${}()*]{6,}|[^\s\"'`,;<>${}()*]{16,})"
+_PLAIN = r"(?![\d.,:/TZ-]+(?:[\s)\"'`,;]|$))"  # a count, date or time: "max_token: 128000"
+_NOT_VAR = r"(?!\$(?:[A-Z_][A-Z0-9_]*'|[{(]))"  # '$PASS' and '${x}' are placeholders, '$ecret' is a password
+_FAKE = r"<[^<>\n]{1,60}>|(?i:required|optional|string|change[-_]?me|password|passwd|pass|secret|example|x+|\*+|\.+)"
+_REAL = rf"(?!(?:{_FAKE})(?:[\s\"']|\Z))"
+_REAL_QUOTED = rf"(?!(?:{_FAKE})(?:[\"']|\Z))"  # "secret" is a placeholder, "secret garden" is a password
+_BASIC = re.compile(r"(?i)\bAuthorization[\"']?\s{0,9}[:=]\s{0,9}[\"']?Basic\s{1,9}([A-Za-z0-9+/]{4,}={0,2})")
 _SECRETS = [
     re.compile(p)
     for p in (
         r"AKIA[0-9A-Z]{16}",
         r"gh[pousr]_[A-Za-z0-9]{36}",
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)://[^\s:/]+:[^\s@]+@\S+",
-        r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        # through its END line, or over the base64 lines of a cut-off key; a bare header in prose hides nothing else
+        r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN)[\s\S]){0,20000}?"
+        r"-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----"
+        r"|(?:\s+(?:Proc-Type|DEK-Info):\s*\S+|\s+(?:Version|Comment):[^\n]{0,80})*"
+        r"(?:\s+[A-Za-z0-9+/=]{16,})+(?:\s+[A-Za-z0-9+/=]+\Z)?)?",
+        r"\bxapp-[A-Za-z0-9-]{20,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"glpat-[A-Za-z0-9_-]{20,}",
+        r"\bhf_[A-Za-z0-9]{30,}",
+        r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
+        rf"\bcurl\b[^\n]{{0,300}}?\s(?:-[A-Za-z]{{0,8}}u|--user)[ =]?"
+        rf"(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{3,}}'?|\"[^\":\n]{{1,100}}:(?!\$){_REAL_QUOTED}[^\"\n]{{3,}}\"?"
+        rf"|[^\s:\"']{{1,100}}:(?!\$){_REAL}[^\s\"']{{3,}})",
+        rf"(?i:password)\s{{0,9}}=\s{{0,9}}"
+        rf"(?:\"(?!\$){_REAL_QUOTED}[^\"\n]{{6,200}}\"|'{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{6,200}}')",
+        r"://[^\s:/@]{0,200}:[^\s@/]{1,200}@\S+",
+        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{0,200}:[^\s@]{1,200}@\S+",
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
         r"(?i)(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?[A-Za-z0-9_\-/+=]{20,}",
+        r"sk-ant-[A-Za-z0-9_-]{20,}",
+        r"sk-proj-[A-Za-z0-9_-]{20,}",
+        r"\bsk-[A-Za-z0-9_-]{32,}",
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*",
+        r"AIza[0-9A-Za-z_-]{35}",
+        r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}",
+        r"\bnpm_[A-Za-z0-9]{36}",
+        # NAME_PASS=..., password: ...: a value with a digit, or a long one; "token: see the README" is prose
+        rf"(?:PASS|PWD)[A-Z0-9_]{{0,40}}\s{{0,9}}=\s{{0,9}}[\"']?{_VALUE}",
+        rf"{_KEY.upper()}[A-Z0-9_]{{0,40}}\s{{0,9}}=\s{{0,9}}[\"']?{_PLAIN}{_VALUE}",
+        rf"(?i){_PASS}\b[\"']?\s{{0,9}}[=:]\s{{0,9}}[\"']?{_VALUE}",
+        rf"(?i){_KEY}\b[\"']?\s{{0,9}}[=:]\s{{0,9}}[\"']?{_PLAIN}{_VALUE}",
     )
 ]
 
 
+def default_home():
+    return os.path.join(os.path.expanduser("~"), ".mememo")
+
+
 def home():
-    return os.environ.get("MEMEMO_HOME") or os.path.join(os.path.expanduser("~"), ".mememo")
+    return os.environ.get("MEMEMO_HOME") or default_home()
+
+
+def which(name):
+    """A program from PATH, never from the current folder: Windows looks there first, and a project may hold a planted
+    git.exe. Not shutil.which: it does the same, and before 3.12 ignores PATHEXT for a full path."""
+    exts = (
+        [e.lower() for e in (os.environ.get("PATHEXT") or ".exe;.cmd;.bat").split(";") if e]
+        if os.name == "nt"
+        else [""]
+    )
+    here = os.path.realpath(os.getcwd())
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip('"')
+        if not os.path.isabs(d) or os.path.normcase(os.path.realpath(d)) == os.path.normcase(here):
+            continue
+        for ext in exts:
+            found = os.path.join(d, name + ext)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                return found
+    return None
 
 
 def mem_root():
@@ -37,7 +99,12 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60] or "notes"
 
 
-LANE_RE = re.compile(r"^(global|repos/[a-z0-9._-]+/[a-z0-9._-]+|dirs/[a-z0-9-]+)$")
+LANE_RE = re.compile(r"(global|repos/[a-z0-9._-]+/[a-z0-9._-]+|dirs/[a-z0-9-]+)")
+
+
+def valid_lane(lane):
+    """A lane is a safe relative folder: "." and ".." (alone or dotted) would climb out of the memory folder."""
+    return bool(LANE_RE.fullmatch(lane)) and not any(set(part) <= {"."} for part in lane.split("/"))
 
 
 def _dir_lane(d):
@@ -53,38 +120,65 @@ def normalize_remote(url):
     return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
 
 
-def _origin_url(git):
-    gitdir = git
+def on_share(path):
+    """A path on another machine: Windows signs in there as soon as it is opened."""
+    return path.strip().replace("\\", "/").startswith("//")
+
+
+def git_dirs(git):
+    """(git dir, common dir) of a checkout, or None when its files point to a network share it is not on itself."""
+    gitdir = common = git
     if os.path.isfile(git):
-        with open(git, encoding="utf-8") as f:
-            gitdir = f.read().split("gitdir:", 1)[-1].strip()
-        gitdir = os.path.join(os.path.dirname(git), gitdir)
-        common = os.path.join(gitdir, "commondir")
-        if os.path.isfile(common):
-            with open(common, encoding="utf-8") as f:
-                gitdir = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+        to = read_text(git).split("gitdir:", 1)[-1].strip()
+        if on_share(to) and not on_share(git):
+            return None
+        gitdir = common = os.path.join(os.path.dirname(git), to)
+    pointer = os.path.join(gitdir, "commondir")
+    if os.path.isfile(pointer):
+        to = read_text(pointer).strip()
+        if on_share(to) and not on_share(git):
+            return None
+        common = os.path.normpath(os.path.join(gitdir, to))
+    return gitdir, common
+
+
+def read_text(path):
     try:
-        with open(os.path.join(gitdir, "config"), encoding="utf-8") as f:
-            cfg = f.read()
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
     except OSError:
-        return None
-    m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', cfg)
+        return ""
+
+
+def git_config(git):
+    """The text of a checkout's own git config (never read by git here), or ''."""
+    dirs = git_dirs(git)
+    return read_text(os.path.join(dirs[1], "config")) if dirs else ""
+
+
+def _origin_url(git):
+    m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', git_config(git))
     return m.group(1) if m else None
+
+
+def repo_root(cwd):
+    """The git checkout around cwd, or None."""
+    d = os.path.abspath(cwd or os.getcwd())
+    while not os.path.exists(os.path.join(d, ".git")):
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return d
 
 
 def lane_for(cwd):
     """repos/<owner>/<repo> for a git checkout with an origin, else dirs/<slug>."""
-    start = os.path.abspath(cwd or os.getcwd())
-    d = start
-    while True:
-        git = os.path.join(d, ".git")
-        if os.path.exists(git):
-            name = normalize_remote(_origin_url(git) or "")
-            return "repos/" + name if name and LANE_RE.match("repos/" + name) else _dir_lane(d)
-        parent = os.path.dirname(d)
-        if parent == d:
-            return _dir_lane(start)
-        d = parent
+    root = repo_root(cwd)
+    if not root:
+        return _dir_lane(os.path.abspath(cwd or os.getcwd()))
+    name = normalize_remote(_origin_url(os.path.join(root, ".git")) or "")
+    return "repos/" + name if name and valid_lane("repos/" + name) else _dir_lane(root)
 
 
 def parse_frontmatter(text):
@@ -151,7 +245,23 @@ def chunks(path, text):
             continue
         claim = f"{stem}: {desc}" + (f" / {heading}" if heading else "")
         for part in _pack(sec):
-            yield {"claim": claim, "body": part, "card_id": None, "date": None, "supersedes": None, "src": None}
+            yield {
+                "claim": claim,
+                "body": part,
+                "card_id": None,
+                "date": None,
+                "supersedes": None,
+                "src": None,
+                "heading": heading,
+            }
+
+
+def _is_basic(m):
+    """Basic credentials are base64 of user:password; "Basic Authentication" is prose."""
+    try:
+        return b":" in binascii.a2b_base64(m[1].rstrip("=") + "=" * (-len(m[1].rstrip("=")) % 4))
+    except ValueError:
+        return False
 
 
 def find_secret(text):
@@ -159,21 +269,43 @@ def find_secret(text):
         m = rx.search(text)
         if m:
             return m.group(0)
-    return None
+    return next((m.group(0) for m in _BASIC.finditer(text) if _is_basic(m)), None)
 
 
 def redact(text):
     for rx in _SECRETS:
         text = rx.sub("[REDACTED]", text)
-    return text
+    return _BASIC.sub(lambda m: "[REDACTED]" if _is_basic(m) else m.group(0), text)
 
 
-def new_id():
-    return "m-" + format(time.time_ns() // 1000, "x") + secrets.token_hex(4)
+def refs(supersedes):
+    """Card ids and memory file paths in a supersedes field."""
+    return [r.strip() for r in (supersedes or "").split(",") if r.strip()]
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
-    """Append a card to <lane>/<topic>.md, creating it with frontmatter. Returns (card_id, path)."""
+_last_id = 0
+
+
+def new_id(at=None):
+    """Ids sort by creation, or by at (epoch seconds) for something said earlier. The Windows clock can stand still for
+    15 ms, so never reuse a tick."""
+    global _last_id
+    if at is None:
+        tick = _last_id = max(time.time_ns() // 1000, _last_id + 1)
+    else:
+        tick = int(at * 1e6)
+    return "m-" + format(tick, "x") + secrets.token_hex(4)
+
+
+def made_at(card_id):
+    """Epoch seconds a card id stands for, or None for an id written by hand."""
+    m = re.fullmatch(r"m-([0-9a-f]{13})[0-9a-f]{8}", card_id)
+    return int(m[1], 16) / 1e6 if m else None
+
+
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None):
+    """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
+    Returns (card_id, path)."""
     claim = " ".join(claim.split())
     if not claim:
         raise ValueError("claim is required")
@@ -182,15 +314,56 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
     hit = find_secret(claim + "\n" + body)
     if hit:
         raise ValueError(f"refusing to store a secret-looking value: {hit[:12]}...")
-    if not LANE_RE.match(lane):
+    if not valid_lane(lane):
         raise ValueError(f"invalid lane {lane!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
     path = os.path.join(mem_root(), *lane.split("/"), slug(topic) + ".md")
+    root = os.path.realpath(mem_root())
+    if os.path.commonpath([root, os.path.realpath(path)]) != root:  # e.g. a symlinked lane folder
+        raise ValueError(f"lane {lane!r} points outside the memory folder")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    cid = new_id()
-    meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d')}"
+    cid = new_id(at)
+    meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d', time.localtime(at))}"
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
+    with _locked(path):
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            if new:
+                f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
+            f.write(card)
+    return cid, path
+
+
+def link_supersedes(path, card_id, old, undo=False):
+    """Add refs to an existing card's supersedes field, or remove them."""
+    with _locked(path):
+        with open(path, encoding="utf-8", newline="") as f:
+            lines = f.read().splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            m = _META.match(line.strip())
+            if not m or m.group(1) != card_id or not i or not _HEAD.match(lines[i - 1].rstrip()):
+                continue
+            meta = line.rstrip("\r\n")
+            found = re.search(r"\s*\|\s*supersedes:\s*([^|]*?)\s*(?=\||$)", meta)
+            have = refs(found.group(1)) if found else []
+            missing = [r for r in old if r not in have]
+            if undo and missing:
+                raise ValueError(f"{card_id} does not supersede {', '.join(missing)}")
+            keep = [r for r in have if r not in old] if undo else list(dict.fromkeys(have + old))
+            field = f" | supersedes: {', '.join(keep)}" if keep else ""
+            rest = meta[: found.start()] + field + (" " + meta[found.end() :]).rstrip() if found else meta + field
+            lines[i] = rest + line[len(meta) :]
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write("".join(lines))
+            os.replace(tmp, path)
+            return
+    raise ValueError(f"no card {card_id} in {path}")
+
+
+@contextlib.contextmanager
+def _locked(path):
     lock = path + ".lock"
     for _ in range(40):
         try:
@@ -207,12 +380,8 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
     else:
         raise TimeoutError(f"memory file locked: {lock}")
     try:
-        new = not os.path.exists(path)
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
-            if new:
-                f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
-            f.write(card)
+        yield
     finally:
         os.close(fd)
-        os.remove(lock)
-    return cid, path
+        with contextlib.suppress(OSError):  # taken over as stale: the write itself is done
+            os.remove(lock)

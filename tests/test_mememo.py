@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -254,3 +255,657 @@ def test_installed_commands_resolve_to_real_interpreters():
     r = subprocess.run([exe.strip('"'), "-I", "-S", hook.strip('"'), "--version"], capture_output=True, timeout=120)
     assert r.returncode == 0 and r.stdout.strip()
     assert "pythonw.exe" in cli.hook_command() if os.name == "nt" else cli.hook_command() == cmd
+
+
+def card(rel, cid, date, claim, body="noted", supersedes=None, type_="project"):
+    """Append a card with a chosen date, as another day's session would have."""
+    p = os.path.join(store.mem_root(), *rel.split("/"))
+    head = "" if os.path.exists(p) else f"---\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n"
+    link = f" | supersedes: {supersedes}" if supersedes else ""
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(f"{head}\n## {claim}\nid: {cid} | date: {date}{link}\n{body}\n")
+
+
+def swept():
+    con = index.connect()
+    index.sweep(con)
+    return con
+
+
+def test_state_question_returns_the_newest_note():
+    write(
+        "global/project_rocket.md",
+        "---\ndescription: rocket gateway\n---\n"
+        + "\n\n".join(
+            f"## Current state (as of 2026-01-0{i})\nrocket version 0.{i} current state rocket" for i in (1, 2)
+        ),
+    )
+    write("global/other.md", "---\ndescription: other\n---\n## Current state\nThe current state and latest version.\n")
+    card("global/rocket-a.md", "m-a1", "2026-03-01", "rocket v0.4.0 released")
+    card("repos/o/rocket/rocket-b.md", "m-b1", "2026-06-01", "rocket v0.6.0 merged and tagged")
+    card("global/rocket-rule.md", "m-c1", "2026-06-02", "rocket: never push on Friday", type_="feedback")
+    con = swept()
+    for q in ("what is the current state of rocket", "what version is rocket on", "rocket where did we stop?"):
+        hits = search.search(con, q)
+        assert hits and "v0.6.0" in hits[0]["claim"], q
+
+
+def test_state_question_without_a_subject_uses_the_lane():
+    card("repos/o/rocket/s.md", "m-a1", "2026-03-01", "rocket v0.4.0 released")
+    card("repos/o/rocket/s.md", "m-a2", "2026-06-01", "rocket v0.6.0 merged")
+    card("repos/o/plane/s.md", "m-a3", "2026-07-01", "plane v9 merged")
+    con = swept()
+    hits = search.search(con, "where did we stop?", "repos/o/rocket")
+    assert "v0.6.0" in hits[0]["claim"] and not any("plane" in h["claim"] for h in hits)
+    assert search.search(con, "where did we stop?") == []
+
+
+def test_old_unique_fact_is_not_buried_by_recent_notes():
+    card("global/old.md", "m-a1", "2024-01-01", "The zebra cluster needs kernel flag nohz")
+    for i in range(8):
+        card("global/new.md", f"m-b{i}", "2026-06-01", f"The cluster upgrade step {i} is done")
+    assert "nohz" in search.search(swept(), "zebra cluster kernel flag")[0]["claim"]
+
+
+def test_prose_date_comes_from_its_text_not_a_fresh_checkout():
+    write("global/p.md", "---\ndescription: p\n---\n## Status (2026-02-03)\nzebra plan due 2999-01-01\n\nzebra idea\n")
+    con = swept()
+    assert {r[0] for r in con.execute("select date from chunks")} == {"2026-02-03"}
+
+
+def test_supersedes_accepts_a_file_and_several_cards():
+    write("global/legacy.md", "---\ndescription: legacy\n---\n2026-01-01: zebra host is alpha\n")
+    card("global/z.md", "m-a1", "2026-02-01", "zebra host is beta", supersedes="global/legacy.md")
+    card("global/z2.md", "m-b1", "2026-02-01", "zebra host moved once")
+    card("global/z2.md", "m-b2", "2026-02-02", "zebra host is gamma", supersedes="m-b1, m-a1")
+    card("global/z2.md", "m-b3", "2026-02-03", "zebra host is delta")
+    claims = {h["claim"] for h in search.search(swept(), "zebra host")}
+    assert claims == {"zebra host is gamma", "zebra host is delta"}
+
+
+def test_digest_shows_live_claims_only():
+    card("global/a.md", "m-a1", "2026-01-01", "rocket push is held")
+    card("global/a.md", "m-a2", "2026-01-02", "rocket v2 is released", supersedes="m-a1")
+    card("global/b.md", "m-b1", "2026-01-01", "plane review is pending")
+    card("global/c.md", "m-c1", "2026-01-03", "plane review is done", supersedes="m-b1")
+    text = search.digest(swept(), "global")
+    assert "rocket v2 is released" in text and "plane review is done" in text
+    assert "push is held" not in text and "review is pending" not in text
+
+
+def test_repeated_state_question_does_not_fall_back_to_older_notes(home):
+    env = {**os.environ, "MEMEMO_HOME": str(home)}
+    card("global/r.md", "m-a1", "2026-06-01", "rocket v0.4.0 released")
+    card("global/r2.md", "m-a2", "2026-06-02", "rocket v0.6.0 released")
+    swept().close()
+    ask = {
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "rocket current version",
+        "session_id": "s",
+        "cwd": str(home),
+    }
+    for _ in range(2):
+        assert "v0.6.0" in run_hook(ask, env)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_add_rejects_unknown_supersedes_and_supersede_links_later(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["add", "--claim", "rocket v2 released", "--supersedes", "m-nope"])
+    cli.main(["add", "--claim", "rocket gateway v1 released to production"])
+    old = capsys.readouterr().out.split()[1]
+    cli.main(["add", "--claim", "rocket gateway v2 released to production", "--topic", "later"])
+    out = capsys.readouterr().out
+    new = out.split()[1]
+    assert old in out  # named as a possible older version
+    cli.main(["supersede", new, old])
+    assert [h["card_id"] for h in search.search(index.connect(), "rocket gateway production")] == [new]
+
+
+def test_upgrade_reindexes_without_losing_old_chunks():
+    old, _ = store.add_card("global", "db", "project", "zebra db is on port 1", "said")
+    write("global/gone.md", "---\ndescription: gone\n---\nThe zebra key rotates monthly.\n")
+    con = swept()
+    os.remove(os.path.join(store.mem_root(), "global", "gone.md"))
+    index.sweep(con)
+    con.execute("pragma user_version=0")
+    con.execute("update chunks set superseded=1")
+    index.sweep(con)
+    assert search.search(con, "zebra db port")[0]["card_id"] == old
+    assert search.search(con, "zebra key rotates monthly", include_old=True)
+
+
+def test_next_day_note_beats_a_better_worded_one():
+    card("global/r1.md", "m-a1", "2026-06-01", "rocket rocket release", "rocket release rocket release")
+    card(
+        "global/r2.md", "m-a2", "2026-06-02", "rocket 0.6.3 merged; field test on the other machine is ok", "long " * 80
+    )
+    assert "0.6.3" in search.search(swept(), "latest rocket release")[0]["claim"]
+
+
+def test_passing_mention_and_detailed_question_are_not_state():
+    card("global/rocket.md", "m-a1", "2025-01-01", "rocket 1.2 released")
+    card("global/plane.md", "m-b1", "2026-06-01", "plane dev load works", "same trick as rocket")
+    con = swept()
+    assert "rocket 1.2" in search.search(con, "rocket latest version")[0]["claim"]
+    assert not search.is_state("why does the current parser walker drop nested generic edges in rocket")
+
+
+def superseded(con, path):
+    return [
+        r[0]
+        for r in con.execute("select superseded from chunks where path=? and card_id is null and current=1", (path,))
+    ]
+
+
+def test_replaced_prose_stays_replaced_after_later_edits():
+    write("global/legacy.md", "---\ndescription: legacy\n---\nzebra host is alpha\n")
+    card("global/legacy.md", "m-a1", "2026-02-03", "zebra host is beta", supersedes="global/legacy.md")
+    write("global/due.md", "---\ndescription: due\n---\n2026-01-02: zebra host alpha, due 2026-01-28\n")
+    card("global/x.md", "m-a2", "2026-01-08", "zebra host gamma", supersedes="global/due.md")
+    con = swept()
+    card("global/legacy.md", "m-a3", "2026-02-07", "unrelated giraffe note")
+    os.utime(os.path.join(store.mem_root(), "global", "due.md"))
+    index.sweep(con)
+    assert superseded(con, "global/legacy.md") == [1] and superseded(con, "global/due.md") == [1]
+
+
+def test_undated_prose_is_never_the_latest():
+    write("global/rocket-plan.md", "---\ndescription: rocket plan\n---\nrocket version idea\n")
+    card("global/rocket.md", "m-a1", "2025-01-01", "rocket 1.2 released")
+    hits = search.search(swept(), "rocket latest version")
+    assert "1.2" in hits[0]["claim"] and "undated" in search.recall_block(hits)
+
+
+def test_supersede_refuses_a_cycle_and_can_be_undone():
+    card("global/z.md", "m-a1", "2026-01-01", "zebra host is alpha")
+    card("global/z.md", "m-a2", "2026-01-02", "zebra host is beta")
+    cli.main(["supersede", "m-a1", "m-a2"])
+    with pytest.raises(SystemExit):
+        cli.main(["supersede", "m-a2", "m-a1"])
+    cli.main(["supersede", "--undo", "m-a1", "m-a2"])
+    cli.main(["supersede", "m-a2", "m-a1"])
+    assert [h["card_id"] for h in search.search(index.connect(), "zebra host")] == ["m-a2"]
+
+
+def test_supersede_handles_a_path_with_spaces():
+    write("global/my notes.md", "---\ndescription: n\n---\nzebra host is alpha\n")
+    card("global/z.md", "m-a1", "2026-01-01", "zebra host is beta")
+    cli.main(["supersede", "m-a1", "global/my notes.md"])
+    assert superseded(index.connect(), "global/my notes.md") == [1]
+
+
+def test_add_lists_old_versions_for_state_worded_claims(capsys):
+    card("global/r.md", "m-a1", "2025-01-01", "rocket version 1.0 is deployed to production")
+    cli.main(["add", "--claim", "rocket version 2.0 is deployed to production", "--topic", "other"])
+    assert "m-a1" in capsys.readouterr().out
+
+
+def test_newest_note_survives_a_much_better_worded_older_one():
+    card("global/a.md", "m-a1", "2026-06-01", "rocket rocket 0.5 release rocket", "rocket " * 20)
+    card("global/rocket.md", "m-a2", "2026-06-04", "0.6 merged and tagged", "filler words here " * 60 + "rocket")
+    assert "0.6" in search.search(swept(), "rocket latest version")[0]["claim"]
+
+
+def test_rules_survive_state_wording():
+    card("global/py.md", "m-a1", "2025-01-01", "Always use Python version 3.10 for new projects", type_="feedback")
+    for i in range(8):
+        card(f"global/b{i}.md", f"m-b{i}", "2026-06-01", f"python bench script {i} moved to tools")
+    assert any(h["card_id"] == "m-a1" for h in search.search(swept(), "which python version should I use"))
+
+
+def test_same_day_notes_order_by_creation_time():
+    old, _ = store.add_card("global", "rocket", "project", "rocket v1.0 released", "")
+    store.add_card("global", "other", "project", "giraffe", "")
+    store.add_card(
+        "global", "rocket", "project", "rocket v1.1 released after the hotfix for login was merged", "long " * 50
+    )
+    con = swept()
+    cli.main(["supersede", old, con.execute("select card_id from chunks where claim='giraffe'").fetchone()[0]])
+    assert "v1.1" in search.search(con, "rocket latest version")[0]["claim"]
+    assert "v1.1" in search.digest(con, "global") and "v1.0" not in search.digest(con, "global")
+
+
+def test_add_with_supersedes_saves_even_if_the_index_is_broken(home):
+    (home / "index.db").write_bytes(b"not a database" * 100)
+    cli.main(["add", "--claim", "zebra new", "--topic", "z", "--supersedes", "m-a1"])
+    assert "zebra new" in (home / "memory" / "global" / "z.md").read_text()
+
+
+def test_version_matches_pyproject():
+    with open(os.path.join(SRC, "..", "pyproject.toml"), encoding="utf-8") as f:
+        assert f'version = "{cli.__version__}"' in f.read()
+
+
+def claims(prompt, **kw):
+    return [h["claim"] for h in search.search(swept(), prompt, **kw)]
+
+
+def test_path_ref_replaces_prose_but_never_cards():
+    write("global/notes.md", "zebra gateway is on alpha\n")
+    card("global/notes.md", "m-b1", "2026-01-01", "giraffe backup key is in vault")
+    card("global/z.md", "m-a1", "2026-02-01", "zebra gateway is on beta", supersedes="global/notes.md")
+    assert claims("zebra gateway") == ["zebra gateway is on beta"]
+    assert claims("giraffe backup vault") == ["giraffe backup key is in vault"]
+    cli.main(["supersede", "m-b1", "m-a1"])
+    assert "giraffe backup key is in vault" in claims("giraffe backup vault")
+
+
+def test_supersede_reports_what_it_hid_and_undo_needs_a_link(capsys):
+    write("global/p.md", "2026-03-01 zebra host is gamma\n")
+    card("global/z.md", "m-a1", "2026-02-01", "zebra host is beta")
+    cli.main(["supersede", "m-a1", "global/p.md"])
+    assert "0 prose note(s) hidden, 1 dated later" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="global/z.md"):  # only cards in there: name their ids
+        cli.main(["supersede", "m-a1", "global/z.md"])
+    with pytest.raises(SystemExit, match="m-zzz"):
+        cli.main(["supersede", "--undo", "m-a1", "m-zzz"])
+
+
+def test_where_did_we_leave_off_means_this_project():
+    card("repos/o/rocket/r.md", "m-a1", "2026-02-01", "rocket v0.6.0 merged")
+    card("global/hr.md", "m-b1", "2026-01-01", "annual leave is 20 days")
+    for q in (
+        "where did we leave off?",
+        "what is the current state of this project",
+        "what's the latest version of this repo",
+        "continue where we left off",
+    ):
+        assert claims(q, lane="repos/o/rocket") == ["rocket v0.6.0 merged"], q
+
+
+def test_state_question_keeps_notes_that_match_only_in_the_body():
+    card("global/net.md", "m-a1", "2026-02-01", "network layout", "zebra listens on port 1234")
+    card("global/harbor.md", "m-b1", "2026-02-02", "harbor port fees")
+    assert "network layout" in claims("zebra port status")
+    card("global/log.md", "m-c1", "2026-02-03", "0.6 merged and tagged", "rocket build is out")
+    card("global/rule.md", "m-d1", "2026-01-01", "rocket: never push friday", type_="feedback")
+    assert claims("rocket latest version") == ["0.6 merged and tagged", "rocket: never push friday"]
+    assert claims("rocket latest version", k=1) == ["0.6 merged and tagged"]
+
+
+def test_generic_state_question_keeps_this_projects_note_in_view():
+    card("repos/o/rocket/c.md", "m-a0", "2026-06-01", "rocket CI is green on main")
+    for i in range(7):
+        card(f"repos/o/other{i}/c.md", f"m-b{i}", "2026-06-02", f"other{i} CI is red")
+    assert "rocket CI is green on main" in claims("CI status", lane="repos/o/rocket")[:3]
+
+
+def test_bad_card_date_and_running_logs_are_dated_correctly():
+    card("global/a.md", "m-a1", "June 2025", "rocket 0.1 shipped")
+    write("global/rocket.md", "- 2026-01-01: rocket 0.2 shipped\n- 2026-06-01: rocket 0.6 shipped\n")
+    card("global/c.md", "m-c1", "2026-03-01", "rocket 0.3 shipped")
+    hits = search.search(swept(), "rocket latest version")
+    assert [h["path"] for h in hits] == ["global/rocket.md", "global/c.md", "global/a.md"]
+
+
+def dates(con, path):
+    return [r[0] for r in con.execute("select date from chunks where path=? and current=1 order by id", (path,))]
+
+
+def test_dates_from_logs_under_headings_timestamps_and_utc_days():
+    write("global/rocket.md", "## Log (started 2026-01-01)\n- 2026-02-01: rocket 0.2\n- 2026-06-01: rocket 0.6\n")
+    card("global/t.md", "m-a1", "2026-06-01T10:30", "rocket built", "replaces build of 2025-01-01")
+    write("global/utc.md", "2026-12-09: rocket shipped\n")
+    write("global/later.md", "rocket plan, due 2026-12-20\n")
+    day = time.mktime((2026, 12, 8, 20, 0, 0, 0, 0, -1))
+    for n in ("utc.md", "later.md"):
+        os.utime(os.path.join(store.mem_root(), "global", n), (day, day))
+    con = swept()
+    assert dates(con, "global/rocket.md") == ["2026-06-01"] and dates(con, "global/t.md") == ["2026-06-01"]
+    assert dates(con, "global/utc.md") == ["2026-12-09"] and dates(con, "global/later.md") == [None]
+
+
+def test_upgrade_redates_deleted_prose():
+    write("global/gone.md", "zebra key rotates\n")
+    con = swept()
+    os.remove(os.path.join(store.mem_root(), "global", "gone.md"))
+    index.sweep(con)
+    con.execute("update chunks set date='2026-12-01'")  # 2.0.0 stored the file time
+    con.execute("pragma user_version=0")
+    index.sweep(con)
+    index.restore_snapshot("global/gone.md")
+    index.sweep(con)
+    assert dates(con, "global/gone.md") == [None]
+
+
+def test_this_projects_body_match_is_not_dropped_for_another_project():
+    card("repos/o/foo/a.md", "m-a1", "2026-06-05", "pipeline now green", "CI passes on main")
+    card("repos/o/bar/b.md", "m-b1", "2026-01-01", "bar CI red")
+    assert "pipeline now green" in claims("CI status", lane="repos/o/foo")
+
+
+def test_where_did_we_store_is_not_a_state_question():
+    for q in ("where did we store signing keys", "where are we storing the keys"):
+        assert not search.is_state(q), q
+    for q in ("where did we stop", "where are we with rocket", "where are we?", "where did we leave off on rocket"):
+        assert search.is_state(q), q
+
+
+def test_rule_body_is_shown_for_state_wording():
+    card("global/py.md", "m-a1", "2025-01-01", "python version rule", "USE 3.10 EXACTLY", type_="feedback")
+    for i in range(5):
+        card(f"global/b{i}.md", f"m-b{i}", "2026-06-01", f"python bench {i} moved")
+    assert "USE 3.10 EXACTLY" in search.recall_block(search.search(swept(), "which python version should I use"))
+
+
+def test_later_card_wins_the_day_whatever_its_file():
+    store.add_card("global", "rocket", "project", "rocket 1.0 released", "")
+    store.add_card("global", "notes", "project", "rocket 1.1 released", "")
+    assert claims("rocket latest version")[0] == "rocket 1.1 released"
+
+
+def test_digest_keeps_the_description_when_prose_is_newer():
+    write("global/d.md", "---\ndescription: full deploy runbook\n---\n2026-06-01 deploy steps\n")
+    card("global/d.md", "m-a1", "2026-01-01", "old vpn name")
+    write("global/e.md", "---\ndescription: soon empty\n---\ntext\n")
+    con = swept()
+    write("global/e.md", "---\ndescription: soon empty\n---\n")
+    index.sweep(con)
+    text = search.digest(con, "global")
+    assert "global/d.md: full deploy runbook" in text and "soon empty" in text
+
+
+def test_supersede_edits_the_card_not_a_quote_of_it():
+    card("global/o.md", "m-c1", "2026-01-01", "zebra host is alpha")
+    card("global/q.md", "m-b1", "2026-01-01", "card format", "example:\nid: m-a1 | date: 2026-01-01")
+    card("global/q.md", "m-a1", "2026-02-01", "zebra host is beta")
+    cli.main(["supersede", "m-a1", "m-c1"])
+    assert claims("zebra host") == ["zebra host is beta"]
+    assert claims("zebra host", include_old=True).count("zebra host is beta") == 1
+
+
+def _secrets():
+    a, b = "A" * 20, "a1B2c3D4e5F6g7H8i9J0"
+    return [
+        "sk-" + "ant-api03-" + b + "-_x",
+        "sk-" + "proj-" + b + b,
+        "sk-" + b + b,
+        "Authorization: Bearer " + b + ".abc-def",
+        "AI" + "za" + "Sy" + b + "a1B2c3D4e5F6g7H",
+        "sk_" + "live_" + b,
+        "sk_" + "test_" + b,
+        "npm_" + b + "a1B2c3D4e5F6g7H8",
+        "https://deploy:hunter2x@registry.example.com/x",
+        "amqp://user:pa55word@broker.example.com",
+        "DB_PASS=hunter2",
+        "API_TOKEN = 'abc123def456'",
+        "password: correct-horse-battery-staple",
+        "secret=" + a,
+        'client_secret": "s3cr3tv4lue"',
+    ]
+
+
+def test_more_secret_shapes_are_refused_and_redacted():
+    for text in _secrets():
+        assert store.find_secret(text), text
+        assert "[REDACTED]" in store.redact(text), text
+        with pytest.raises(ValueError):
+            store.add_card("global", "x", "project", "note", text)
+
+
+def test_ordinary_prose_about_tokens_and_keys_is_left_alone():
+    for text in (
+        "token: see the README",
+        "key: value",
+        "password: reset flow",
+        "the Bearer token is sent in the header",
+        "DB_PASS=${DB_PASS}",
+        "password=<your password>",
+        "api key: ask ops",
+        "secret: v2",
+        "tokens: 4096",
+        "git@github.com:acme/rocket.git and https://example.com/a/b",
+        "ssh://git@host.example/acme/rocket.git",
+        "set TOKEN=1 to enable",
+        "the sk-learn package",
+    ):
+        assert store.find_secret(text) is None, text
+        assert store.redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "lane", ["..", "repos/../..", "repos/./.", "repos/acme/..", "dirs/..", "global\n", "../global", "repos/a/b/c"]
+)
+def test_lanes_cannot_climb_out_of_the_memory_folder(lane):
+    assert not store.valid_lane(lane)
+    with pytest.raises(ValueError):
+        store.add_card(lane, "x", "project", "note", "body")
+    assert store.valid_lane("repos/acme/rocket.js") and store.valid_lane("dirs/a-b-1") and store.valid_lane("global")
+
+
+def test_an_origin_of_dots_gets_a_directory_lane(tmp_path):
+    repo = tmp_path / "r"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@host.example:../..\n')
+    assert store.lane_for(str(repo)).startswith("dirs/")
+
+
+def test_secret_scan_stays_fast_on_long_unbroken_text():
+    import time
+
+    runs = (
+        "a-",
+        "a.",
+        "a",
+        "A_",
+        "AB",
+        "eyJ",
+        "-eyJ",
+        "token:",
+        "PASS",
+        "TOKEN",
+        "SECRET_",
+        "mysql://a:",
+        "://",
+        "x:",
+        "token ",
+        "sk-",
+        "password",
+        "curl -u ",
+        "-----BEGIN PRIVATE KEY-----",
+        "Basic ",
+        "password='",
+    )
+    for run in runs:
+        t = time.perf_counter()
+        store.redact(run * (40000 // len(run)))
+        assert time.perf_counter() - t < 1, run
+
+
+def test_secrets_are_found_and_plain_values_are_not():
+    for bad in (
+        "postgres://u:p/ss@host/db",
+        "https://user:pw12345@host/x",
+        "DB_PASS=hunter2hunter2",
+        "SECRET_KEY=abc123!xyz",
+        "SECRET_KEY_BASE=abc123!xyz",
+        "API_TOKEN_PROD=abc123!xyz",
+        "API_KEY_2='abc123!xyz'",
+        "DB_PWD_OLD=84629175",
+        "my_password: hunter22",
+        "password: 84629175",
+        "client_token = abc123def456",
+        "'api_key': 'k3yk3yk3y'",
+    ):
+        assert store.find_secret(bad), bad
+    for fine in (
+        "max_token: 128000",
+        "MAX_TOKENS=128000",
+        'TOKEN_LIMIT="128000"',
+        "token: 2026-12-08",
+        "token: 12:30",
+        "token: see the README",
+        "see http://host:80/a",
+    ):
+        assert not store.find_secret(fine), fine
+
+
+def test_ids_made_in_one_clock_tick_keep_their_order(monkeypatch):
+    now = store.time.time_ns()
+    monkeypatch.setattr(store.time, "time_ns", lambda: now)
+    made = [store.new_id() for _ in range(50)]
+    assert made == sorted(made)
+
+
+def test_a_url_password_without_a_user_name_is_a_secret():
+    for bad in ("redis://:correcthorse7@cache:6379", "https://:password123@host/x", "postgres://:p/ss@host/db"):
+        assert store.find_secret(bad), bad
+
+
+def test_the_newest_of_many_cards_of_one_day_is_not_cut_off():
+    for i in range(70):
+        store.add_card("repos/o/foo", f"n{i}", "project", f"step {i} finished", "")
+    assert claims("what is the status?", lane="repos/o/foo")[0] == "step 69 finished"
+
+
+def test_more_secret_shapes_are_found():
+    for bad in (
+        "github_" + "pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
+        "glpat-" + "abcdefghij0123456789",
+        "hf_" + "abcdefghijABCDEFGHIJ0123456789abcd",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "curl -s -u admin:hunter22 https://x",
+        "curl --user 'admin:hunter22' https://x",
+        "https://hooks.slack.com/services/" + "T00000000/B00000000/abcdefghijklmnop",
+        'password = "correct horse battery"',
+        "password = 'my$ecret'",
+        "Authorization: Basic ajpqampq",
+        "curl -H 'authorization: basic YTpi' https://x",
+        "curl --user 'admin:pa$word' https://x",
+        "curl -u $USER:hunter22 https://x",
+        "curl -sSu admin:hunter22 https://x",
+        'password = "secret garden"',
+        "password = '<3 my cat'",
+        "curl --user 'admin:secret garden' https://x",
+        'curl --user "admin:secret garden" https://x',
+        'curl --user "admin:hunter22',  # cut off
+        "curl --user 'admin:hunter22",
+        "xapp-" + "1-A0000000000-1111111111111-abcdef0123456789",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ):
+        assert store.find_secret(bad), bad
+    for fine in (
+        "curl -u $USER:$PASS https://x",
+        "docker run -u 1000:1000 app",
+        "Authorization: Basic auth is used",
+        "Authorization: Basic Authentication is supported",
+        "Authorization: Basic credentials are required",
+        'curl -u "admin:${PASS}" https://x',
+        "curl -u 'admin:$PASS' https://x",
+        'password = "$(cat file)"',
+        'password = "required"',
+        'password="changeme"',
+        "curl -u user:password https://x",
+        "curl -u 'user:<password>' https://x",
+        'curl -u "user:password" https://x',
+        "curl -u user:<your token> https://x",
+    ):
+        assert not store.find_secret(fine), fine
+
+
+def test_a_private_key_is_removed_whole():
+    rows = "\n".join(["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ" + "Ab+/" * 5] * 4)
+    for kind in ("OPENSSH PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"):
+        key = f"-----BEGIN {kind}-----\n{rows}\n-----END {kind}-----"
+        assert store.redact(f"a\n{key}\nb") == "a\n[REDACTED]\nb"
+        assert store.redact("a " + " ".join(key.split("\n")) + " b") == "a [REDACTED] b"
+        assert store.redact("a\n" + key[:200]) == "a\n[REDACTED]"  # cut off
+
+
+def test_a_cut_off_encrypted_key_is_removed_too():
+    rows = "\n".join(["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ" + "Ab+/" * 5] * 3)
+    for kind, head in (
+        ("RSA PRIVATE KEY", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n"),
+        ("PGP PRIVATE KEY BLOCK", "Version: GnuPG v2\nComment: my key\n"),
+    ):
+        key = f"-----BEGIN {kind}-----\n{head}\n{rows}"
+        assert store.redact("a\n" + key) == "a\n[REDACTED]"
+        assert store.redact("a " + " ".join(key.split())) == "a [REDACTED]"
+
+
+def test_an_upgrade_forgets_old_rows_with_secrets_it_did_not_know():
+    path = os.path.join(store.mem_root(), "global", "z.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(
+            "## zebra deployment SECRETHEAD\nsee the vault\n\n## zebra login\nuse SECRETBODY here\n\n## zebra stays\nolder text\n"
+        )
+    index.sweep()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("## zebra deployment\nuse the vault\n")
+    con = index.connect()
+    index.sweep(con)
+    token = "github_" + "pat_" + "a" * 35
+    for column, word in (("claim", "SECRETHEAD"), ("body", "SECRETBODY")):
+        row = con.execute(f"select id, claim, body from chunks where {column} like ?", (f"%{word}%",)).fetchone()
+        con.execute("insert into fts(fts, rowid, claim, body) values('delete',?,?,?)", row)
+        con.execute(f"update chunks set {column}=replace({column}, ?, ?) where id=?", (word, token, row[0]))
+        con.execute("insert into fts(rowid, claim, body) select id, claim, body from chunks where id=?", (row[0],))
+    con.execute("pragma user_version=3")
+    index.sweep(con)
+    assert token not in str(con.execute("select claim, body from chunks").fetchall())
+    assert not con.execute("select 1 from fts where fts match ?", (f'"{token}"',)).fetchall()
+    assert con.execute("select 1 from chunks where claim like '%zebra stays%' and current=0").fetchone()
+    con.execute("insert into fts(fts) values('integrity-check')")
+
+
+def test_a_secret_in_a_heading_is_not_indexed():
+    token = "github_" + "pat_" + "a" * 35
+    path = os.path.join(store.mem_root(), "global", "h.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"---\nname: h\ndescription: zebra {token}\n---\n## zebra uses {token}\nbody\n")
+    con = index.connect()
+    index.sweep(con)
+    assert token not in str(con.execute("select claim, body from chunks").fetchall())
+    assert token not in str(con.execute("select description from files").fetchall())
+
+
+def test_a_note_that_only_mentions_a_key_header_keeps_its_text():
+    text = "A PEM file starts with -----BEGIN PRIVATE KEY-----\nRotate the zebra certificate every March"
+    assert store.redact(text) == "A PEM file starts with [REDACTED]\nRotate the zebra certificate every March"
+
+
+def test_many_key_headers_stay_fast():
+    import time
+
+    t = time.perf_counter()
+    store.redact("-----BEGIN PRIVATE KEY-----\n" * 20000)
+    assert time.perf_counter() - t < 3
+
+
+def test_a_busy_index_still_gives_the_session_its_digest(monkeypatch):
+    from mememo import hook
+
+    store.add_card("global", "rocket", "project", "rocket 1.0 released", "")
+    index.sweep()
+    real = index.connect
+    monkeypatch.setattr(index, "connect", lambda: real().execute("pragma busy_timeout=50").connection)
+    other = real()
+    other.execute("begin immediate")
+    try:
+        assert "rocket 1.0 released" in hook._session_start({"cwd": os.getcwd()})[0]
+    finally:
+        other.execute("rollback")
+
+
+def test_a_rebuild_never_shows_an_empty_index(monkeypatch):
+    store.add_card("global", "rocket", "project", "rocket 1.0 released", "")
+    index.sweep()
+    seen, real = [], index._sweep
+
+    def spy(*a):
+        seen.append(index.connect().execute("select count(*) from chunks where current=1").fetchone()[0])
+        return real(*a)
+
+    monkeypatch.setattr(index, "_sweep", spy)
+    index.reindex()
+    assert seen == [1] and claims("rocket")[0] == "rocket 1.0 released"
+
+
+def test_a_git_file_with_odd_bytes_does_not_break_the_lane(tmp_path):
+    (tmp_path / "co").mkdir()
+    (tmp_path / "co" / ".git").write_bytes(b"gitdir: \xff\xfe/x\n")
+    assert store.lane_for(str(tmp_path / "co")).startswith("dirs/")

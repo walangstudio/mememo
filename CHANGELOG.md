@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.3.0 - 2026-12-08
+
+Optional search by meaning, optional capture, and separate memories per project. Everything new is off until you turn it on.
+
+- `mememo vectors on` (extra `mememo[vectors]`): finds notes asked with other words through a small local model in a background process. Keyword results stay the fallback. "Latest" questions keep their newest-first path and only ask by meaning when it finds nothing.
+- `mememo capture on`: corrections, facts, rules and finished work from your turns are matched to the note they replace and queued for `mememo review`. `capture auto` applies only project facts that are your whole message word for word, one replaced note at a time. Cards carry the day something was said, and an older statement never replaces a newer note.
+- `mememo install --home <folder>` binds hooks and the advertised commands to one memory. A global install stays silent in a project bound to another one, also when that project's settings file is damaged.
+- In a terminal, `mememo <command>` uses the home the project's settings name for the current folder, unless `--home` or `MEMEMO_HOME` says otherwise, and only if that home was set up on this computer with `install --home`. `mememo status` shows which one and why.
+- Security, fixes 2.2.0: a live check could run a program named in the checkout's own git config, or a `git.exe` lying in the project on Windows. The remote is now asked from an empty folder with only your own git config, and programs are never taken from the current folder. Checkouts whose git files include other config, borrow objects from another repository or point to a network share are not read by git.
+- Live checks ask only plain https and ssh origins without a password in the address; for others the block says the remote is not asked. Commit titles are no longer shown.
+- More kinds of secrets are refused in notes and redacted in captured text, such as `SECRET_KEY=...`, bearer tokens, whole private keys, GitHub, GitLab and Slack tokens, and passwords in any URL.
+- `mememo notes <repo|lane> [--json] [--mentions]` lists every live note about a project; `--mentions` adds notes that name it only in their body.
+- `mememo sweep --rebuild` rebuilds in place and replaces a damaged index.
+- Query words ending in "-ing" match the same notes as the index does.
+- `bench/recall.py` measures recall on an invented corpus, with floors in the tests.
+
+## 2.2.0 - 2026-12-08
+
+Branches and tags are read from the remote before answering, not from a note.
+
+- A prompt that asks where a known repo stands ("latest version", "is it pushed", "which branches") gets a `<live-git>` block above the notes: default branch, newest tag, remote branches newest first, local branches that are not on the remote. It tells the agent that the remote wins and to replace the note that disagrees.
+- If the remote does not answer within 6 seconds, the block says so and gives the time of the last check.
+- Known repos are learned at session start: the checkout you are in, or the ones directly below the folder you start in. Git runs with your existing access and never prompts. Nothing is fetched or written to the checkout.
+- Only those prompts wait for the network (about 3 s here, reused for 2 minutes unless you push or fetch). All others are as fast as before.
+- `mememo live [repo]` prints the same check for any agent or script.
+
+## 2.1.0 - 2026-12-08
+
+Recall answers "what is the latest" from the newest note instead of the best-worded one.
+
+- State questions ("current version", "status", "where did we stop") list project notes strictly newest first and keep matching rules beside them. With no subject ("where did we leave off?") they mean the current project, and its newest match is always among the notes shown in full.
+- The session index shows each file's newest live claim, not its first one, and drops files whose notes are all replaced. Rules from other projects no longer crowd out this project's notes.
+- `--supersedes` accepts several refs and memory file paths. A path replaces the prose in that file (notes without an id) unless it is dated later than the card; cards are only replaced by id. Undated prose added to a replaced file stays hidden, so add new facts as cards. Unknown refs are now an error.
+- `add` lists older live notes the new card may replace; `mememo supersede <new> <old>...` links them afterwards, `--undo` unlinks.
+- Prose notes are dated from their own text, never from the file time, so a copy or git clone does not make them look new. A running log counts as its newest entry. Prose with no date is shown as undated and sorts last.
+- Repeating a state question no longer skips the newest note and injects older ones.
+- Recalled notes show their age, and the block says the newest date wins and to check the repo before calling something current.
+- `bench/hook_latency.py` runs on a temporary copy, never on the live index.
+- The first sweep after upgrading rereads every file. No memory file is changed.
+
 ## 2.0.0 - 2026-09-25
 
 mememo 2.0: greenfield rewrite as a MEMORY.md replacement. mememo 1.x (code-aware memory MCP, code graph, embeddings) is archived at [walangstudio/mememo-v1](https://github.com/walangstudio/mememo-v1).

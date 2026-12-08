@@ -2,12 +2,15 @@
 
 import json
 import os
+import sqlite3
 import sys
 import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # after stdlib: backports can't shadow it
 
-from mememo import index, search, store  # noqa: E402
+from mememo import binding, index, live, search, store, vectors  # noqa: E402
+
+DEFAULT_HOME = store.home()  # what a hook without --home uses, before any binding
 
 
 def _seen_file(sid):
@@ -20,7 +23,8 @@ def _prompt(data):
     hits = search.search(con, data.get("prompt") or "", lane)
     con.close()
     sid = data.get("session_id") or ""
-    if sid and hits:
+    # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
+    if sid and hits and not search.is_state(data.get("prompt") or ""):
         seen_path = _seen_file(sid)
         seen = set()
         if os.path.exists(seen_path):
@@ -30,33 +34,81 @@ def _prompt(data):
         os.makedirs(os.path.dirname(seen_path), exist_ok=True)
         with open(seen_path, "a") as f:
             f.write("".join(f"{h['id']}\n" for h in hits))
-    return search.recall_block(hits), len(hits)
+    return "\n".join(filter(None, (_live(data, lane), search.recall_block(hits)))), len(hits)
+
+
+def _live(data, lane):
+    try:  # notes must still arrive when the check breaks
+        repo = live.wanted(data.get("prompt") or "", lane)
+        return live.block(repo) if repo else ""
+    except Exception as e:
+        _log(f"ERROR live {type(e).__name__}: {e}")
+        return ""
 
 
 def _session_start(data):
     sid = data.get("session_id") or ""
     if sid and os.path.exists(_seen_file(sid)) and data.get("source") in ("clear", "compact"):
         os.remove(_seen_file(sid))
+    try:
+        live.remember(data.get("cwd") or os.getcwd())
+    except Exception as e:  # the memory index must still arrive
+        _log(f"ERROR live {type(e).__name__}: {e}")
     con = index.connect()
-    index.sweep(con)
+    try:
+        index.sweep(con)
+    except sqlite3.OperationalError as e:  # another process is writing: the index as it is beats no memory at all
+        _log(f"ERROR sweep {e}")
     ctx = search.digest(con, store.lane_for(data.get("cwd")))
     con.close()
+    if vectors.config() and not vectors.alive(vectors.BUDGET):  # so the first prompt of the session already finds it
+        vectors.start()
+    try:
+        if os.path.exists(os.path.join(store.home(), "capture.db")):
+            from mememo import capture
+
+            ctx += capture.notice()
+    except Exception as e:
+        _log(f"ERROR capture {type(e).__name__}: {e}")
     return ctx, 0
 
 
+def _capture(name, data):
+    try:  # capture must never cost the agent a note, nor a single import while it is off
+        if os.path.exists(os.path.join(store.home(), "capture.mode")):
+            from mememo import capture
+
+            getattr(capture, name)(data)
+    except Exception as e:
+        _log(f"ERROR capture {type(e).__name__}: {e}")
+
+
 def main():
-    t = time.perf_counter()
+    if os.environ.get("MEMEMO_CAPTURE_CHILD"):  # the capture model's own session
+        return
+    t, started = time.perf_counter(), time.time()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
+    try:
+        if binding.yields(data, DEFAULT_HOME):
+            return
+    except Exception as e:  # not knowing whose memory this is, say nothing rather than the wrong home's notes
+        _log(f"ERROR binding {type(e).__name__}: {e}")
+        return
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
     if event == "UserPromptSubmit":
+        _capture("record_prompt", data)
         if (data.get("prompt") or "").lstrip().startswith("/"):
             return
         ctx, n = _prompt(data)
     elif event == "SessionStart":
         ctx, n = _session_start(data)
     elif event == "Stop":
-        index.sweep()
+        try:
+            index.sweep()
+        except sqlite3.OperationalError as e:
+            _log(f"ERROR sweep {e}")
+        _capture("on_stop", {**data, "hook_started": started})
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
         sys.stdout.buffer.write(json.dumps(out).encode())
@@ -72,10 +124,17 @@ def _log(line):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
+    args = sys.argv[1:]
+    while args[:1] in (["--home"], ["--project"]) and (args[0] == "--project" or len(args) > 1):
+        if args[0] == "--home":  # hooks and the advertised command are bound to one home
+            binding.bind(args[1])
+            args = args[2:]
+        else:  # installed in a project's settings
+            binding.project, args = True, args[1:]
+    if args:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
         from mememo import cli
 
-        cli.main(sys.argv[1:])
+        cli.main(args)
         sys.exit(0)
     try:
         main()
