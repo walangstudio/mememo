@@ -53,10 +53,15 @@ def terms(prompt, skip=frozenset()):
     return out
 
 
+def _stem(t):
+    t = t[:-3] if len(t) > 6 and t.endswith("ing") else t  # the index matches "sampling" to "samples"
+    return t[: max(4, len(t) - 2)]
+
+
 def _matched(ts, text):
     """Number of query terms present in text, matching on a stem-like prefix."""
     text = " " + _NONWORD.sub(" ", text.lower())
-    return sum(1 for t in ts if " " + t[: max(4, len(t) - 2)] in text)
+    return sum(1 for t in ts if " " + _stem(t) in text)
 
 
 def _relevant(matched, total, score):
