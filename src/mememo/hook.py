@@ -7,7 +7,7 @@ import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # after stdlib: backports can't shadow it
 
-from mememo import capture, index, live, search, store  # noqa: E402
+from mememo import index, live, search, store  # noqa: E402
 
 
 def _seen_file(sid):
@@ -56,28 +56,34 @@ def _session_start(data):
     ctx = search.digest(con, store.lane_for(data.get("cwd")))
     con.close()
     try:
-        ctx += capture.notice()
+        if os.path.exists(os.path.join(store.home(), "capture.db")):
+            from mememo import capture
+
+            ctx += capture.notice()
     except Exception as e:
         _log(f"ERROR capture {type(e).__name__}: {e}")
     return ctx, 0
 
 
-def _capture(fn, data):
-    try:  # capture must never cost the agent a note
-        fn(data)
+def _capture(name, data):
+    try:  # capture must never cost the agent a note, nor a single import while it is off
+        if os.path.exists(os.path.join(store.home(), "capture.mode")):
+            from mememo import capture
+
+            getattr(capture, name)(data)
     except Exception as e:
         _log(f"ERROR capture {type(e).__name__}: {e}")
 
 
 def main():
-    if os.environ.get(capture.GUARD):  # the capture model's own session
+    if os.environ.get("MEMEMO_CAPTURE_CHILD"):  # the capture model's own session
         return
     t = time.perf_counter()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
     if event == "UserPromptSubmit":
-        _capture(capture.record_prompt, data)
+        _capture("record_prompt", data)
         if (data.get("prompt") or "").lstrip().startswith("/"):
             return
         ctx, n = _prompt(data)
@@ -85,7 +91,7 @@ def main():
         ctx, n = _session_start(data)
     elif event == "Stop":
         index.sweep()
-        _capture(capture.on_stop, data)
+        _capture("on_stop", data)
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
         sys.stdout.buffer.write(json.dumps(out).encode())

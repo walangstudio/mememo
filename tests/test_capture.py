@@ -11,6 +11,8 @@ sys.path.insert(0, SRC)
 
 from mememo import capture, cli, index, live, store  # noqa: E402
 
+REAL_SPAWN = capture.spawn
+
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
@@ -33,9 +35,11 @@ class Fake:
     def __init__(self, haiku=None, sonnet=None):
         self.fn = {"haiku": haiku or (lambda b: []), "sonnet": sonnet or (lambda b: [])}
         self.calls = []
+        self.prompts = []
 
     def __call__(self, model, prompt, schema):
         self.calls.append(model)
+        self.prompts.append(prompt)
         return {"items": self.fn[model](json.loads(prompt[prompt.index("[{") :]))}
 
 
@@ -81,9 +85,10 @@ def test_stop_attaches_reply_and_interrupted_prompt_is_kept():
     turn("an interrupted question about zebra", reply=None)
     turn("/clear", reply="cleared")
     rows = capture._db().execute("select user, reply, status from turns order by id").fetchall()
-    assert [(r[0], r[1]) for r in rows] == [
-        ("zebra port is 6543", "noted"),
-        ("an interrupted question about zebra", None),
+    assert [tuple(r) for r in rows] == [
+        ("zebra port is 6543", "noted", "new"),
+        ("an interrupted question about zebra", None, "new"),
+        ("", "cleared", "skip"),
     ]
 
 
@@ -280,7 +285,7 @@ def test_remote_unreachable_holds_item_even_in_auto(monkeypatch):
     )
     capture.run(fake)
     assert "could not be reached" in seen[0][0]["live_git"]
-    assert items("waiting")[0]["hold"] == 1 and not items("applied")
+    assert "remote could not be checked" in items("waiting")[0]["hold"] and not items("applied")
 
 
 def test_due_lock_cap_and_retries(monkeypatch):
@@ -348,3 +353,230 @@ def test_digest_notice_and_cli(home, capsys):
     assert not items("waiting")
     cli.main(["capture", "status"])
     assert "capture review" in capsys.readouterr().out
+
+
+def batch_of(fake, i=0):
+    return json.loads(fake.prompts[i][fake.prompts[i].index("[{") :])
+
+
+def test_step_one_gets_previous_reply_as_context_only():
+    turn("the site is wrong", reply="The site lives at " + "x" * 700 + " the old address")
+    turn("it is on https://zebra.example/app", reply="ok")
+    fake = Fake(
+        haiku=lambda b: [
+            {"n": b[1]["n"], "kind": "new_fact", "claim": "The site is at the old address", "quote": "the old address"}
+        ]
+    )
+    capture.run(fake)
+    b = batch_of(fake)
+    assert (
+        b[0]["agent_before"] == ""
+        and b[1]["agent_before"].endswith("the old address")
+        and len(b[1]["agent_before"]) <= 600
+    )
+    assert items() == []  # the earlier reply is context, never evidence
+
+
+def test_finished_work_survives_a_skipped_user_message():
+    turn("continue", reply="Released v0.2 and pushed the tag to origin")
+    turn("yes", reply="Sure, anything else?")
+    fake = Fake(
+        haiku=lambda b: [
+            {"n": b[0]["n"], "kind": "state_change", "claim": "v0.2 was released", "quote": "Released v0.2 and pushed"},
+            {"n": b[0]["n"], "kind": "new_fact", "claim": "from the reply", "quote": "pushed the tag to origin"},
+        ]
+    )
+    capture.run(fake)
+    assert [r["kind"] for r in items()] == ["state_change"]
+    con = capture._db()
+    assert con.execute("select user, status from turns where reply like 'Sure%'").fetchone()[:] == ("", "skip")
+    turn("next question about zebra", reply="answer")
+    fake = Fake()
+    capture.run(fake)
+    assert batch_of(fake)[0]["agent_before"] == "Sure, anything else?"
+    con.execute("update turns set ts=ts-200000")
+    capture.run(Fake())
+    assert con.execute("select count(*) from turns where status='skip'").fetchone()[0] == 0
+
+
+def test_step_one_prompt_asks_for_final_state_only():
+    assert "final state" in capture.ONE and "last such turn" in capture.ONE
+
+
+def test_repo_named_in_the_text_sets_lane_and_live_check(monkeypatch):
+    monkeypatch.setattr(live, "repos", lambda: {"repos/acme/rocket": "x", "repos/acme/zebra": "y"})
+    asked = []
+    monkeypatch.setattr(
+        live, "block", lambda lane: asked.append(lane) or "<live-git>Read live from the remote</live-git>"
+    )
+    turn("rocket 0.2 is released now, check the tags")
+    one = lambda b: [  # noqa: E731
+        {"n": b[0]["n"], "kind": "new_fact", "claim": "rocket 0.2 is released", "quote": "rocket 0.2 is released"}
+    ]
+    old = store.add_card("repos/acme/rocket", "r", "project", "rocket 0.1 is released", "b")[0]
+    capture.run(
+        Fake(haiku=one, sonnet=lambda b: [{"n": x["n"], "op": "supersede", "targets": [old], "keep": []} for x in b])
+    )
+    (it,) = items()
+    assert it["lane"] == "repos/acme/rocket" and asked == ["repos/acme/rocket"]
+    con = capture._db()
+    con.execute("delete from items")
+    con.execute("update turns set status='new'")
+    asked.clear()
+    turn("rocket and zebra are both released now", sid="b")
+    capture.run(
+        Fake(
+            haiku=lambda b: [
+                {
+                    "n": b[-1]["n"],
+                    "kind": "new_fact",
+                    "claim": "rocket and zebra released",
+                    "quote": "rocket and zebra are both released",
+                }
+            ]
+        )
+    )
+    assert [r["lane"] for r in items() if "zebra" in r["claim"]][0] == store.lane_for(os.getcwd()) and not asked
+
+
+def test_holds_say_why_and_block_auto(monkeypatch):
+    capture.set_mode("auto")
+    lane = "repos/acme/rocket"
+    monkeypatch.setattr(live, "repos", lambda: {lane: "x"})
+    block = ["<live-git>Read live from the remote</live-git>"]
+    monkeypatch.setattr(live, "block", lambda _l: block[0])
+    work = lambda b: [  # noqa: E731
+        {"n": b[0]["n"], "kind": "state_change", "claim": "rocket 0.2 is released", "quote": "Released rocket 0.2 now"}
+    ]
+    turn("go on", reply="Released rocket 0.2 now")
+    capture.run(Fake(haiku=work))
+    assert items("applied") and not items("waiting")  # a reachable remote confirmed the report
+    con = capture._db()
+    con.execute("delete from items")
+    con.execute("update turns set status='new'")
+    block[0] = "<live-git>The remote could not be reached</live-git>"
+    capture.run(Fake(haiku=work))
+    assert "remote could not be checked" in items("waiting")[0]["hold"]
+    con.execute("delete from items")
+    con.execute("update turns set status='new'")
+    monkeypatch.setattr(live, "repos", lambda: {})  # not a known repo: nothing confirms an agent's own report
+    capture.run(Fake(haiku=work))
+    assert "agent's own report" in items("waiting")[0]["hold"] and "agent's own report" in capture.listing(con)
+
+
+@pytest.mark.parametrize("text", ["the zebra port is 6543 " + "and more words " * 50, "zebra port\n" + "line\n" * 9])
+def test_long_or_multiline_user_message_is_held(text):
+    capture.set_mode("auto")
+    turn(text)
+    capture.run(
+        Fake(
+            haiku=lambda b: [{"n": b[0]["n"], "kind": "new_fact", "claim": "zebra port is 6543", "quote": "zebra port"}]
+        )
+    )
+    assert "paste" in items("waiting")[0]["hold"] and not items("applied")
+
+
+def test_hook_imports_capture_only_when_it_is_on(home):
+    hook = os.path.join(SRC, "mememo", "hook.py")
+    ev = json.dumps(
+        {"hook_event_name": "UserPromptSubmit", "prompt": "zebra port", "session_id": "q", "cwd": str(home)}
+    )
+
+    def imported():
+        r = subprocess.run(
+            [sys.executable, "-X", "importtime", "-I", "-S", hook],
+            input=ev.encode(),
+            capture_output=True,
+            env={**os.environ, "MEMEMO_HOME": str(home)},
+            timeout=120,
+        )
+        return b"mememo.capture" in r.stderr
+
+    capture.set_mode("off")
+    assert not os.path.exists(home / "capture.mode") and not imported()
+    capture.set_mode("review")
+    assert imported()
+    assert os.path.exists(home / "capture.db")
+
+
+def test_undo_removes_a_file_only_capture_made(home):
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle([]))
+    (it,) = items("waiting")
+    con = capture._db()
+    capture.apply(con, it["id"])
+    path = os.path.join(store.mem_root(), *it["lane"].split("/"), "captured-project.md")
+    assert os.path.exists(path)
+    capture.undo(con, it["id"])
+    assert not os.path.exists(path)
+    hist = os.path.join(home, "history", *it["lane"].split("/"), "captured-project.md")
+    assert any("listens on port 6543" in open(os.path.join(hist, n), encoding="utf-8").read() for n in os.listdir(hist))
+
+
+def test_spawn_detaches_without_console_and_falls_back_when_breakaway_is_refused(monkeypatch):
+    calls = []
+
+    def fake_popen(cmd, **kw):
+        calls.append(kw)
+        if len(calls) == 1 and os.name == "nt":
+            raise PermissionError("job does not allow breakaway")
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    REAL_SPAWN()
+    assert all(c["cwd"] == store.home() and c["env"]["MEMEMO_HOME"] == os.path.abspath(store.home()) for c in calls)
+    if os.name == "nt":
+        assert [c["creationflags"] & 0x00000008 for c in calls] == [0, 0]  # never DETACHED_PROCESS
+        assert calls[0]["creationflags"] & 0x01000000 and not calls[1]["creationflags"] & 0x01000000
+        assert all(c["creationflags"] & 0x08000000 for c in calls)  # CREATE_NO_WINDOW
+    else:
+        assert calls[0]["start_new_session"]
+
+
+def test_odd_model_replies_cannot_end_a_run_or_leave_the_lock(monkeypatch):
+    turn("The zebra service listens on port 6543 now", sid="a")
+    turn("The rocket build moved to host acme-9 today", sid="b")
+
+    def haiku(b):
+        return [
+            {"n": [1], "kind": "new_fact", "claim": "x", "quote": "y"},
+            {"n": b[0]["n"], "kind": {"a": 1}, "claim": ["x"], "quote": 5},
+            "junk",
+            {
+                "n": b[0]["n"],
+                "kind": "new_fact",
+                "claim": "The zebra service listens on port 6543",
+                "quote": "listens on port 6543",
+            },
+            {
+                "n": b[1]["n"],
+                "kind": "new_fact",
+                "claim": "The rocket build runs on host acme-9",
+                "quote": "host acme-9",
+            },
+        ]
+
+    old = seed_note("The rocket build runs on host acme-1", body="b")
+    real = capture.search.search
+    monkeypatch.setattr(
+        capture.search,
+        "search",
+        lambda ix, claim, *a, **k: (
+            (_ for _ in ()).throw(RuntimeError("boom")) if "zebra" in claim else real(ix, claim, *a, **k)
+        ),
+    )
+    fake = Fake(
+        haiku=haiku,
+        sonnet=lambda b: [{"n": [2]}, None]
+        + [{"n": x["n"], "op": "supersede", "targets": [old, ["x"]], "keep": [3]} for x in b],
+    )
+    assert capture.run(fake) == "ok" and not os.path.exists(capture._path("capture.lock"))
+    by = {r["claim"]: r for r in items()}
+    assert (
+        by["The rocket build runs on host acme-9"]["op"] == "unsure"
+        and by["The rocket build runs on host acme-9"]["status"] == "waiting"
+    )
+    assert (
+        by["The zebra service listens on port 6543"]["status"] == "new"
+        and by["The zebra service listens on port 6543"]["tries"] == 1
+    )
