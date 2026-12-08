@@ -233,8 +233,14 @@ def refs(supersedes):
     return [r.strip() for r in (supersedes or "").split(",") if r.strip()]
 
 
+_last_id = 0
+
+
 def new_id():
-    return "m-" + format(time.time_ns() // 1000, "x") + secrets.token_hex(4)
+    """Ids sort by creation; the Windows clock can stand still for 15 ms, so never reuse a tick."""
+    global _last_id
+    _last_id = max(time.time_ns() // 1000, _last_id + 1)
+    return "m-" + format(_last_id, "x") + secrets.token_hex(4)
 
 
 def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, date=None):

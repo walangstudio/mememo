@@ -294,6 +294,7 @@ class Server:
         self.lock, self.changed = threading.Lock(), threading.Event()
         self.model, self.slots = threading.Lock(), threading.BoundedSemaphore(MAX_CLIENTS)
         self.vecs, self.todo, self.sig, self.cache, self.reason = {}, 0, None, None, None
+        self.size = None  # bytes per vector, from the model itself
         self.last_query = time.monotonic()
 
     def _encode(self, text, query):
@@ -318,6 +319,7 @@ class Server:
     def sync(self, batch=16):
         """Load stored vectors of live chunks, then embed the live chunks that have none. Superseded and deleted
         chunks drop out of memory here; the search side also re-checks them against the index."""
+        self.size = self.size or 4 * len(self._encode("size", False))
         con = self._connect()
         try:
             live = [r[0] for r in con.execute("select sha from chunks where current=1 and superseded=0")]
@@ -328,6 +330,7 @@ class Server:
                     (MODEL,),
                 )
             )
+            have = {s: v for s, v in have.items() if len(v) == self.size}  # one odd vector would fail every query
             todo = [s for s in live if s not in have]
             with self.lock:
                 self.vecs, self.todo, self.cache = have, len(todo), None
@@ -440,7 +443,8 @@ class Server:
         }
         _write_private(_path("vectors.run"), json.dumps(info))
         _unlock(lock)
-        threading.Thread(target=self._worker, daemon=True).start()
+        worker = threading.Thread(target=self._worker, daemon=True)
+        worker.start()
         self.changed.set()
         checked = time.monotonic()
         try:
@@ -465,6 +469,7 @@ class Server:
                     conn.close()
         finally:
             srv.close()
+            worker.join(5)
             try:
                 with open(_path("vectors.run"), encoding="utf-8") as f:
                     mine = json.load(f)["token"] == token
