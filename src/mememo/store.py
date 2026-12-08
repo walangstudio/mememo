@@ -191,7 +191,7 @@ def new_id():
     return "m-" + format(time.time_ns() // 1000, "x") + secrets.token_hex(4)
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, date=None):
     """Append a card to <lane>/<topic>.md, creating it with frontmatter. Returns (card_id, path)."""
     claim = " ".join(claim.split())
     if not claim:
@@ -206,7 +206,9 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
     path = os.path.join(mem_root(), *lane.split("/"), slug(topic) + ".md")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     cid = new_id()
-    meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d')}"
+    if date and not re.fullmatch(r"\d{4}-\d\d-\d\d", date):
+        raise ValueError("date must be YYYY-MM-DD")
+    meta = f"id: {cid} | date: {date or time.strftime('%Y-%m-%d')}"
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     card = f"\n## {claim}\n{meta}\n{body.strip()}\n"

@@ -11,6 +11,7 @@ from . import search, store
 TIMEOUT = 6  # seconds for the remote; the agent kills the hook at 10, and the notes must still get out
 MAX_AGE = 120  # seconds a check is reused, so follow-up questions do not wait again
 # Questions about pushes and merges, not orders: "commit and push" must not wait for a remote.
+_WORD = re.compile(r"[a-z0-9]+")
 _MOVES = re.compile(
     r"\b(?:pushed|unpushed|merged|unmerged|tagged|tags|released|releases|branches|(?:which|what) (?:branch|tag|release))\b",
     re.I,
@@ -64,8 +65,14 @@ def remember(cwd):
 
 def names(repo, text):
     """Does text say every word of the repo's name?"""
-    words = set(re.findall(r"[a-z0-9]+", repo.rsplit("/", 1)[-1].lower()))
-    return bool(words) and words <= set(re.findall(r"[a-z0-9]+", text.lower()))
+    words = set(_WORD.findall(repo.rsplit("/", 1)[-1].lower()))
+    return bool(words) and words <= set(_WORD.findall(text.lower()))
+
+
+def named(text, known):
+    """The known repos text names. A name inside a longer named one (mememo, mememo-v1) loses."""
+    hit = {k: set(_WORD.findall(k.rsplit("/", 1)[-1].lower())) for k in known if names(k, text)}
+    return [k for k, w in hit.items() if not any(w < o for o in hit.values())]
 
 
 def wanted(prompt, lane):
@@ -74,9 +81,9 @@ def wanted(prompt, lane):
     if not (moves or search.is_state(prompt)):
         return None
     known = repos()
-    named = [k for k in known if names(k, prompt)]
-    if named:
-        return max(named, key=lambda k: (len(k.rsplit("/", 1)[1]), k == lane))
+    hit = named(prompt, known)
+    if hit:
+        return max(hit, key=lambda k: (len(k.rsplit("/", 1)[1]), k == lane))
     return lane if lane in known and (moves or not search.terms(prompt, search._STATE_WORDS)) else None
 
 
