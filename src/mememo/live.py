@@ -64,7 +64,8 @@ def remember(cwd):
 
 def names(repo, text):
     """Does text say every word of the repo's name?"""
-    return set(re.findall(r"[a-z0-9]+", repo.rsplit("/", 1)[-1])) <= set(re.findall(r"[a-z0-9]+", text.lower()))
+    words = set(re.findall(r"[a-z0-9]+", repo.rsplit("/", 1)[-1].lower()))
+    return bool(words) and words <= set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 def wanted(prompt, lane):

@@ -103,3 +103,10 @@ def test_a_lane_is_taken_as_is_and_a_shared_name_is_ambiguous(capsys, corpus):
         run(capsys, "rocket")
     assert "repos/acme/rocket" in str(e.value) and "repos/other/rocket" in str(e.value)
     assert "m-x1" in refs(run(capsys, "other/rocket", "--json"))
+
+
+def test_a_name_without_letters_matches_nothing():
+    from mememo import live
+
+    assert not live.names("", "any note at all") and not live.names("repos/acme/火箭", "any note at all")
+    assert live.names("repos/acme/moon-rocket", "the moon rocket launch")
