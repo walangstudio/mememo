@@ -1,5 +1,6 @@
 """Memory files: paths, lanes, frontmatter, cards, secrets. Stdlib only (hook path)."""
 
+import contextlib
 import hashlib
 import os
 import re
@@ -151,7 +152,15 @@ def chunks(path, text):
             continue
         claim = f"{stem}: {desc}" + (f" / {heading}" if heading else "")
         for part in _pack(sec):
-            yield {"claim": claim, "body": part, "card_id": None, "date": None, "supersedes": None, "src": None}
+            yield {
+                "claim": claim,
+                "body": part,
+                "card_id": None,
+                "date": None,
+                "supersedes": None,
+                "src": None,
+                "heading": heading,
+            }
 
 
 def find_secret(text):
@@ -166,6 +175,11 @@ def redact(text):
     for rx in _SECRETS:
         text = rx.sub("[REDACTED]", text)
     return text
+
+
+def refs(supersedes):
+    """Card ids and memory file paths in a supersedes field."""
+    return [r.strip() for r in (supersedes or "").split(",") if r.strip()]
 
 
 def new_id():
@@ -191,6 +205,44 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
+    with _locked(path):
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            if new:
+                f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
+            f.write(card)
+    return cid, path
+
+
+def link_supersedes(path, card_id, old, undo=False):
+    """Add refs to an existing card's supersedes field, or remove them."""
+    with _locked(path):
+        with open(path, encoding="utf-8", newline="") as f:
+            lines = f.read().splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            m = _META.match(line.strip())
+            if not m or m.group(1) != card_id or not i or not _HEAD.match(lines[i - 1].rstrip()):
+                continue
+            meta = line.rstrip("\r\n")
+            found = re.search(r"\s*\|\s*supersedes:\s*([^|]*?)\s*(?=\||$)", meta)
+            have = refs(found.group(1)) if found else []
+            missing = [r for r in old if r not in have]
+            if undo and missing:
+                raise ValueError(f"{card_id} does not supersede {', '.join(missing)}")
+            keep = [r for r in have if r not in old] if undo else list(dict.fromkeys(have + old))
+            field = f" | supersedes: {', '.join(keep)}" if keep else ""
+            rest = meta[: found.start()] + field + (" " + meta[found.end() :]).rstrip() if found else meta + field
+            lines[i] = rest + line[len(meta) :]
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write("".join(lines))
+            os.replace(tmp, path)
+            return
+    raise ValueError(f"no card {card_id} in {path}")
+
+
+@contextlib.contextmanager
+def _locked(path):
     lock = path + ".lock"
     for _ in range(40):
         try:
@@ -207,12 +259,7 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None):
     else:
         raise TimeoutError(f"memory file locked: {lock}")
     try:
-        new = not os.path.exists(path)
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
-            if new:
-                f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
-            f.write(card)
+        yield
     finally:
         os.close(fd)
         os.remove(lock)
-    return cid, path

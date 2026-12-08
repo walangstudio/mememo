@@ -20,7 +20,8 @@ def _prompt(data):
     hits = search.search(con, data.get("prompt") or "", lane)
     con.close()
     sid = data.get("session_id") or ""
-    if sid and hits:
+    # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
+    if sid and hits and not search.is_state(data.get("prompt") or ""):
         seen_path = _seen_file(sid)
         seen = set()
         if os.path.exists(seen_path):
