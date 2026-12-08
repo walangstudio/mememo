@@ -35,6 +35,9 @@ def embed(text, query=False):
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMEMO_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(vectors, "start", lambda: calls.append("start"))
+    monkeypatch.setattr(
+        vectors.ask, "__defaults__", (2,)
+    )  # a loaded CI box must not turn the 250 ms budget into flakes
     calls.clear()
     return tmp_path / "home"
 
@@ -137,6 +140,12 @@ def blend(con, monkeypatch, q, vec, lane=None):
     return search.search(con, q, lane)
 
 
+def give_vectors(con, *shas):
+    con.execute("create table if not exists embeddings(sha text, model text, v blob, primary key(sha, model))")
+    con.executemany("insert or replace into embeddings values(?,?,?)", [(s, vectors.MODEL, b"") for s in shas])
+    con.commit()
+
+
 def sha_of(con, claim):
     return con.execute("select sha from chunks where claim=?", (claim,)).fetchone()[0]
 
@@ -149,6 +158,7 @@ def test_keep_rule_cosine_or_most_of_the_words(monkeypatch):
     note("a", ZEBRA)
     con = note("b", ACME)
     a, b = sha_of(con, ZEBRA), sha_of(con, ACME)
+    give_vectors(con, a, b)
     assert ids(blend(con, monkeypatch, "zebra cache cron nightly", [(b, 0.3)])) == [ZEBRA]  # all words, no vector
     assert ids(blend(con, monkeypatch, "something else entirely", [(b, 0.5), (a, 0.3)])) == [ACME]
     assert blend(con, monkeypatch, "something else entirely", [(b, 0.41)]) == []
@@ -242,6 +252,19 @@ def test_a_request_with_the_wrong_token_gets_no_answer():
         assert raw(b"hello\n") == b""
         assert raw(b'{"q":"x"}\n') == b""
         assert raw({"v": vectors.__version__, "n": "1", "q": "release"}) != b""
+
+
+def test_a_silent_client_or_a_failing_query_does_not_end_the_process():
+    note("rel", SHIP)
+    with server() as s:
+        ready(1)
+        port = json.load(open(vectors._path("vectors.run")))["port"]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            assert c.recv(1) == b""  # dropped after the short wait, not answered
+        s.encode = lambda text, query: 1 / 0
+        assert raw({"v": vectors.__version__, "n": "1", "q": "release"}) == b""
+        s.encode = embed
+        assert vectors.ask("release", budget=2) and s.reason is None
 
 
 def test_run_file_is_private(home):
@@ -349,7 +372,8 @@ BEHAVIOURS = {
 
 
 @pytest.mark.parametrize("name", BEHAVIOURS)
-def test_a_bad_server_still_gets_keyword_results(name):
+def test_a_bad_server_still_gets_keyword_results(name, monkeypatch):
+    monkeypatch.setattr(vectors.ask, "__defaults__", (vectors.BUDGET,))
     con = note("rel", SHIP)
     turn_on()
     s = Stranger(BEHAVIOURS[name])
@@ -374,7 +398,8 @@ def test_a_dead_port_or_missing_file_starts_the_process_and_still_answers():
     assert calls == ["start", "start"]
 
 
-def test_a_slow_or_outdated_server_is_not_replaced():
+def test_a_slow_or_outdated_server_is_not_replaced(monkeypatch):
+    monkeypatch.setattr(vectors.ask, "__defaults__", (vectors.BUDGET,))
     con = note("rel", SHIP)
     turn_on()
     s = Stranger(BEHAVIOURS["silent"])
@@ -395,6 +420,7 @@ def test_start_command_and_lock_throttle(monkeypatch, home):
     assert vectors.start() is True
     cmd, kw = started[0]
     assert cmd[:3] == ["py", "-I", "-c"] and "vectors.main()" in cmd[3] and os.path.isdir(cmd[4])
+    assert kw["cwd"] == str(home)  # never the project folder: Windows could not delete or rename it meanwhile
     assert kw["env"]["MEMEMO_HOME"] == str(home) and kw["stdout"] == vectors.subprocess.DEVNULL
     if os.name == "nt":
         assert kw["creationflags"] & vectors._NO_WINDOW
@@ -460,16 +486,16 @@ def test_pinned_download_is_https_and_hashes_are_sha256():
 
 
 def test_on_without_the_packages_says_how_to_install(monkeypatch):
-    monkeypatch.setattr(vectors, "_find_python", lambda explicit=None: None)
+    monkeypatch.setattr(vectors, "_find_python", lambda: None)
     a = type("A", (), {"action": "on", "python": None, "models": None, "source": None})
-    with pytest.raises(SystemExit, match=r"mememo\[vectors\]"):
+    with pytest.raises(SystemExit, match=r"git\+https://github.com/walangstudio/mememo"):
         vectors.cmd(a)
     assert vectors.config() is None
 
 
 def test_on_records_the_interpreter_and_status_reports(tmp_path, monkeypatch, capsys):
     src = fake_files(tmp_path, monkeypatch)
-    monkeypatch.setattr(vectors, "_find_python", lambda explicit=None: "/venv/python")
+    monkeypatch.setattr(vectors, "_find_python", lambda: "/venv/python")
     a = type("A", (), {"action": "on", "python": None, "models": str(tmp_path / "m"), "source": str(src)})
     vectors.cmd(a)
     cfg = vectors.config()
@@ -480,3 +506,194 @@ def test_on_records_the_interpreter_and_status_reports(tmp_path, monkeypatch, ca
     vectors.cmd(type("A", (), {"action": "off"}))
     vectors.cmd(type("A", (), {"action": "status"}))
     assert capsys.readouterr().out.strip().endswith("vectors: off")
+
+
+def test_no_text_suggests_installing_plain_mememo_from_pypi():
+    assert vectors.INSTALL == 'uv tool install --force "mememo[vectors] @ git+https://github.com/walangstudio/mememo"'
+    for name in os.listdir(os.path.join(SRC, "mememo")):
+        if name.endswith(".py"):
+            text = open(os.path.join(SRC, "mememo", name), encoding="utf-8").read()
+            assert not re.search(r"(?:install|add)\s+['\"]?mememo", text), name
+
+
+def counting(s):
+    n = []
+    real = s.sync
+    s.sync = lambda *a, **k: n.append(1) or real(*a, **k)
+    return n
+
+
+def run_server(s):
+    t = threading.Thread(target=s.run, daemon=True)
+    t.start()
+    return t
+
+
+def test_the_worker_syncs_on_change_only_and_settles_after_its_own_writes():
+    note("rel", SHIP)
+    s = vectors.Server(embed, poll=0.02)
+    n = counting(s)
+    t = run_server(s)
+    ready(1)
+    time.sleep(0.3)
+    settled = len(n)
+    time.sleep(0.6)
+    assert len(n) == settled and settled <= 3
+    note("bug", "The login glitch came from an expired cookie.")
+    ready(2)
+    time.sleep(0.3)
+    assert len(n) > settled
+    s.reason = "stop"
+    t.join(5)
+
+
+def test_a_failed_sync_is_retried():
+    note("rel", SHIP)
+    s = vectors.Server(embed, poll=0.02)
+    real, fails = s.sync, []
+
+    def flaky(*a, **k):
+        if not fails:
+            fails.append(1)
+            raise OSError("locked")
+        return real(*a, **k)
+
+    s.sync = flaky
+    t = run_server(s)
+    ready(1)
+    s.reason = "stop"
+    t.join(5)
+    assert fails
+
+
+def test_the_process_imports_the_hooks_own_mememo_and_adds_nothing_to_the_path(tmp_path):
+    import subprocess
+
+    old = tmp_path / "old" / "mememo"
+    old.mkdir(parents=True)
+    (old / "__init__.py").write_text("__version__ = '0.0.1'\n")
+    pkg = os.path.join(SRC, "mememo")
+    code = (
+        f"import sys; sys.path.insert(0, {str(old.parent)!r}); n = len(sys.path); "
+        + vectors._boot()
+        + "from mememo import vectors; print(vectors.__file__, vectors.__version__, len(sys.path) == n)"
+    )
+    r = subprocess.run([sys.executable, "-I", "-c", code, pkg], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    file, version, same = r.stdout.split()
+    assert os.path.samefile(file, os.path.join(pkg, "vectors.py")) and version == vectors.__version__
+    assert same == "True"
+
+
+def test_rebuilding_the_index_keeps_vectors_and_works_with_the_database_open():
+    con = note("rel", SHIP)
+    give_vectors(con, sha_of(con, SHIP))
+    other = index.connect()  # the background process holds it open for a moment; Windows cannot delete then
+    assert index.reindex() == 1
+    assert os.path.exists(index.db_path())
+    assert con.execute("select count(*) from embeddings").fetchone()[0] == 1
+    assert [r[0] for r in other.execute("select claim from chunks where current=1")] == [SHIP]
+    assert con.execute("select count(*) from fts where fts match 'tagging'").fetchone()[0] == 1
+    other.close()
+
+
+def test_relative_paths_are_made_absolute(tmp_path, monkeypatch):
+    src = fake_files(tmp_path, monkeypatch)
+    py = tmp_path / "venv" / "python"
+    py.parent.mkdir()
+    py.write_text("")
+    monkeypatch.setattr(vectors, "_has_packages", lambda p: True)
+    monkeypatch.chdir(tmp_path)
+    a = type("A", (), {"action": "on", "python": "venv/python", "models": "m", "source": "src"})
+    vectors.cmd(a)
+    cfg = vectors.config()
+    assert cfg["python"] == str(py) and os.path.isabs(cfg["model"]) and cfg["model"].startswith(str(tmp_path))
+    assert src.exists()
+
+
+def test_a_relative_home_is_passed_on_as_an_absolute_one(tmp_path, monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MEMEMO_HOME", "rel-home")
+    started = []
+    monkeypatch.setattr(vectors.subprocess, "Popen", lambda cmd, **kw: started.append(kw))
+    turn_on()
+    assert vectors.start()
+    assert started[0]["env"]["MEMEMO_HOME"] == str(tmp_path / "rel-home") == started[0]["cwd"]
+
+
+def test_an_explicit_python_that_does_not_work_is_an_error_not_a_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(vectors, "_find_python", lambda: pytest.fail("fell back"))
+    monkeypatch.setattr(vectors, "_has_packages", lambda p: False)
+    a = type("A", (), {"action": "on", "python": str(tmp_path / "nope"), "models": None, "source": None})
+    with pytest.raises(SystemExit, match="--python"):
+        vectors.cmd(a)
+    assert vectors.config() is None
+
+
+def test_a_note_without_a_vector_passes_the_keyword_rule_not_the_80_percent_rule(monkeypatch):
+    new = "Zebra gateway deploys use the blue pipeline."
+    other = "Totally different note about acme."
+    note("a", new)
+    con = note("b", other)
+    give_vectors(con, sha_of(con, other))
+    # 3 of 5 query words: today's rule keeps it; the 80% rule would not
+    got = blend(con, monkeypatch, "zebra gateway deploys quickly yesterday", [(sha_of(con, other), 0.1)])
+    assert ids(got) == [new]
+
+
+def test_a_note_without_a_vector_competes_fairly(monkeypatch):
+    new, old = "Zebra gateway deploys use the blue pipeline.", "Zebra gateway deploys happen on fridays."
+    note("a", new)
+    con = note("b", old)
+    give_vectors(con, sha_of(con, old))
+    q = "zebra gateway deploys"
+    weak = blend(con, monkeypatch, q, [(sha_of(con, old), 0.38)])
+    assert ids(weak)[0] == new  # an unembedded note that passes the keyword rule beats a weak vector hit
+    decent = blend(con, monkeypatch, q, [(sha_of(con, old), 0.6)])
+    assert ids(decent)[0] == old
+    strong = blend(con, monkeypatch, q, [(sha_of(con, old), 0.9)])
+    assert ids(strong)[0] == old
+
+
+def test_the_process_leaves_when_vectors_are_turned_off_even_while_loading_or_unreachable():
+    note("rel", SHIP)
+    turn_on()
+    s = vectors.Server(embed, poll=0.05, watch=True)
+    t = run_server(s)
+    ready(1)
+    os.remove(vectors._path("vectors.json"))
+    t.join(5)
+    assert s.reason == "off" and not t.is_alive()
+    os.makedirs(vectors._path("."), exist_ok=True)
+    assert vectors.Server(embed, poll=0.05, watch=True).run() == "off"  # gone before it even started serving
+    assert not os.path.exists(vectors._path("vectors.lock"))
+
+
+def test_off_reports_a_config_it_could_not_remove(monkeypatch):
+    turn_on()
+    real = os.remove
+
+    def deny(p):
+        if str(p).endswith("vectors.json"):
+            raise PermissionError("in use")
+        return real(p)
+
+    monkeypatch.setattr(os, "remove", deny)
+    with pytest.raises(SystemExit, match="vectors.json"):
+        vectors.cmd(type("A", (), {"action": "off"}))
+
+
+def test_off_survives_the_process_removing_its_own_run_file(monkeypatch):
+    turn_on()
+    vectors._write_private(vectors._path("vectors.run"), "{}")
+    real = os.remove
+
+    def deny(p):
+        if str(p).endswith("vectors.run"):
+            raise PermissionError("in use")
+        return real(p)
+
+    monkeypatch.setattr(os, "remove", deny)
+    vectors.cmd(type("A", (), {"action": "off"}))
+    assert vectors.config() is None

@@ -212,12 +212,19 @@ def _sweep(con, root, now):
 
 
 def reindex():
-    """Rebuild from files. Old (deleted/edited-away) chunks survive only in history/ snapshots."""
-    for suffix in ("", "-wal", "-shm"):
-        p = db_path() + suffix
-        if os.path.exists(p):
-            os.remove(p)
-    return sweep()
+    """Rebuild from files, in place: other tables (the vectors) and open connections survive. Old (deleted/edited-away)
+    chunks survive only in history/ snapshots."""
+    con = connect()
+    try:
+        con.execute("begin immediate")
+        con.execute("insert into fts(fts) values('delete-all')")
+        con.execute("delete from chunks")
+        con.execute("delete from files")
+        con.execute("pragma user_version=0")
+        con.execute("commit")
+        return sweep(con)
+    finally:
+        con.close()
 
 
 def restore_snapshot(rel, which=-1):
