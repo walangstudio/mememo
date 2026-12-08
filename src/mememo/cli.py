@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import __version__, index, search, store
+from . import __version__, index, live, search, store
 
 
 def _lane(arg):
@@ -121,6 +121,17 @@ def cmd_search(a):
         print(f"{search._label(h)} {h['claim']}")
         if a.full and h["body"]:
             print("    " + h["body"].replace("\n", "\n    "))
+
+
+def cmd_live(a):
+    live.remember(os.getcwd())
+    known = live.repos()
+    here = store.lane_for(os.getcwd())
+    pick = [k for k in known if a.repo.lower() in (k, k[6:], k.rsplit("/", 1)[1])] if a.repo else [here]
+    if len(pick) != 1 or pick[0] not in known:
+        names = ", ".join(sorted(k[6:] for k in pick if k in known) or sorted(k[6:] for k in known)) or "none yet"
+        sys.exit(f"mememo: which repo is {a.repo or 'this folder'!r}? Known: {names}")
+    print(live.block(pick[0], max_age=0))
 
 
 def cmd_show(a):
@@ -255,6 +266,9 @@ def main(argv=None):
     s.add_argument("--full", action="store_true", help="print bodies")
     s.add_argument("--all", action="store_true", help="include superseded and deleted")
     s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("live", help="ask a repo's remote for its branches and tags now")
+    s.add_argument("repo", nargs="?", help="name or owner/name of a checkout mememo has seen; default: this folder")
+    s.set_defaults(fn=cmd_live)
     s = sub.add_parser("show", help="print a card (m-...) or memory file path")
     s.add_argument("ref")
     s.set_defaults(fn=cmd_show)

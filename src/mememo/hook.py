@@ -7,7 +7,7 @@ import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # after stdlib: backports can't shadow it
 
-from mememo import index, search, store  # noqa: E402
+from mememo import index, live, search, store  # noqa: E402
 
 
 def _seen_file(sid):
@@ -31,13 +31,26 @@ def _prompt(data):
         os.makedirs(os.path.dirname(seen_path), exist_ok=True)
         with open(seen_path, "a") as f:
             f.write("".join(f"{h['id']}\n" for h in hits))
-    return search.recall_block(hits), len(hits)
+    return "\n".join(filter(None, (_live(data, lane), search.recall_block(hits)))), len(hits)
+
+
+def _live(data, lane):
+    try:  # notes must still arrive when the check breaks
+        repo = live.wanted(data.get("prompt") or "", lane)
+        return live.block(repo) if repo else ""
+    except Exception as e:
+        _log(f"ERROR live {type(e).__name__}: {e}")
+        return ""
 
 
 def _session_start(data):
     sid = data.get("session_id") or ""
     if sid and os.path.exists(_seen_file(sid)) and data.get("source") in ("clear", "compact"):
         os.remove(_seen_file(sid))
+    try:
+        live.remember(data.get("cwd") or os.getcwd())
+    except Exception as e:  # the memory index must still arrive
+        _log(f"ERROR live {type(e).__name__}: {e}")
     con = index.connect()
     index.sweep(con)
     ctx = search.digest(con, store.lane_for(data.get("cwd")))

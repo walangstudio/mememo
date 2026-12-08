@@ -65,7 +65,7 @@ def _origin_url(git):
             with open(common, encoding="utf-8") as f:
                 gitdir = os.path.normpath(os.path.join(gitdir, f.read().strip()))
     try:
-        with open(os.path.join(gitdir, "config"), encoding="utf-8") as f:
+        with open(os.path.join(gitdir, "config"), encoding="utf-8", errors="replace") as f:
             cfg = f.read()
     except OSError:
         return None
@@ -73,19 +73,24 @@ def _origin_url(git):
     return m.group(1) if m else None
 
 
-def lane_for(cwd):
-    """repos/<owner>/<repo> for a git checkout with an origin, else dirs/<slug>."""
-    start = os.path.abspath(cwd or os.getcwd())
-    d = start
-    while True:
-        git = os.path.join(d, ".git")
-        if os.path.exists(git):
-            name = normalize_remote(_origin_url(git) or "")
-            return "repos/" + name if name and LANE_RE.match("repos/" + name) else _dir_lane(d)
+def repo_root(cwd):
+    """The git checkout around cwd, or None."""
+    d = os.path.abspath(cwd or os.getcwd())
+    while not os.path.exists(os.path.join(d, ".git")):
         parent = os.path.dirname(d)
         if parent == d:
-            return _dir_lane(start)
+            return None
         d = parent
+    return d
+
+
+def lane_for(cwd):
+    """repos/<owner>/<repo> for a git checkout with an origin, else dirs/<slug>."""
+    root = repo_root(cwd)
+    if not root:
+        return _dir_lane(os.path.abspath(cwd or os.getcwd()))
+    name = normalize_remote(_origin_url(os.path.join(root, ".git")) or "")
+    return "repos/" + name if name and LANE_RE.match("repos/" + name) else _dir_lane(root)
 
 
 def parse_frontmatter(text):
