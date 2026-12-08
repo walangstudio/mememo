@@ -16,7 +16,7 @@ import pytest
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from mememo import binding, capture, hook, index, live, store, vectors  # noqa: E402
+from mememo import binding, capture, hook, index, live, search, store, vectors  # noqa: E402
 
 LANE = "repos/acme/rocket"
 RULE = "Run clippy before every push"
@@ -243,3 +243,115 @@ def test_an_error_in_the_binding_check_silences_a_prompt_that_would_have_been_an
     monkeypatch.setattr(binding, "yields", boom)
     assert run_main(monkeypatch, ask) == ""
     assert "ERROR binding OSError: settings unreadable" in hook_log()
+
+
+def facts(*said):
+    """Queue one proposal per message, each a fact in the user's own words, with nothing to replace."""
+    for i, text in enumerate(said):
+        capture.record_prompt({"session_id": f"s{i}", "cwd": os.getcwd(), "prompt": text})
+        capture.on_stop({"session_id": f"s{i}", "last_assistant_message": "noted"})
+
+    def model(name, prompt, schema):
+        batch = json.loads(prompt[prompt.index("[{") :])
+        return {"items": [{"n": x["n"], "kind": "new_fact", "claim": x["user"], "quote": x["user"]} for x in batch]}
+
+    assert capture.run(model) == "ok"
+    con = capture._db()
+    return con, [r[0] for r in con.execute("select id from items where status='waiting' order by id")]
+
+
+def test_no_model_call_is_started_once_capture_is_off():
+    con = capture._db()
+    capture.set_mode("off")  # turned off between two calls of a running job
+    calls = []
+    with pytest.raises(capture.Off):
+        capture._ask(con, lambda *a: calls.append(a) or {"items": []}, "haiku", "p", {})
+    assert not calls and capture._calls_today(con) == 0
+
+
+def test_auto_stops_saving_the_moment_capture_is_turned_off(monkeypatch):
+    capture.set_mode("review")
+    con, ids = facts("Zebra listens on port 6543", "Rocket listens on port 7000")
+    assert len(ids) == 2
+    capture.set_mode("auto")
+    real = capture.apply
+
+    def apply_then_off(con, iid, replaces=None):
+        try:
+            return real(con, iid, replaces)
+        finally:
+            capture.set_mode("off")
+
+    monkeypatch.setattr(capture, "apply", apply_then_off)
+    capture._auto_round(con, ids)
+    assert [r[0] for r in con.execute("select status from items order by id")] == ["applied", "waiting"]
+
+
+def test_a_job_that_finds_capture_off_deletes_the_messages_at_once():
+    capture.set_mode("review")
+    capture.record_prompt({"session_id": "s", "cwd": os.getcwd(), "prompt": "The zebra service listens on port 6543"})
+    capture.on_stop({"session_id": "s", "last_assistant_message": "noted"})
+
+    def model(name, prompt, schema):
+        capture.set_mode("off")  # not `capture off`, which purges itself: only the job is left to do it
+        return {"items": []}
+
+    assert capture.run(model) == "ok"
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_a_note_with_too_much_unread_text_is_not_replaced():
+    def answer(lines):
+        note = "\n".join(
+            ["The zebra runbook", *(f"step {i:04d} of the zebra runbook, as written" for i in range(lines))]
+        )
+        return capture.verify({"op": "supersede", "targets": ["m-old"], "keep": []}, ["m-old"], {"m-old": note})
+
+    op, targets, keep = answer(150)
+    assert (op, targets) == ("supersede", ["m-old"]) and keep[-1].startswith("step 0149")  # the unread end goes along
+    assert sum(map(len, keep)) < capture.MAX_UNSEEN
+    assert answer(400) == ("unsure", [], [])
+
+
+def test_the_newest_of_more_than_a_thousand_cards_about_one_subject_is_not_cut_off():
+    path = os.path.join(store.mem_root(), "repos", "o", "foo", "builds.md")
+    os.makedirs(os.path.dirname(path))
+    day = time.strftime("%Y-%m-%d")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("---\nname: builds\ndescription: zebra builds\nmetadata:\n  type: project\n---\n")
+        f.write("".join(f"\n## zebra build {i} is out\nid: {store.new_id()} | date: {day}\n" for i in range(1005)))
+    con = index.connect()
+    index.sweep(con)
+    hits = search.search(con, "what is the latest zebra build?", "repos/o/foo")
+    assert hits[0]["claim"] == "zebra build 1004 is out"
+
+
+def test_a_stop_hook_that_cannot_sweep_still_records_the_reply(tmp_path, monkeypatch):
+    capture.set_mode("review")
+    ask = {"session_id": "s", "cwd": str(tmp_path)}
+    capture.record_prompt({**ask, "prompt": "The zebra service listens on port 6543"})
+
+    def busy():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(index, "sweep", busy)
+    monkeypatch.setattr(binding, "yields", lambda data, default: False)
+    assert run_main(monkeypatch, {**ask, "hook_event_name": "Stop", "last_assistant_message": "noted"}) == ""
+    assert [r[0] for r in capture._db().execute("select reply from turns")] == ["noted"]
+    assert "ERROR sweep database is locked" in hook_log()
+
+
+def test_a_lock_taken_over_as_stale_does_not_fail_the_write_that_was_done(monkeypatch):
+    real = os.remove
+
+    def taken(path):
+        real(path)
+        if str(path).endswith(".lock"):  # as if another writer had removed it first
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(os, "remove", taken)
+    cid, path = store.add_card("global", "ci", "feedback", RULE, "the user said so")
+    other, _ = store.add_card("global", "ci", "feedback", "Run the formatter before every commit", "")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    assert cid in text and other in text and not os.path.exists(path + ".lock")

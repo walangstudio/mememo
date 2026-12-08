@@ -776,6 +776,10 @@ def test_more_secret_shapes_are_found():
         "curl --user 'admin:pa$word' https://x",
         "curl -u $USER:hunter22 https://x",
         "curl -sSu admin:hunter22 https://x",
+        'password = "secret garden"',
+        "password = '<3 my cat'",
+        "curl --user 'admin:secret garden' https://x",
+        'curl --user "admin:secret garden" https://x',
         "xapp-" + "1-A0000000000-1111111111111-abcdef0123456789",
         "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ):
@@ -793,6 +797,8 @@ def test_more_secret_shapes_are_found():
         'password="changeme"',
         "curl -u user:password https://x",
         "curl -u 'user:<password>' https://x",
+        'curl -u "user:password" https://x',
+        "curl -u user:<your token> https://x",
     ):
         assert not store.find_secret(fine), fine
 
@@ -804,6 +810,53 @@ def test_a_private_key_is_removed_whole():
         assert store.redact(f"a\n{key}\nb") == "a\n[REDACTED]\nb"
         assert store.redact("a " + " ".join(key.split("\n")) + " b") == "a [REDACTED] b"
         assert store.redact("a\n" + key[:200]) == "a\n[REDACTED]"  # cut off
+
+
+def test_a_cut_off_encrypted_key_is_removed_too():
+    rows = "\n".join(["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ" + "Ab+/" * 5] * 3)
+    for kind, head in (
+        ("RSA PRIVATE KEY", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n"),
+        ("PGP PRIVATE KEY BLOCK", "Version: GnuPG v2\nComment: my key\n"),
+    ):
+        key = f"-----BEGIN {kind}-----\n{head}\n{rows}"
+        assert store.redact("a\n" + key) == "a\n[REDACTED]"
+        assert store.redact("a " + " ".join(key.split())) == "a [REDACTED]"
+
+
+def test_an_upgrade_forgets_old_rows_with_secrets_it_did_not_know():
+    path = os.path.join(store.mem_root(), "global", "z.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("## zebra deployment SECRETHEAD\nuse SECRETBODY here\n\n## zebra stays\nolder text\n")
+    index.sweep()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("## zebra deployment\nuse the vault\n")
+    con = index.connect()
+    index.sweep(con)
+    token = "github_" + "pat_" + "a" * 35
+    for column, word in (("claim", "SECRETHEAD"), ("body", "SECRETBODY")):
+        row = con.execute(f"select id, claim, body from chunks where {column} like ?", (f"%{word}%",)).fetchone()
+        con.execute("insert into fts(fts, rowid, claim, body) values('delete',?,?,?)", row)
+        con.execute(f"update chunks set {column}=replace({column}, ?, ?) where id=?", (word, token, row[0]))
+        con.execute("insert into fts(rowid, claim, body) select id, claim, body from chunks where id=?", (row[0],))
+    con.execute("pragma user_version=3")
+    index.sweep(con)
+    assert token not in str(con.execute("select claim, body from chunks").fetchall())
+    assert not con.execute("select 1 from fts where fts match ?", (f'"{token}"',)).fetchall()
+    assert con.execute("select 1 from chunks where claim like '%zebra stays%' and current=0").fetchone()
+    con.execute("insert into fts(fts) values('integrity-check')")
+
+
+def test_a_secret_in_a_heading_is_not_indexed():
+    token = "github_" + "pat_" + "a" * 35
+    path = os.path.join(store.mem_root(), "global", "h.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"---\nname: h\ndescription: zebra {token}\n---\n## zebra uses {token}\nbody\n")
+    con = index.connect()
+    index.sweep(con)
+    assert token not in str(con.execute("select claim, body from chunks").fetchall())
+    assert token not in str(con.execute("select description from files").fetchall())
 
 
 def test_a_note_that_only_mentions_a_key_header_keeps_its_text():
