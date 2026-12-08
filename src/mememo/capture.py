@@ -807,6 +807,17 @@ def _step2(con, runner, settled):
             settled.append(r["id"])
 
 
+def _stated(con, ix, r, targets):
+    """Does every word of the claim come from the user's message, the project's name or the note it replaces? The model
+    also reads the agent's replies, which can carry text from anywhere."""
+    turn = con.execute("select user from turns where id=?", (r["turn"],)).fetchone()
+    if not turn:
+        return False
+    have = set(_WORD.findall(" ".join([turn[0], r["lane"], *(_note(ix, t) for t in targets)]).lower()))
+    said = [w for w in _WORD.findall(r["claim"].lower()) if w not in search.STOP]
+    return all(w in have or (len(w) > 4 and w.isalpha() and any(h.startswith(w[:-2]) for h in have)) for w in said)
+
+
 def _auto_ok(con, ix, r):
     targets = json.loads(r["targets"])
     kinds = {t: ix.execute("select type from chunks where card_id=? and current=1", (t,)).fetchone() for t in targets}
@@ -817,6 +828,7 @@ def _auto_ok(con, ix, r):
         and not r["hold"]
         and all(t.startswith("m-") for t in targets)  # prose files are for the user to decide
         and len(targets) <= 1
+        and _stated(con, ix, r, targets)
         and all(k and k[0] not in ("user", "feedback") for k in kinds.values())
     )
 
@@ -975,7 +987,7 @@ def _remove_card(path, cid):
             len(lines),
         )
         start = at - 2 if at >= 2 and not lines[at - 2].strip() else at - 1
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write("".join(lines[:start] + lines[end:]))
         os.replace(tmp, path)

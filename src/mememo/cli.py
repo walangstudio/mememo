@@ -260,6 +260,8 @@ def cmd_install(a):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+    if home:
+        binding.remember_home(home)
     print(
         f"installed mememo hooks into {path}"
         + (f" bound to {home}" if home else "")

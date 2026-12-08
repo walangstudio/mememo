@@ -702,6 +702,10 @@ def test_secret_scan_stays_fast_on_long_unbroken_text():
         "token ",
         "sk-",
         "password",
+        "curl -u ",
+        "-----BEGIN PRIVATE KEY-----",
+        "Basic ",
+        "password='",
     )
     for run in runs:
         t = time.perf_counter()
@@ -753,3 +757,61 @@ def test_the_newest_of_many_cards_of_one_day_is_not_cut_off():
     for i in range(70):
         store.add_card("repos/o/foo", f"n{i}", "project", f"step {i} finished", "")
     assert claims("what is the status?", lane="repos/o/foo")[0] == "step 69 finished"
+
+
+def test_more_secret_shapes_are_found():
+    for bad in (
+        "github_" + "pat_11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz",
+        "glpat-" + "abcdefghij0123456789",
+        "hf_" + "abcdefghijABCDEFGHIJ0123456789abcd",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "curl -s -u admin:hunter22 https://x",
+        "curl --user 'admin:hunter22' https://x",
+        "https://hooks.slack.com/services/" + "T00000000/B00000000/abcdefghijklmnop",
+        'password = "correct horse battery"',
+    ):
+        assert store.find_secret(bad), bad
+    for fine in ("curl -u $USER:$PASS https://x", "docker run -u 1000:1000 app", "Authorization: Basic auth is used"):
+        assert not store.find_secret(fine), fine
+
+
+def test_a_private_key_is_removed_whole():
+    key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----"
+    assert store.redact(f"a\n{key}\nb") == "a\n[REDACTED]\nb"
+    assert store.redact("a\n" + key[:60]) == "a\n[REDACTED]"
+
+
+def test_a_busy_index_still_gives_the_session_its_digest(monkeypatch):
+    from mememo import hook
+
+    store.add_card("global", "rocket", "project", "rocket 1.0 released", "")
+    index.sweep()
+    real = index.connect
+    monkeypatch.setattr(index, "connect", lambda: real().execute("pragma busy_timeout=50").connection)
+    other = real()
+    other.execute("begin immediate")
+    try:
+        assert "rocket 1.0 released" in hook._session_start({"cwd": os.getcwd()})[0]
+    finally:
+        other.execute("rollback")
+
+
+def test_a_rebuild_never_shows_an_empty_index(monkeypatch):
+    store.add_card("global", "rocket", "project", "rocket 1.0 released", "")
+    index.sweep()
+    seen, real = [], index._sweep
+
+    def spy(*a):
+        seen.append(index.connect().execute("select count(*) from chunks where current=1").fetchone()[0])
+        return real(*a)
+
+    monkeypatch.setattr(index, "_sweep", spy)
+    index.reindex()
+    assert seen == [1] and claims("rocket")[0] == "rocket 1.0 released"
+
+
+def test_a_git_file_with_odd_bytes_does_not_break_the_lane(tmp_path):
+    (tmp_path / "co").mkdir()
+    (tmp_path / "co" / ".git").write_bytes(b"gitdir: \xff\xfe/x\n")
+    assert store.lane_for(str(tmp_path / "co")).startswith("dirs/")

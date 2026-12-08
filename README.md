@@ -81,8 +81,8 @@ mememo install --settings <project>/.claude/settings.json --home ~/.mememo-work
 Hooks and every command the agent is given are bound to that folder. Claude Code runs the user's and the project's hooks side by side, so the global hook looks for a mememo hook in the project's own `.claude/settings.local.json` and `settings.json` (at or above `CLAUDE_PROJECT_DIR` and the hook's folder) and stays silent when it finds one bound to another home. When both use the same home, only one of them answers. Reinstall older project installs to get this.
 
 - Start Claude inside the project. If the folder belongs to a bound project but Claude was started above it, that project's own hook is not loaded, so nothing answers there.
-- If the check itself fails, the hook says nothing and writes an `ERROR binding` line to `hook.log`.
-- In a terminal, `mememo <command>` picks the home in this order: `--home <folder>`, then `MEMEMO_HOME`, then the home the project's settings name for the current folder, then `~/.mememo`. `mememo status` shows which one and why. `install` is never redirected.
+- If the check itself fails, for example because a settings file with hooks is cut off, the hook says nothing and writes an `ERROR binding` line to `hook.log`.
+- In a terminal, `mememo <command>` picks the home in this order: `--home <folder>`, then `MEMEMO_HOME`, then the home the project's settings name for the current folder, then `~/.mememo`. `mememo status` shows which one and why. Project settings can only name a home you set up here with `install --home` (listed in `mememo-homes.json` next to your Claude settings), so a downloaded project cannot bring its own memory; otherwise the command stops and says so. `install` is never redirected.
 - Home folders cannot contain a double quote, backtick, dollar sign or percent sign.
 
 ## Commands
