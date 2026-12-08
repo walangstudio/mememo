@@ -58,7 +58,8 @@ def measure(n, env):
         lat.sort()
         print(
             f"{event:17} p50 {statistics.median(lat):6.1f}ms  p95 {lat[int(.95 * len(lat)) - 1]:6.1f}ms"
-            f"  max {lat[-1]:6.1f}ms  max-output {size}B"
+            f"  p99 {lat[int(.99 * len(lat)) - 1]:6.1f}ms  max {lat[-1]:6.1f}ms  over 200ms {sum(x > 200 for x in lat)}"
+            f"  max-output {size}B"
         )
 
 
