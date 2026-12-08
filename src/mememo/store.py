@@ -20,7 +20,7 @@ _PLAIN = r"(?![\d.,:/TZ-]+(?:[\s)\"'`,;]|$))"  # a count, date or time: "max_tok
 _NOT_VAR = r"(?!\$(?:[A-Z_][A-Z0-9_]*'|[{(]))"  # '$PASS' and '${x}' are placeholders, '$ecret' is a password
 _FAKE = r"<[^<>\n]{1,60}>|(?i:required|optional|string|change[-_]?me|password|passwd|pass|secret|example|x+|\*+|\.+)"
 _REAL = rf"(?!(?:{_FAKE})(?:[\s\"']|\Z))"
-_REAL_QUOTED = rf"(?!(?:{_FAKE})[\"'])"  # "secret" is a placeholder, "secret garden" is a password
+_REAL_QUOTED = rf"(?!(?:{_FAKE})(?:[\"']|\Z))"  # "secret" is a placeholder, "secret garden" is a password
 _BASIC = re.compile(r"(?i)\bAuthorization[\"']?\s{0,9}[:=]\s{0,9}[\"']?Basic\s{1,9}([A-Za-z0-9+/]{4,}={0,2})")
 _SECRETS = [
     re.compile(p)
@@ -39,7 +39,7 @@ _SECRETS = [
         r"\bhf_[A-Za-z0-9]{30,}",
         r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
         rf"\bcurl\b[^\n]{{0,300}}?\s(?:-[A-Za-z]{{0,8}}u|--user)[ =]?"
-        rf"(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{3,}}'|\"[^\":\n]{{1,100}}:(?!\$){_REAL_QUOTED}[^\"\n]{{3,}}\""
+        rf"(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{3,}}'?|\"[^\":\n]{{1,100}}:(?!\$){_REAL_QUOTED}[^\"\n]{{3,}}\"?"
         rf"|[^\s:\"']{{1,100}}:(?!\$){_REAL}[^\s\"']{{3,}})",
         rf"(?i:password)\s{{0,9}}=\s{{0,9}}"
         rf"(?:\"(?!\$){_REAL_QUOTED}[^\"\n]{{6,200}}\"|'{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{6,200}}')",

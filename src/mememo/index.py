@@ -1,4 +1,4 @@
-"""SQLite FTS5 index over memory files. Derived and rebuildable; chunks are never deleted, only marked old."""
+"""SQLite FTS5 index over memory files. Derived and rebuildable; chunks are only marked old, and deleted only for a secret."""
 
 import hashlib
 import os
@@ -9,7 +9,7 @@ import time
 
 from . import store
 
-VERSION = 4  # bump when chunk dates, supersede rules or secret patterns change: the next sweep rereads every file
+VERSION = 5  # bump when chunk dates, supersede rules or secret patterns change: the next sweep rereads every file
 _DAY = re.compile(r"\b20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b")
 _LOG_DAY = re.compile(rf"^[\s>*#\[(-]*({_DAY.pattern})", re.M)
 SCHEMA = """

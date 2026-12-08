@@ -53,7 +53,7 @@ _CLOSE = re.compile(r"</[A-Za-z]\w*[-_][\w-]*\s*>")
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 ORPHAN_AGE = 6 * 3600  # a reply-less newest turn this old is not a running task any more
-SCHEMA_VERSION = 5  # also bump when store's secret patterns change: stored text is cleaned again
+SCHEMA_VERSION = 6  # also bump when store's secret patterns change: stored text is cleaned again
 MIGRATE = (
     "alter table items add column unclear int default 0",
     "alter table items add column near text default '[]'",
