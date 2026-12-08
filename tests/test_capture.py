@@ -317,7 +317,7 @@ def test_due_lock_cap_and_retries(monkeypatch):
 
 def test_real_runner_command_and_environment(monkeypatch):
     seen = {}
-    monkeypatch.setattr(sys.modules["shutil"], "which", lambda n: "claude")
+    monkeypatch.setattr(capture, "find_claude", lambda: "claude")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "y")
 
@@ -787,7 +787,7 @@ def test_cli_outage_burns_no_tries_and_backs_off_with_a_growing_delay(capsys):
 
 def test_unusable_replies_count_tries_but_cli_failures_do_not(monkeypatch):
     def run_with(proc):
-        monkeypatch.setattr(sys.modules["shutil"], "which", lambda n: "claude")
+        monkeypatch.setattr(capture, "find_claude", lambda: "claude")
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: proc)
         return capture.claude_runner("haiku", "p", {})
 
@@ -800,7 +800,8 @@ def test_unusable_replies_count_tries_but_cli_failures_do_not(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("c", 1)))
     with pytest.raises(capture.CliError):
         capture.claude_runner("haiku", "p", {})
-    monkeypatch.setattr(sys.modules["shutil"], "which", lambda n: None)
+    monkeypatch.undo()
+    monkeypatch.setenv("PATH", "")
     with pytest.raises(capture.CliError):
         capture.claude_runner("haiku", "p", {})
 
@@ -985,3 +986,172 @@ def test_the_runner_tells_bad_answers_from_a_failing_cli(monkeypatch, code, repl
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
     with pytest.raises(error):
         capture.claude_runner("haiku", "p", {})
+
+
+def test_items_outlive_their_turn_and_a_missing_turn_is_survived():
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle([]))
+    age("1=1", 10 * 86400)
+    capture.run(Fake())
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 1  # a waiting item still needs it
+    old = seed_note()
+    con = capture._db()
+    con.execute("update items set status='new', op=null where status='waiting'")
+    con.execute("delete from turns")
+    fake = Fake(sonnet=lambda b: [{"n": x["n"], "op": "supersede", "targets": [old], "keep": []} for x in b])
+    capture.run(fake)
+    (it,) = items("waiting")
+    assert it["op"] == "supersede" and "paste" in it["hold"]  # no turn: treated as suspect, the quote is used
+    cli.main(["review", "reject", "all"])
+    capture.purge(con)
+    assert con.execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_stop_attaches_to_the_newest_turn_recorded_before_the_hook_started():
+    turn("first prompt about zebra", reply=None, sid="q")
+    started = capture.time.time()
+    capture.time.sleep(0.02)
+    turn("second prompt about zebra", reply=None, sid="q")
+    capture.on_stop({"session_id": "q", "last_assistant_message": "answer to the first", "hook_started": started})
+    rows = capture._db().execute("select user, reply from turns order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("first prompt about zebra", "answer to the first"),
+        ("second prompt about zebra", None),
+    ]
+
+
+def raw_bytes():
+    out = b""
+    for suffix in ("", "-wal", "-shm"):
+        p = capture._path("capture.db") + suffix
+        if os.path.exists(p):
+            out += open(p, "rb").read()
+    return out
+
+
+def test_capture_off_deletes_stored_messages_for_real(home):
+    marker = "zebra-marker-7f3a9c-private"
+    turn(f"my private note {marker} about zebra", sid="a")
+    turn("The zebra service listens on port 6543 now", sid="b")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert marker.encode() in raw_bytes()
+    cli.main(["capture", "off"])
+    con = capture._db()
+    left = [r[0] for r in con.execute("select user from turns")]
+    assert left == ["The zebra service listens on port 6543 now"]  # a waiting proposal still needs this one
+    con.close()
+    assert marker.encode() not in raw_bytes()
+    cli.main(["review", "reject", "all"])
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_the_seven_day_purge_runs_from_the_hooks_whatever_the_mode_and_without_a_model_run(home):
+    marker = "zebra-marker-5d2e1b-private"
+    turn(f"my private note {marker} about zebra")
+    capture.set_mode("off")
+    age("1=1", 8 * 86400)
+    capture._db().execute("delete from meta where k='purged_at'")
+    capture.notice()
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+    assert marker.encode() not in raw_bytes()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_capture_db_is_private_to_the_owner(home):
+    import stat
+
+    turn("zebra private message about the port")
+    for suffix in ("", "-wal", "-shm"):
+        p = capture._path("capture.db") + suffix
+        if os.path.exists(p):
+            assert stat.S_IMODE(os.stat(p).st_mode) & 0o077 == 0, suffix
+
+
+def test_undo_is_refused_while_a_later_card_replaces_it():
+    a = seed_note("The zebra service listens on port 5433")
+    turn("The zebra service listens on port 6543 now", sid="a")
+    capture.run(settle([a]))
+    first = items("waiting")[0]["id"]
+    con = capture._db()
+    capture.apply(con, first)
+    card = items("applied")[0]["card"]
+    newer, _ = store.add_card(
+        "global", "later", "project", "The zebra service listens on port 7000", "b", supersedes=card
+    )
+    msg = capture.undo(con, first)
+    assert "not undone" in msg and newer in msg and items("applied")
+    ix = index.connect()
+    index.sweep(ix)
+    assert ix.execute("select count(*) from chunks where card_id=? and superseded=0", (a,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the zebra port is 6543 " + "and more words " * 20,
+        "zebra port\nis\n6543\nnow\n",
+        "zebra port see https://x.example/a",
+        "zebra www.x.example",
+    ],
+)
+def test_short_untagged_pastes_are_held_in_auto_mode(text):
+    capture.set_mode("auto")
+    turn(text)
+    capture.run(
+        Fake(
+            haiku=lambda b: [
+                {"n": b[0]["n"], "kind": "new_fact", "claim": "zebra port", "quote": " ".join(text.split())[:10]}
+            ]
+        )
+    )
+    assert "paste" in items("waiting")[0]["hold"] and not items("applied")
+
+
+def test_control_characters_are_stripped_from_review_and_from_the_card(home):
+    evil = "x\x1b[31m red\x9b\u2028 line\u2029 \u202e"
+    turn(f"The zebra service listens on port 6543 {evil}")
+    capture.run(
+        Fake(
+            haiku=lambda b: [
+                {
+                    "n": b[0]["n"],
+                    "kind": "new_fact",
+                    "claim": f"Zebra port is 6543 {evil}",
+                    "quote": "listens on port 6543",
+                }
+            ]
+        )
+    )
+    con = capture._db()
+    bad = ["\x1b", "\x9b", "\u2028", "\u2029", "\u202e"]
+    assert not any(c in capture.listing(con) for c in bad)
+    capture.apply(con, items("waiting")[0]["id"])
+    text = open(os.path.join(store.mem_root(), *items("applied")[0]["path"].split("/")), encoding="utf-8").read()
+    assert not any(c in text for c in bad)
+
+
+def test_the_claude_executable_is_never_taken_from_the_current_folder(tmp_path, monkeypatch):
+    plant = tmp_path / "repo"
+    good = tmp_path / "bin"
+    plant.mkdir()
+    good.mkdir()
+    names = ["claude.exe", "claude.cmd", "claude"] if os.name == "nt" else ["claude"]
+    for n in names:
+        (plant / n).write_text("evil")
+        (plant / n).chmod(0o755)
+    monkeypatch.chdir(plant)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(plant), str(good)]))
+    with pytest.raises(capture.CliError):
+        capture.find_claude()
+    real = good / ("claude.exe" if os.name == "nt" else "claude")
+    real.write_text("ok")
+    real.chmod(0o755)
+    assert os.path.samefile(capture.find_claude(), real)
+
+
+def test_the_session_notice_limits_what_the_agent_may_do():
+    old = seed_note()
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle([old]))
+    text = capture.notice()
+    assert "only for the numbers the user names in this conversation" in text

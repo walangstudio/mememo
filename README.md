@@ -61,10 +61,14 @@ mememo review            # list; then: review accept|reject <numbers|all>, revie
 mememo capture status | run | auto | off
 ```
 
-Off by default. Needs the `claude` CLI signed in to a subscription: waiting turns go through Haiku (is there a correction, fact, rule or finished work?) and Sonnet (which old note does it replace?), at most 40 calls a day. Your messages and the end of the agent's replies are stored in `capture.db` for up to 7 days, longer while they wait, with secrets redacted.
+Off by default. Needs the `claude` CLI signed in to a subscription: waiting turns go through Haiku (is there a correction, fact, rule or finished work?) and Sonnet (which old note does it replace?), at most 40 calls a day. Your messages and the end of the agent's replies are stored in `capture.db` (readable by the owner only on Linux and macOS) with secrets redacted and control characters removed.
+
+- Deletion: messages older than 7 days are deleted, checked at most once a day at session start (also with capture off), after agent replies while capture is on, and by `capture status` and `review`. A message that a waiting proposal refers to stays until you accept or reject that proposal. `mememo capture off` deletes every other message and every rejected, known or undone proposal at once; deleted rows are overwritten and the file is compacted, so the text is not left in `capture.db` or its `-wal` file. Notes you accepted stay in `memory/` and `history/`.
 
 - Every proposal carries a verbatim quote, and code checks that it is in the turn. Pasted blocks, system text and messages from other agents are never evidence.
 - `auto` saves project facts you stated yourself and replaces at most one note. Rules, preferences, anything touching them, the agent's own reports ("merged", "released") and doubtful matches always wait.
+- Messages over 300 characters, with more than 3 lines or with a link may hold a paste nobody tagged, so in `auto` they wait too.
+- Review guards against mistakes, not against an agent. An agent that can run commands can also run `mememo add` or `review accept`; the session note tells it to act only on numbers you name in the conversation, and nothing enforces that.
 - Not perfect: on 24 updates of real notes it replaced the right one 22 times in one run and 20 in another. Start with `on`, not `auto`.
 
 ## Separate memories

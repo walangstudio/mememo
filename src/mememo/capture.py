@@ -18,7 +18,7 @@ BATCH1, BATCH2 = 20, 10
 DUE_TURNS, DUE_AGE = 10, 1800
 DAILY_CALLS, MAX_TRIES = 40, 3
 MAX_FAILS = 8  # CLI failures in a row, about 10 hours with the growing delay, before a batch is charged for them
-MAX_PLAIN, MAX_LINES = 600, 8
+MAX_PLAIN, MAX_LINES = 300, 3  # a longer or multi-line message may hold an untagged paste
 LOCK_STALE = 900  # seconds; a run touches the lock before every model call
 USER_KINDS = ("correction", "rule", "new_fact")
 
@@ -43,6 +43,9 @@ DONE = re.compile(
     re.I,
 )
 MOVES = re.compile(r"\b(?:push(?:ed|es)?|merge[sd]?|tag(?:s|ged)?|releas(?:e|es|ed)|branch(?:es)?)\b", re.I)
+_URL = re.compile(r"https?://|www\.", re.I)
+# control characters, C1, line and paragraph separators, bidi overrides: nothing a terminal or a note should obey
+_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _PAIR = re.compile(r"<([A-Za-z][\w-]*)(?:\s[^>]*)?>.*?</\1\s*>", re.S)
 _OPEN = re.compile(r"<[A-Za-z]\w*[-_][\w-]*(?:\s[^>]*)?>.*\Z", re.S)
 _CLOSE = re.compile(r"</[A-Za-z]\w*[-_][\w-]*\s*>")
@@ -170,6 +173,10 @@ def set_mode(mode):
 
 def _db():
     os.makedirs(store.home(), exist_ok=True)
+    if os.name != "nt" and not os.path.exists(
+        _path("capture.db")
+    ):  # your messages: the owner only (-wal and -shm follow)
+        os.close(os.open(_path("capture.db"), os.O_CREAT | os.O_WRONLY, 0o600))
     con = sqlite3.connect(_path("capture.db"), timeout=5, isolation_level=None)
     con.row_factory = sqlite3.Row
     if con.execute("pragma user_version").fetchone()[0] < SCHEMA_VERSION:  # the hook path skips all of this
@@ -181,6 +188,10 @@ def _db():
         con.execute(f"pragma user_version={SCHEMA_VERSION}")
     con.execute("pragma synchronous=off")  # a lost last turn after a power cut is fine
     return con
+
+
+def plain(s):
+    return _CTRL.sub(" ", str(s))
 
 
 def norm(s):
@@ -200,7 +211,7 @@ def _typed(raw):
 
 
 def _tidy(typed):
-    text = norm(typed)
+    text = norm(plain(typed))
     return "" if not text or ACK.match(text) else store.redact(text)[:4000]
 
 
@@ -213,7 +224,9 @@ def record_prompt(data):
         return
     typed = _typed(data.get("prompt") or "")
     text = _tidy(typed)
-    long = len(text) > MAX_PLAIN or sum(1 for x in typed.splitlines() if x.strip()) > MAX_LINES
+    long = (
+        len(text) > MAX_PLAIN or sum(1 for x in typed.splitlines() if x.strip()) > MAX_LINES or bool(_URL.search(typed))
+    )
     con = _db()
     con.execute(
         "insert into turns(session, lane, ts, user, status, suspect) values(?,?,?,?,?,?)",
@@ -233,11 +246,13 @@ def on_stop(data):
     if os.environ.get(GUARD) or get_mode() == "off":
         return
     con = _db()
+    # the Stop hook is async: a prompt that arrived after it started belongs to the next Stop (hook.py passes the start)
     row = con.execute(
-        "select id, status, reply from turns where session=? order by id desc limit 1", (data.get("session_id") or "",)
+        "select id, status, reply from turns where session=? and ts<=? order by id desc limit 1",
+        (data.get("session_id") or "", data.get("hook_started") or time.time()),
     ).fetchone()
     if row:
-        reply = store.redact(data.get("last_assistant_message") or "")[-3000:]
+        reply = store.redact(plain(data.get("last_assistant_message") or ""))[-3000:]
         status, finished = row["status"], bool(DONE.search(reply))
         # a skipped message with finished work in the reply stays, so only state_change can come from it
         if status == "skip" and finished:
@@ -249,10 +264,35 @@ def on_stop(data):
             " where id=?",
             (reply, "new" if reopen else status, int(reopen), int(reopen), row["id"]),
         )
+    purge_daily(con)
     go = _due(con)
     con.close()
     if go:
         spawn()
+
+
+def purge(con, everything=False):
+    """Delete messages nothing needs any more, really: secure_delete, then VACUUM and a truncating checkpoint.
+
+    A turn that a new or waiting proposal refers to stays. everything=True (capture off) ignores the 7 days."""
+    con.execute("pragma secure_delete=on")
+    cut = time.time() + 1 if everything else time.time() - 7 * 86400
+    needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
+    n = con.execute(f"delete from turns where ts<? and {needed}", (cut,)).rowcount
+    n += con.execute(
+        "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
+    ).rowcount
+    n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
+    _set_meta(con, purged_at=time.time())
+    if n:
+        with contextlib.suppress(sqlite3.OperationalError):  # another process reading: the next purge gets it
+            con.execute("vacuum")
+            con.execute("pragma wal_checkpoint(truncate)")
+
+
+def purge_daily(con):
+    if time.time() - float(_meta(con, "purged_at") or 0) > 86400:
+        purge(con)
 
 
 def _calls_today(con):
@@ -344,13 +384,29 @@ def _single():
                 os.remove(p)
 
 
+def find_claude():
+    """The claude executable from PATH, never from the current folder (Windows looks there first)."""
+    # not shutil.which: on Windows it looks in the current folder first, and before 3.12 it ignores PATHEXT for a full path
+    exts = (
+        [e.lower() for e in (os.environ.get("PATHEXT") or ".exe;.cmd;.bat").split(";") if e]
+        if os.name == "nt"
+        else [""]
+    )
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isabs(d) or os.path.normcase(os.path.abspath(d)) == here:
+            continue
+        for ext in exts:
+            found = os.path.join(d, "claude" + ext)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                return found
+    raise CliError("claude CLI not found")
+
+
 def claude_runner(model, prompt, schema):
-    import shutil
     import subprocess
 
-    exe = shutil.which("claude")
-    if not exe:
-        raise CliError("claude CLI not found")
+    exe = find_claude()
     cwd = _path("capture-cwd")
     os.makedirs(cwd, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE")}
@@ -491,8 +547,8 @@ def _make_item(con, turn, it):
         if kind == "state_change"
         else turn["user"] if kind in USER_KINDS and not turn["user_done"] else None
     )
-    claim = store.redact(norm(it.get("claim") or ""))[:300]
-    quote = norm(it.get("quote") or "")
+    claim = store.redact(norm(plain(it.get("claim") or "")))[:300]
+    quote = norm(plain(it.get("quote") or ""))
     if text is None or not claim or not _quoted(quote, text):
         return
     lane = turn["lane"]
@@ -633,7 +689,7 @@ def _evidence(it, suspect):
     if it["unclear"]:
         why.append("unclear which project this is about")
     if suspect and it["who"] == "user":
-        why.append("long or multi-line message: it may contain an untagged paste")
+        why.append("long or multi-line message, or a link: it may contain an untagged paste")
     return block, "; ".join(dict.fromkeys(why))
 
 
@@ -664,7 +720,8 @@ def _settle(con, iid, op, targets, keep, hold, near=()):
 
 def _prepare(con, ix, r, notes):
     """The question for the model about one item, or None when the code settled it alone (no similar note)."""
-    user, suspect = con.execute("select user, suspect from turns where id=?", (r["turn"],)).fetchone()
+    row = con.execute("select user, suspect from turns where id=?", (r["turn"],)).fetchone()
+    user, suspect = row if row else (r["quote"], 1)  # the turn was purged: the quote is all that is left, trust it less
     block, hold = _evidence(r, suspect)
     con.execute("update items set evidence=? where id=?", (block[:2000], r["id"]))
     cands = _candidates(ix, f"{r['claim']} {user[:600]}", r["lane"])
@@ -792,8 +849,7 @@ def run(runner=None, force=False):
             go(lambda: _step2(con, runner or claude_runner, settled))  # sent back: matched again against today's notes
         if mode == "auto" and settled:
             _auto_round(con, settled)
-        con.execute("delete from turns where status in ('done','failed') and ts<?", (time.time() - 7 * 86400,))
-        con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,))
+        purge(con)
         con.close()
     return "ok"
 
@@ -842,12 +898,13 @@ def apply(con, iid, replaces=None):
                 con.execute("update items set status='stale' where id=?", (iid,))
                 return f"#{iid} not saved: {', '.join(newer)} is newer than what was said on {r['date']}"
             who = "The user said" if r["who"] == "user" else "The agent reported"
-            body = "\n".join([f'{who} on {r["date"]}: "{r["quote"]}"'] + [f"> {k}" for k in json.loads(r["keep"])])
+            kept = [f"> {norm(plain(k))}" for k in json.loads(r["keep"])]
+            body = "\n".join([f'{who} on {r["date"]}: "{norm(plain(r["quote"]))}"', *kept])
             cid, path = store.add_card(
                 r["lane"],
                 f"captured-{r['type']}",
                 r["type"],
-                r["claim"],
+                norm(plain(r["claim"])),
                 body,
                 supersedes=", ".join(targets) or None,
                 src=src,
@@ -905,6 +962,18 @@ def undo(con, iid):
             return f"#{iid} is not applied"
         ix = index.connect()
         index.sweep(ix)  # snapshot the file as it is before the card goes
+        later = [
+            cid
+            for cid, linked in ix.execute(
+                "select distinct card_id, supersedes from chunks where current=1 and supersedes is not null and card_id is not null"
+            )
+            if r["card"] in store.refs(linked) and cid != r["card"]
+        ]
+        if later:  # undoing this would bring back the notes it replaced, which a newer card has already replaced
+            who = con.execute("select id from items where card=? and status='applied'", (later[0],)).fetchone()
+            return f"#{iid} not undone: {later[0]} replaces it" + (
+                f", undo #{who[0]} first" if who else ", remove or unlink that card first"
+            )
         _remove_card(os.path.join(store.mem_root(), *r["path"].split("/")), r["card"])
         con.execute("update items set status='undone' where id=?", (iid,))
         index.sweep(ix)
@@ -958,20 +1027,21 @@ def listing(con):
     for r in known:
         out.append(f"#{r['id']} {r['claim']}")
         out += [_old_line(ix, "known from", t) for t in json.loads(r["targets"])]
-    return "\n".join(out)
+    return _CTRL.sub(" ", "\n".join(out))
 
 
 def notice():
     if not os.path.exists(_path("capture.db")):
         return ""
     con = _db()
+    purge_daily(con)  # the seven-day limit holds whether capture is on or off
     n = con.execute("select count(*) from items where status='waiting'").fetchone()[0]
     con.close()
     if not n:
         return ""
     return (
         f"\nmememo: {n} captured note(s) wait for the user's review; they list them with `{search.cli_command()} review`."
-        " Only the user decides: never accept, reject or undo them yourself."
+        " Only the user decides: run accept, reject or undo only for the numbers the user names in this conversation."
     )
 
 
@@ -986,6 +1056,8 @@ def _ids(con, arg):
 def cmd_capture(a):
     if a.action in ("on", "auto", "off"):
         set_mode("review" if a.action == "on" else a.action)
+        if a.action == "off":
+            purge(_db(), everything=True)
     elif a.action == "run":
         print(run(force=True))
         return
@@ -994,7 +1066,8 @@ def cmd_capture(a):
     def n(table, status):
         return con.execute(f"select count(*) from {table} where status=?", (status,)).fetchone()[0]
 
-    err = _meta(con, "last_error")
+    purge_daily(con)
+    err = plain(_meta(con, "last_error") or "")
     if err and int(_meta(con, "fails") or 0):
         at = float(_meta(con, "retry_at") or 0)
         print(
@@ -1030,3 +1103,6 @@ def cmd_review(a):
                     print(f"mememo: {e}", file=sys.stderr)
     except (ValueError, sqlite3.Error) as e:
         sys.exit(f"mememo: {e}")
+    finally:
+        if a.action:  # with capture off, the messages a decided proposal needed go now
+            purge(con, everything=get_mode() == "off")
