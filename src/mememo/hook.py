@@ -7,7 +7,9 @@ import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # after stdlib: backports can't shadow it
 
-from mememo import index, live, search, store  # noqa: E402
+from mememo import binding, index, live, search, store  # noqa: E402
+
+DEFAULT_HOME = store.home()  # what a hook without --home uses, before any binding
 
 
 def _seen_file(sid):
@@ -61,6 +63,8 @@ def _session_start(data):
 def main():
     t = time.perf_counter()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
+    if binding.yields(data, DEFAULT_HOME):
+        return
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
     if event == "UserPromptSubmit":
@@ -86,10 +90,14 @@ def _log(line):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
+    args = sys.argv[1:]
+    if args[:1] == ["--home"] and len(args) > 1:  # hooks and the advertised command are bound to one home
+        binding.bind(args[1])
+        args = args[2:]
+    if args:  # CLI mode: same fast interpreter path the hooks use, no .exe shim
         from mememo import cli
 
-        cli.main(sys.argv[1:])
+        cli.main(args)
         sys.exit(0)
     try:
         main()

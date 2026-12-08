@@ -62,14 +62,18 @@ def remember(cwd):
         _write(os.path.join(_dir(), "repos.json"), new)
 
 
+def names(repo, text):
+    """Does text say every word of the repo's name?"""
+    return set(re.findall(r"[a-z0-9]+", repo.rsplit("/", 1)[-1])) <= set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
 def wanted(prompt, lane):
     """The known repo whose current state the prompt asks about, or None."""
     moves = _MOVES.search(prompt) and len(search.terms(prompt, search._STATE_WORDS)) <= 6
     if not (moves or search.is_state(prompt)):
         return None
     known = repos()
-    words = set(re.findall(r"[a-z0-9]+", prompt.lower()))
-    named = [k for k in known if set(re.findall(r"[a-z0-9]+", k.rsplit("/", 1)[1])) <= words]
+    named = [k for k in known if names(k, prompt)]
     if named:
         return max(named, key=lambda k: (len(k.rsplit("/", 1)[1]), k == lane))
     return lane if lane in known and (moves or not search.terms(prompt, search._STATE_WORDS)) else None

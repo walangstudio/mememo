@@ -5,7 +5,7 @@ import os
 import re
 import sys
 
-from . import store
+from . import binding, store
 
 STOP = set("""
 a about above after again all also am an and any are as at be because been before being below between both but by
@@ -208,9 +208,9 @@ def base_python(windowed=False):
     return os.path.join(d, name).replace("\\", "/") if os.path.exists(os.path.join(d, name)) else exe
 
 
-def cli_command():
+def cli_command(home=None):
     hook = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py").replace("\\", "/")
-    return f'"{base_python()}" -I -S "{hook}"'
+    return f'"{base_python()}" -I -S "{hook}"' + (f' --home "{home}"' if home else binding.argument())
 
 
 def digest(con, lane, budget=8000):
