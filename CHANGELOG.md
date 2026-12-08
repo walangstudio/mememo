@@ -7,6 +7,10 @@ Optional search by meaning, optional capture, and separate memories per project.
 - `mememo vectors on` (extra `mememo[vectors]`): finds notes asked with other words through a small local model in a background process. Keyword results stay the fallback. "Latest" questions keep their newest-first path and only ask by meaning when it finds nothing.
 - `mememo capture on`: corrections, facts, rules and finished work from your turns are matched to the note they replace and queued for `mememo review`. `capture auto` applies only project facts you stated, one replaced note at a time. Cards carry the day something was said, and an older statement never replaces a newer note.
 - `mememo install --home <folder>` binds hooks and the advertised commands to one memory. A global install stays silent in a project bound to another one, also when that project's settings file is damaged.
+- In a terminal, `mememo <command>` uses the home the project's settings name for the current folder, unless `--home` or `MEMEMO_HOME` says otherwise. `mememo status` shows which one and why.
+- Security, fixes 2.2.0: a live check could run a program named in the checkout's own git config, or a `git.exe` lying in the project on Windows. The remote is now asked from an empty folder with only your own git config, and programs are never taken from the current folder.
+- Live checks ask only plain https and ssh origins without a password in the address; for others the block says the remote is not asked. Commit titles are no longer shown.
+- More kinds of secrets are refused in notes and redacted in captured text, such as `SECRET_KEY=...`, bearer tokens and passwords in any URL.
 - `mememo notes <repo|lane> [--json]` lists every live note about a project.
 - `mememo sweep --rebuild` rebuilds in place and replaces a damaged index.
 - Query words ending in "-ing" match the same notes as the index does.

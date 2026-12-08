@@ -7,7 +7,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 - **Never forgets.** Markdown files are the source of truth. Edits are snapshotted to `history/`, superseded and deleted facts stay searchable (`--all`) and restorable.
 - **No hallucinated recall.** Memories are stored verbatim, never summarized. Every recalled note carries its card id, date and path, and the block tells the model to say "don't know" when memory is silent.
 - **Latest wins.** Ask for a version or status and the newest note comes first. Each note shows its age, and replaced notes drop out of recall and the session index.
-- **Checks the remote.** Ask whether something is pushed, or which version a repo is on, and mememo reads its branches and tags live and puts them above the notes. If the remote cannot be reached, it says when it last looked.
+- **Checks the remote.** Ask whether something is pushed, or which version a repo is on, and mememo reads its branches and tags live and puts them above the notes. If the remote cannot be reached, it says when it last looked. Only https and ssh origins without a password in the address are asked.
 - **Finds notes asked with other words (optional).** A small local model matches by meaning: 34 of 44 reworded questions found in the top five on a real memory, against 12 with keywords. Very loose rewording still misses, because the cut-off favours silence over wrong notes.
 - **Catches what you forget to save (optional).** Corrections and decisions from your messages are matched to the note they replace and wait for your OK.
 - **Fast.** One stdlib Python process per prompt: p50 110-180 ms, p95 150-410 ms end to end on a loaded Windows dev box; the SQLite FTS5 query is 5-10 ms of that. Only prompts about where a repo stands wait for its remote.
@@ -78,7 +78,12 @@ Off by default. Needs the `claude` CLI signed in to a subscription: waiting turn
 mememo install --settings <project>/.claude/settings.json --home ~/.mememo-work
 ```
 
-Hooks and every command the agent is given are bound to that folder. In that project the global install stays silent, so work and personal notes never mix.
+Hooks and every command the agent is given are bound to that folder. Claude Code runs the user's and the project's hooks side by side, so the global hook looks for a mememo hook in the project's own `.claude/settings.local.json` and `settings.json` (at or above `CLAUDE_PROJECT_DIR` and the hook's folder) and stays silent when it finds one bound to another home. When both use the same home, only one of them answers. Reinstall older project installs to get this.
+
+- Start Claude inside the project. If the folder belongs to a bound project but Claude was started above it, that project's own hook is not loaded, so nothing answers there.
+- If the check itself fails, the hook says nothing and writes an `ERROR binding` line to `hook.log`.
+- In a terminal, `mememo <command>` picks the home in this order: `--home <folder>`, then `MEMEMO_HOME`, then the home the project's settings name for the current folder, then `~/.mememo`. `mememo status` shows which one and why. `install` is never redirected.
+- Home folders cannot contain a double quote, backtick, dollar sign or percent sign.
 
 ## Commands
 

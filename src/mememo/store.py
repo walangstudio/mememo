@@ -12,6 +12,10 @@ TYPES = ("user", "feedback", "project", "reference")
 
 _HEAD = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 _META = re.compile(r"^id:\s*(m-[0-9a-z]+)\s*(.*)$")
+_PASS = r"(?:passwords?|passwd|pwd)"
+_KEY = r"(?:secret|token|api_?key|access_?key|private_?key)"
+_VALUE = r"(?:(?=[^\s\"'`]{0,200}\d)[^\s\"'`,;<>${}()*]{6,}|[^\s\"'`,;<>${}()*]{16,})"
+_PLAIN = r"(?![\d.,:/TZ-]+(?:[\s)\"'`,;]|$))"  # a count, date or time: "max_token: 128000"
 _SECRETS = [
     re.compile(p)
     for p in (
@@ -19,15 +23,48 @@ _SECRETS = [
         r"gh[pousr]_[A-Za-z0-9]{36}",
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
         r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)://[^\s:/]+:[^\s@]+@\S+",
-        r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        r"://[^\s:/@]{1,200}:[^\s@/]{1,200}@\S+",
+        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{1,200}:[^\s@]{1,200}@\S+",
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
         r"(?i)(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?[A-Za-z0-9_\-/+=]{20,}",
+        r"sk-ant-[A-Za-z0-9_-]{20,}",
+        r"sk-proj-[A-Za-z0-9_-]{20,}",
+        r"\bsk-[A-Za-z0-9_-]{32,}",
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*",
+        r"AIza[0-9A-Za-z_-]{35}",
+        r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}",
+        r"\bnpm_[A-Za-z0-9]{36}",
+        # NAME_PASS=..., password: ...: a value with a digit, or a long one; "token: see the README" is prose
+        rf"(?:PASS|PWD)[A-Z0-9_]{{0,40}}\s{{0,9}}=\s{{0,9}}[\"']?{_VALUE}",
+        rf"{_KEY.upper()}[A-Z0-9_]{{0,40}}\s{{0,9}}=\s{{0,9}}[\"']?{_PLAIN}{_VALUE}",
+        rf"(?i){_PASS}\b[\"']?\s{{0,9}}[=:]\s{{0,9}}[\"']?{_VALUE}",
+        rf"(?i){_KEY}\b[\"']?\s{{0,9}}[=:]\s{{0,9}}[\"']?{_PLAIN}{_VALUE}",
     )
 ]
 
 
 def home():
     return os.environ.get("MEMEMO_HOME") or os.path.join(os.path.expanduser("~"), ".mememo")
+
+
+def which(name):
+    """A program from PATH, never from the current folder: Windows looks there first, and a project may hold a planted
+    git.exe. Not shutil.which: it does the same, and before 3.12 ignores PATHEXT for a full path."""
+    exts = (
+        [e.lower() for e in (os.environ.get("PATHEXT") or ".exe;.cmd;.bat").split(";") if e]
+        if os.name == "nt"
+        else [""]
+    )
+    here = os.path.realpath(os.getcwd())
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip('"')
+        if not os.path.isabs(d) or os.path.normcase(os.path.realpath(d)) == os.path.normcase(here):
+            continue
+        for ext in exts:
+            found = os.path.join(d, name + ext)
+            if os.path.isfile(found) and os.access(found, os.X_OK):
+                return found
+    return None
 
 
 def mem_root():
@@ -38,7 +75,12 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60] or "notes"
 
 
-LANE_RE = re.compile(r"^(global|repos/[a-z0-9._-]+/[a-z0-9._-]+|dirs/[a-z0-9-]+)$")
+LANE_RE = re.compile(r"(global|repos/[a-z0-9._-]+/[a-z0-9._-]+|dirs/[a-z0-9-]+)")
+
+
+def valid_lane(lane):
+    """A lane is a safe relative folder: "." and ".." (alone or dotted) would climb out of the memory folder."""
+    return bool(LANE_RE.fullmatch(lane)) and not any(set(part) <= {"."} for part in lane.split("/"))
 
 
 def _dir_lane(d):
@@ -54,7 +96,8 @@ def normalize_remote(url):
     return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
 
 
-def _origin_url(git):
+def git_config(git):
+    """The text of a checkout's own git config (never read by git here), or ''."""
     gitdir = git
     if os.path.isfile(git):
         with open(git, encoding="utf-8") as f:
@@ -66,10 +109,13 @@ def _origin_url(git):
                 gitdir = os.path.normpath(os.path.join(gitdir, f.read().strip()))
     try:
         with open(os.path.join(gitdir, "config"), encoding="utf-8", errors="replace") as f:
-            cfg = f.read()
+            return f.read()
     except OSError:
-        return None
-    m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', cfg)
+        return ""
+
+
+def _origin_url(git):
+    m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', git_config(git))
     return m.group(1) if m else None
 
 
@@ -90,7 +136,7 @@ def lane_for(cwd):
     if not root:
         return _dir_lane(os.path.abspath(cwd or os.getcwd()))
     name = normalize_remote(_origin_url(os.path.join(root, ".git")) or "")
-    return "repos/" + name if name and LANE_RE.match("repos/" + name) else _dir_lane(root)
+    return "repos/" + name if name and valid_lane("repos/" + name) else _dir_lane(root)
 
 
 def parse_frontmatter(text):
@@ -201,9 +247,12 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, date=No
     hit = find_secret(claim + "\n" + body)
     if hit:
         raise ValueError(f"refusing to store a secret-looking value: {hit[:12]}...")
-    if not LANE_RE.match(lane):
+    if not valid_lane(lane):
         raise ValueError(f"invalid lane {lane!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
     path = os.path.join(mem_root(), *lane.split("/"), slug(topic) + ".md")
+    root = os.path.realpath(mem_root())
+    if os.path.commonpath([root, os.path.realpath(path)]) != root:  # e.g. a symlinked lane folder
+        raise ValueError(f"lane {lane!r} points outside the memory folder")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     cid = new_id()
     if date and not re.fullmatch(r"\d{4}-\d\d-\d\d", date):

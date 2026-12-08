@@ -570,38 +570,16 @@ def _has_packages(python):
         return False
 
 
-def _inside(path, root):
-    try:
-        return os.path.commonpath([os.path.realpath(path), root]) == root
-    except ValueError:  # another drive
-        return False
-
-
-def _which(name):
-    """Like shutil.which, but never from the current folder (Windows looks there first) or below it: a planted
-    file in a project must not be run and remembered."""
-    cwd = os.path.realpath(os.getcwd())
-    exts = os.environ.get("PATHEXT", ".EXE").lower().split(";") if os.name == "nt" else [""]
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d or _inside(d, cwd):
-            continue
-        for ext in exts:
-            f = os.path.join(d, name + ext)
-            if os.path.isfile(f) and os.access(f, os.X_OK):
-                return f
-    return None
-
-
 def _find_python():
     """An interpreter that has the extra installed. The CLI may run on the bare base python (as the hooks do), so also
     look at the uv tool environment: next to the mememo script on POSIX, under `uv tool dir` on Windows."""
     exe = "python.exe" if os.name == "nt" else "python"
     sub = "Scripts" if os.name == "nt" else "bin"
     found = [sys.executable]
-    script = _which("mememo")
+    script = store.which("mememo")
     if script:
         found.append(os.path.join(os.path.dirname(os.path.realpath(script)), exe))
-    uv = _which("uv")
+    uv = store.which("uv")
     if uv:
         try:
             tools = subprocess.run([uv, "tool", "dir"], capture_output=True, text=True, creationflags=_NO_WINDOW).stdout

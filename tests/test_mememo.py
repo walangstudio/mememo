@@ -613,3 +613,125 @@ def test_supersede_edits_the_card_not_a_quote_of_it():
     cli.main(["supersede", "m-a1", "m-c1"])
     assert claims("zebra host") == ["zebra host is beta"]
     assert claims("zebra host", include_old=True).count("zebra host is beta") == 1
+
+
+def _secrets():
+    a, b = "A" * 20, "a1B2c3D4e5F6g7H8i9J0"
+    return [
+        "sk-" + "ant-api03-" + b + "-_x",
+        "sk-" + "proj-" + b + b,
+        "sk-" + b + b,
+        "Authorization: Bearer " + b + ".abc-def",
+        "AI" + "za" + "Sy" + b + "a1B2c3D4e5F6g7H",
+        "sk_" + "live_" + b,
+        "sk_" + "test_" + b,
+        "npm_" + b + "a1B2c3D4e5F6g7H8",
+        "https://deploy:hunter2x@registry.example.com/x",
+        "amqp://user:pa55word@broker.example.com",
+        "DB_PASS=hunter2",
+        "API_TOKEN = 'abc123def456'",
+        "password: correct-horse-battery-staple",
+        "secret=" + a,
+        'client_secret": "s3cr3tv4lue"',
+    ]
+
+
+def test_more_secret_shapes_are_refused_and_redacted():
+    for text in _secrets():
+        assert store.find_secret(text), text
+        assert "[REDACTED]" in store.redact(text), text
+        with pytest.raises(ValueError):
+            store.add_card("global", "x", "project", "note", text)
+
+
+def test_ordinary_prose_about_tokens_and_keys_is_left_alone():
+    for text in (
+        "token: see the README",
+        "key: value",
+        "password: reset flow",
+        "the Bearer token is sent in the header",
+        "DB_PASS=${DB_PASS}",
+        "password=<your password>",
+        "api key: ask ops",
+        "secret: v2",
+        "tokens: 4096",
+        "git@github.com:acme/rocket.git and https://example.com/a/b",
+        "ssh://git@host.example/acme/rocket.git",
+        "set TOKEN=1 to enable",
+        "the sk-learn package",
+    ):
+        assert store.find_secret(text) is None, text
+        assert store.redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "lane", ["..", "repos/../..", "repos/./.", "repos/acme/..", "dirs/..", "global\n", "../global", "repos/a/b/c"]
+)
+def test_lanes_cannot_climb_out_of_the_memory_folder(lane):
+    assert not store.valid_lane(lane)
+    with pytest.raises(ValueError):
+        store.add_card(lane, "x", "project", "note", "body")
+    assert store.valid_lane("repos/acme/rocket.js") and store.valid_lane("dirs/a-b-1") and store.valid_lane("global")
+
+
+def test_an_origin_of_dots_gets_a_directory_lane(tmp_path):
+    repo = tmp_path / "r"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "config").write_text('[remote "origin"]\n\turl = git@host.example:../..\n')
+    assert store.lane_for(str(repo)).startswith("dirs/")
+
+
+def test_secret_scan_stays_fast_on_long_unbroken_text():
+    import time
+
+    runs = (
+        "a-",
+        "a.",
+        "a",
+        "A_",
+        "AB",
+        "eyJ",
+        "-eyJ",
+        "token:",
+        "PASS",
+        "TOKEN",
+        "SECRET_",
+        "mysql://a:",
+        "://",
+        "x:",
+        "token ",
+        "sk-",
+        "password",
+    )
+    for run in runs:
+        t = time.perf_counter()
+        store.redact(run * (40000 // len(run)))
+        assert time.perf_counter() - t < 1, run
+
+
+def test_secrets_are_found_and_plain_values_are_not():
+    for bad in (
+        "postgres://u:p/ss@host/db",
+        "https://user:pw12345@host/x",
+        "DB_PASS=hunter2hunter2",
+        "SECRET_KEY=abc123!xyz",
+        "SECRET_KEY_BASE=abc123!xyz",
+        "API_TOKEN_PROD=abc123!xyz",
+        "API_KEY_2='abc123!xyz'",
+        "DB_PWD_OLD=84629175",
+        "my_password: hunter22",
+        "password: 84629175",
+        "client_token = abc123def456",
+        "'api_key': 'k3yk3yk3y'",
+    ):
+        assert store.find_secret(bad), bad
+    for fine in (
+        "max_token: 128000",
+        "MAX_TOKENS=128000",
+        'TOKEN_LIMIT="128000"',
+        "token: 2026-12-08",
+        "token: 12:30",
+        "token: see the README",
+        "see http://host:80/a",
+    ):
+        assert not store.find_secret(fine), fine
