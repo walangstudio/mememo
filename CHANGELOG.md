@@ -11,7 +11,7 @@ Optional search by meaning, optional capture, and separate memories per project.
 - Security, fixes 2.2.0: a live check could run a program named in the checkout's own git config, or a `git.exe` lying in the project on Windows. The remote is now asked from an empty folder with only your own git config, and programs are never taken from the current folder.
 - Live checks ask only plain https and ssh origins without a password in the address; for others the block says the remote is not asked. Commit titles are no longer shown.
 - More kinds of secrets are refused in notes and redacted in captured text, such as `SECRET_KEY=...`, bearer tokens and passwords in any URL.
-- `mememo notes <repo|lane> [--json]` lists every live note about a project.
+- `mememo notes <repo|lane> [--json] [--mentions]` lists every live note about a project; `--mentions` adds notes that name it only in their body.
 - `mememo sweep --rebuild` rebuilds in place and replaces a damaged index.
 - Query words ending in "-ing" match the same notes as the index does.
 - `bench/recall.py` measures recall on an invented corpus, with floors in the tests.

@@ -137,7 +137,7 @@ def cmd_live(a):
 def cmd_notes(a):
     con = index.connect()
     index.sweep(con)
-    found = notes.collect(con, a.repo)
+    found = notes.collect(con, a.repo, a.mentions)
     if a.json:
         print(json.dumps(found, ensure_ascii=False, indent=2))
         return
@@ -315,6 +315,7 @@ def main(argv=None):
     s = sub.add_parser("notes", help="list every live note about a repo or lane")
     s.add_argument("repo", help="repo name, owner/name or lane")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--mentions", action="store_true", help="also notes that name the repo only in their body")
     s.set_defaults(fn=cmd_notes)
     s = sub.add_parser("show", help="print a card (m-...) or memory file path")
     s.add_argument("ref")
