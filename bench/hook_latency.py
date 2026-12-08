@@ -1,13 +1,15 @@
-"""Spawn the hook the way an agent does and report p50/p95. Uses MEMEMO_HOME; run `mememo sweep` first."""
+"""Spawn the hook the way an agent does and report p50/p95. Works on a temporary copy of the memory files."""
 
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
-HOOK = os.path.join(os.path.dirname(__file__), "..", "src", "mememo", "hook.py")
+HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "mememo", "hook.py")
 PROMPTS = [
     "the cmd window keeps flashing when hooks run",
     "can I merge this PR now?",
@@ -18,6 +20,15 @@ PROMPTS = [
 
 
 def main(n=30):
+    live = os.environ.get("MEMEMO_HOME") or os.path.expanduser("~/.mememo")
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree(os.path.join(live, "memory"), os.path.join(tmp, "memory"))
+        env = {**os.environ, "MEMEMO_HOME": tmp}
+        subprocess.run([sys.executable, "-I", "-S", HOOK, "sweep"], env=env, check=True)
+        measure(n, env)
+
+
+def measure(n, env):
     py = sys.executable
     pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
     py = pyw if os.path.exists(pyw) else py
@@ -36,7 +47,7 @@ def main(n=30):
                 [py, "-I", "-S", HOOK],
                 input=json.dumps(payload).encode(),
                 capture_output=True,
-                env=os.environ,
+                env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if i >= 2:

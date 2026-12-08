@@ -1,5 +1,6 @@
 """Query building, BM25 ranking, and the injected blocks. Stdlib only (hook path)."""
 
+import datetime
 import os
 import re
 import sys
@@ -21,13 +22,31 @@ _NONWORD = re.compile(r"[^a-z0-9]+")
 MAX_TERMS = 12
 BUDGET_CHARS = 3200  # ~800 tokens
 HEADER = (
-    "Auto-recalled from mememo memory. Notes are dated and may be stale: verify against the code before "
-    "acting. If the answer is not in memory or the code, say you don't know instead of guessing."
+    "Auto-recalled from mememo memory. Each note was true on its date, not necessarily today. If notes disagree, the "
+    "newest date wins. Before stating a version, branch, PR or release as current, check the repo; if you cannot, "
+    "give the note's date. If the answer is not in memory or the code, say you don't know instead of guessing."
+)
+# A question about where something stands now: the newest note is the answer, not the best-worded one.
+_STATE = re.compile(
+    r"\b(?:current|latest|newest|state|status|version|progress|resume|le(?:ft|ave) off|up to date"
+    r"|where did we (?:stop|leave|end|finish|pause|get to)|where (?:are|were) we(?= (?:with|on|at|in|now)\b|\W*$)"
+    r"|what(?:'?s| is) next)\b",
+    re.I,
+)
+_STATE_WORDS = set(
+    "current currently latest newest state status version progress resume continue left leave off date next release"
+    " released stop stopped whats project repo repository codebase commit".split()
 )
 
 
-def terms(prompt):
-    out = list(dict.fromkeys(w for w in re.findall(r"[a-z0-9]+", prompt.lower()) if w not in STOP and len(w) > 1))
+def is_state(prompt):
+    # With many subject words it is a specific question, where wording beats recency.
+    return bool(_STATE.search(prompt)) and len(terms(prompt, _STATE_WORDS)) <= 4
+
+
+def terms(prompt, skip=frozenset()):
+    words = re.findall(r"[a-z0-9]+", prompt.lower())
+    out = list(dict.fromkeys(w for w in words if w not in STOP and w not in skip and len(w) > 1))
     if len(out) > MAX_TERMS:
         # ponytail: longest terms as a rarity proxy; switch to fts5vocab doc counts if long prompts rank badly
         out = sorted(out, key=len, reverse=True)[:MAX_TERMS]
@@ -46,21 +65,67 @@ def _relevant(matched, total, score):
     return matched >= 3 or cov >= 0.6 or (cov >= 0.4 and score >= 12)
 
 
-def search(con, prompt, lane=None, k=6, include_old=False):
-    ts = terms(prompt)
-    if not ts:
+def _age(date):
+    try:
+        return max(0, (datetime.date.today() - datetime.date.fromisoformat(date)).days)
+    except (TypeError, ValueError):
+        return 0
+
+
+_COLS = "c.sha, c.path, c.lane, c.type, c.card_id, c.date, c.claim, c.body, c.current, c.superseded"
+_RULES = ("feedback", "user")
+
+
+def _newest_first(hits, ts):
+    """By day, then creation time (card ids start with it); prose of the same day by file name, then wording."""
+    return sorted(
+        hits,
+        key=lambda h: (h["date"] or "", h["card_id"] or "", bool(_matched(ts, h["path"])), h["score"]),
+        reverse=True,
+    )
+
+
+def _take(hits, k, floor=0.0):
+    out, per_file = [], {}
+    for h in hits:
+        if len(out) >= k or (out and h["score"] < floor * out[0]["score"]):
+            break
+        if per_file.get(h["path"], 0) < 2:
+            per_file[h["path"]] = per_file.get(h["path"], 0) + 1
+            out.append(h)
+    return out
+
+
+def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None):
+    """state: newest first instead of best match (default: decided from the prompt). skip: card id to leave out."""
+    state = is_state(prompt) if state is None else state
+    ts = terms(prompt, _STATE_WORDS if state else frozenset())
+    where = "and c.current=1 and c.superseded=0"
+    if include_old:  # relinking a card re-indexes it; do not also list the same text as deleted
+        where = (
+            "and (c.current=1 or not exists (select 1 from chunks n where n.card_id=c.card_id and n.current=1"
+            " and n.claim=c.claim and n.body=c.body))"
+        )
+    if ts:
+        q = " OR ".join(f'"{t}"' for t in ts)
+        order = "c.date desc limit 1000" if state else "bm25(fts, 4.0, 1.0) limit 60"
+        rows = con.execute(
+            f"select {_COLS}, -bm25(fts, 4.0, 1.0) from fts join chunks c on c.id=fts.rowid where fts match ? {where}"
+            f" order by {order}",
+            (q,),
+        ).fetchall()
+    elif state and lane:  # "where did we stop?" names no subject: it means this project
+        rows = con.execute(
+            f"select {_COLS}, 1.0 from chunks c where c.lane=? and c.type='project' {where} order by c.date desc limit 60",
+            (lane,),
+        ).fetchall()
+    else:
         return []
-    q = " OR ".join(f'"{t}"' for t in ts)
-    where = "" if include_old else "and c.current=1 and c.superseded=0"
-    rows = con.execute(
-        "select c.sha, c.path, c.lane, c.type, c.card_id, c.date, c.claim, c.body, c.current, c.superseded,"
-        f" -bm25(fts, 4.0, 1.0) from fts join chunks c on c.id=fts.rowid where fts match ? {where}"
-        " order by bm25(fts, 4.0, 1.0) limit 60",
-        (q,),
-    ).fetchall()
-    hits, per_file = [], {}
+    hits = []
     for r in rows:
-        if not _relevant(_matched(ts, r[6] + " " + r[7]), len(ts), r[10]):
+        if r[4] and r[4] == skip:
+            continue
+        if ts and not _relevant(_matched(ts, " ".join((r[1], r[6], r[7]) if state else (r[6], r[7]))), len(ts), r[10]):
             continue
         mult = 1.5 if lane and r[2] == lane else 1.2 if r[2] == store.GLOBAL else 1.0
         hits.append(
@@ -79,21 +144,25 @@ def search(con, prompt, lane=None, k=6, include_old=False):
             }
         )
     hits.sort(key=lambda h: -h["score"])
-    out = []
-    for h in hits:
-        if out and h["score"] < 0.5 * out[0]["score"]:
-            break
-        if per_file.get(h["path"], 0) >= 2:
-            continue
-        per_file[h["path"]] = per_file.get(h["path"], 0) + 1
-        out.append(h)
-        if len(out) >= k:
-            break
-    return out
+    if not state:
+        return _take(hits, k, floor=0.5)
+    # Rules do not go stale with age, so they keep their own places and cannot be crowded out by recent notes.
+    every = _newest_first([h for h in hits if h["type"] not in _RULES], ts)
+    # a passing mention in some other project's note is not the subject
+    notes = [h for h in every if _matched(ts, h["path"] + " " + h["claim"])] or every
+    rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)
+    top = _take(notes, k - len(rules))
+    # Only the first three are shown in full: the newest, this project's own ("CI status" matches every project), a rule.
+    here = next((h for h in notes + every if lane and h["lane"] == lane), None)
+    if here and here not in top[:2]:
+        top = [h for h in top if h is not here]
+        top = (top[:1] + [here] + top[1:])[: k - len(rules)]
+    return top[:2] + rules[:1] + top[2:] + rules[1:]
 
 
 def _label(h):
-    tags = [h["card_id"] or "", h["type"], h["date"] or ""]
+    age = _age(h["date"])
+    tags = [h["card_id"] or "", h["type"], h["date"] or "undated", f"({age} days old)" if age >= 14 else ""]
     if h.get("superseded"):
         tags.append("SUPERSEDED")
     elif not h.get("current", 1):
@@ -121,9 +190,9 @@ def recall_block(hits, budget=BUDGET_CHARS):
 PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
 Relevant memories are injected automatically per prompt inside <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`.
 Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) with Bash (in PowerShell prefix the command with `& `):
-  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" [--lane global|here] [--supersedes <card id>] [--src <file or commit>]
+  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
 The body records only what was actually said or observed (quote the user; exact values); never add steps, rules or details nobody stated.
-Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
+Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id, or its file path for notes without an id; comma-separate several> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). If add lists possible older versions that your card replaces, run `{cmd} supersede <new id> <old id or path>`. Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
 
 
 def base_python(windowed=False):
@@ -141,13 +210,20 @@ def cli_command():
 
 def digest(con, lane, budget=8000):
     head = f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cli_command())}\nMemory index (rules first, then this lane, then recent):"
+    # A file's description is its first claim; show its newest live card unless its prose is newer, and nothing once every note in it is replaced.
     rows = con.execute(
-        "select path, lane, type, description from files order by"
-        " case when type in ('feedback','user') then 0 when lane=? then 1 else 2 end, mtime desc",
-        (lane,),
+        "select f.path, f.lane, f.type, coalesce((select claim from chunks where path=f.path and current=1 and superseded=0"
+        " and card_id is not null and date >= coalesce((select max(date) from chunks where path=f.path and current=1"
+        " and superseded=0 and card_id is null), '') order by date desc, card_id desc limit 1), f.description),"
+        " (select max(date) from chunks where path=f.path and current=1 and superseded=0) as newest from files f"
+        " where exists (select 1 from chunks where path=f.path and current=1 and superseded=0)"
+        " or not exists (select 1 from chunks where path=f.path and current=1) order by"
+        " case when f.type in ('feedback','user') and f.lane in (?, 'global') then 0 when f.lane=? then 1"
+        " when f.type in ('feedback','user') then 3 else 2 end, newest desc, f.mtime desc",
+        (lane, lane),
     ).fetchall()
     lines, used = [], len(head)
-    for path, _, type_, desc in rows:
+    for path, _, type_, desc, _ in rows:
         line = f"- [{type_}] {path}: {desc}"
         if used + len(line) > budget:
             lines.append(f"(+{len(rows) - len(lines)} more files; surfaced per prompt or via mememo search)")

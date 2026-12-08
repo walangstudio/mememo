@@ -2,12 +2,16 @@
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import time
 
 from . import store
 
+VERSION = 3  # bump when chunk dates or supersede rules change: the next sweep rereads every file
+_DAY = re.compile(r"\b20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b")
+_LOG_DAY = re.compile(rf"^[\s>*#\[(-]*({_DAY.pattern})", re.M)
 SCHEMA = """
 create table if not exists files(path text primary key, lane text, type text, description text,
   mtime real, size int, sha text);
@@ -55,8 +59,33 @@ def _snapshot(rel, text, sha, fold_appends=True):
         f.write(text)
 
 
-def _index_file(con, rel, text, now, mtime):
+def _text_date(text, limit):
+    """First ISO date in text, up to limit: notes lead with the day they were written, deadlines come later."""
+    return next((d for d in _DAY.findall(text) if d <= limit), None)
+
+
+def _note_date(heading, body, limit):
+    """A running log (lines that start with a date) is as new as its newest entry."""
+    head = _text_date(heading, limit)
+    log = [d for d in _LOG_DAY.findall(body) if d <= limit]
+    return max([*log, head or ""]) if log else head or _text_date(body, limit)
+
+
+def _card_date(card, body, limit):
+    """The card's own date if it has an ISO day, else one from its text, else the time inside a generated id."""
+    own = _DAY.match((card["date"] or "").replace("T", " "))
+    if own:
+        return own[0]
+    minted = re.fullmatch(r"m-([0-9a-f]{13})[0-9a-f]{8}", card["card_id"])
+    return _note_date("", body, limit) or (
+        time.strftime("%Y-%m-%d", time.localtime(int(minted[1], 16) / 1e6)) if minted else None
+    )
+
+
+def _index_file(con, rel, text, now, mtime, redate=False):
     meta, _ = store.parse_frontmatter(text)
+    saved = time.strftime("%Y-%m-%d", time.localtime(mtime + 86400))  # a day of slack for dates written in UTC
+    near = _text_date(meta.get("description", ""), saved)
     lane = rel.rsplit("/", 1)[0] if "/" in rel else store.GLOBAL
     type_ = meta.get("type") if meta.get("type") in store.TYPES else "project"
     live = set()
@@ -65,15 +94,38 @@ def _index_file(con, rel, text, now, mtime):
         key = "\0".join(str(c[k]) for k in ("card_id", "supersedes", "date", "src"))
         csha = hashlib.sha256(f"{rel}\0{key}\0{c['claim']}\0{body}".encode()).hexdigest()
         live.add(csha)
-        row = con.execute("select id from chunks where sha=?", (csha,)).fetchone()
+        # Prose takes its own date, else the date of the prose above it, else none. Never the file time: a copy or
+        # git clone resets that and would make old notes look new.
+        if c["card_id"]:
+            written = _card_date(c, body, saved)
+        else:
+            written = near = _note_date(c["heading"], body, saved) or near
+        row = con.execute("select id, date from chunks where sha=?", (csha,)).fetchone()
         if row:
-            con.execute("update chunks set current=1, last_seen=?, type=? where id=?", (now, type_, row[0]))
+            if not redate:  # unchanged text cannot become newer
+                written = min(written, row[1]) if written and row[1] else row[1]
+            con.execute(
+                "update chunks set current=1, last_seen=?, type=?, date=? where id=?",
+                (now, type_, written, row[0]),
+            )
             continue
-        date = c["date"] or time.strftime("%Y-%m-%d", time.localtime(mtime))
         cur = con.execute(
             "insert into chunks(sha,path,lane,type,card_id,supersedes,date,src,claim,body,first_seen,last_seen)"
             " values(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (csha, rel, lane, type_, c["card_id"], c["supersedes"], date, c["src"], c["claim"], body, now, now),
+            (
+                csha,
+                rel,
+                lane,
+                type_,
+                c["card_id"],
+                c["supersedes"],
+                written,
+                c["src"],
+                c["claim"],
+                body,
+                now,
+                now,
+            ),
         )
         con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, c["claim"], body))
     for cid, csha in con.execute("select id, sha from chunks where path=? and current=1", (rel,)).fetchall():
@@ -99,8 +151,27 @@ def sweep(con=None):
     return changed
 
 
+def _mark_superseded(con):
+    """A card replaces the card ids it names, and the prose in files it names unless that prose is dated later."""
+    con.execute("update chunks set superseded=0 where superseded=1")
+    links = con.execute(
+        "select distinct date, supersedes from chunks where current=1 and supersedes is not null"
+    ).fetchall()
+    for date, linked in links:
+        for ref in store.refs(linked):
+            if ref.startswith("m-"):
+                con.execute("update chunks set superseded=1 where card_id=?", (ref,))
+            else:
+                con.execute(
+                    "update chunks set superseded=1 where path=? and card_id is null and current=1"
+                    " and coalesce(date, '') <= ?",
+                    (ref, date or ""),
+                )
+
+
 def _sweep(con, root, now):
     seen, changed = set(), 0
+    stale = con.execute("pragma user_version").fetchone()[0] < VERSION
     known = {r[0]: r[1:] for r in con.execute("select path, mtime, size, sha from files")}
     for dirpath, _, names in os.walk(root):
         for n in names:
@@ -111,16 +182,16 @@ def _sweep(con, root, now):
             seen.add(rel)
             st = os.stat(full)
             old = known.get(rel)
-            if old and old[0] == st.st_mtime and old[1] == st.st_size:
+            if not stale and old and old[0] == st.st_mtime and old[1] == st.st_size:
                 continue
             with open(full, encoding="utf-8", errors="replace") as f:
                 text = f.read()
             sha = hashlib.sha256(text.encode()).hexdigest()
-            if old and old[2] == sha:
+            if not stale and old and old[2] == sha:
                 con.execute("update files set mtime=?, size=? where path=?", (st.st_mtime, st.st_size, rel))
                 continue
             _snapshot(rel, text, sha)
-            lane, type_, desc = _index_file(con, rel, text, now, st.st_mtime)
+            lane, type_, desc = _index_file(con, rel, text, now, st.st_mtime, redate=stale)
             con.execute(
                 "insert or replace into files values(?,?,?,?,?,?,?)",
                 (rel, lane, type_, desc, st.st_mtime, st.st_size, sha),
@@ -131,10 +202,12 @@ def _sweep(con, root, now):
         con.execute("delete from files where path=?", (rel,))
         changed += 1
     if changed:
-        con.execute(
-            "update chunks set superseded = coalesce(card_id in"
-            " (select supersedes from chunks where current=1 and supersedes is not null), 0)"
-        )
+        _mark_superseded(con)
+    if stale:
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        gone = con.execute("select id, claim, body from chunks where current=0 and card_id is null").fetchall()
+        con.executemany("update chunks set date=? where id=?", [(_note_date(c, b, today), i) for i, c, b in gone])
+        con.execute(f"pragma user_version={VERSION}")
     return changed
 
 

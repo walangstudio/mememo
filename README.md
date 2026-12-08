@@ -6,6 +6,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 
 - **Never forgets.** Markdown files are the source of truth. Edits are snapshotted to `history/`, superseded and deleted facts stay searchable (`--all`) and restorable.
 - **No hallucinated recall.** Memories are stored verbatim, never summarized. Every recalled note carries its card id, date and path, and the block tells the model to say "don't know" when memory is silent.
+- **Latest wins.** Ask for a version or status and the newest note comes first. Each note shows its age, and replaced notes drop out of recall and the session index.
 - **Fast.** One stdlib Python process per prompt: p50 110-180 ms, p95 150-410 ms end to end on a loaded Windows dev box; the SQLite FTS5 query is 5-10 ms of that.
 - **Nothing to fail at startup.** No daemon, no MCP server, no dependencies, no `.exe` launcher shim. The hook fails open: a broken index never blocks a prompt.
 
@@ -14,7 +15,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 | Event | What mememo does |
 |---|---|
 | SessionStart | Sweeps changed files into the index, injects the save protocol plus a budgeted index (rules first, then this project, then recent) |
-| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes (top 3 with verbatim body), skips notes already shown this session, injects nothing for unrelated prompts |
+| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes (top 3 with verbatim body), skips notes already shown this session (except for state questions), injects nothing for unrelated prompts |
 | Stop (async) | Sweeps files the agent edited |
 
 A memory is a card inside a topic file:
@@ -42,7 +43,8 @@ mememo install                                       # hooks into ~/.claude/sett
 ## Commands
 
 ```
-mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--lane global|here] [--supersedes m-...]
+mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--lane global|here] [--supersedes m-...,global/old.md]
+mememo supersede m-new m-old global/old.md   # a path replaces that file's prose, never its cards
 mememo search "query" [--full] [--all]
 mememo show m-d7eba12ad | global/ci.md
 mememo status        # counts, lane, hook p50/p95, recent hook errors

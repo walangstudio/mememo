@@ -15,17 +15,100 @@ def _lane(arg):
     return store.GLOBAL if arg in (None, "global") else store.lane_for(os.getcwd()) if arg == "here" else arg
 
 
+def _check_refs(con, refs):
+    for ref in refs:
+        what = "card_id=?" if ref.startswith("m-") else "path=? and card_id is null"
+        if not con.execute(f"select 1 from chunks where {what}", (ref,)).fetchone():
+            sys.exit(
+                f"mememo: nothing to supersede at {ref!r}: use a card id (m-...), or the path of a file with prose"
+            )
+
+
+def _older_versions(con, cid, claim):
+    """Live notes that share most of the claim's words, so a forgotten --supersedes is noticed while it is cheap."""
+    ts = search.terms(claim)
+    out = {}
+    for h in search.search(con, claim, k=12, state=False, skip=cid):
+        if h["type"] == "project" and search._matched(ts, h["claim"]) * 2 >= len(ts) > 1:
+            out.setdefault(h["card_id"] or h["path"], h)
+    return list(out.items())[:3]
+
+
 def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
+    if a.supersedes:
+        refs = store.refs(a.supersedes)
+        try:
+            con = index.connect()
+            index.sweep(con)
+            _check_refs(con, refs)
+        except sqlite3.Error as e:  # saving the note matters more than checking the link
+            print(f"mememo: could not check --supersedes ({e})", file=sys.stderr)
+        a.supersedes = ", ".join(refs)
     try:
         cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, a.supersedes, a.src)
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
     try:
-        index.sweep()
+        con = index.connect()
+        index.sweep(con)
+        older = _older_versions(con, cid, a.claim) if a.type == "project" else []
     except sqlite3.Error as e:  # the card is on disk; the next sweep indexes it
         print(f"mememo: saved but not indexed yet ({e})", file=sys.stderr)
+        return
+    if older:
+        print(f"possible older versions, still live. If this replaces one: supersede {cid} <id or path>")
+        for ref, h in older:
+            scope = "" if h["card_id"] else " (replaces all prose in this file)"
+            print(f"  {ref}{scope} {h['date'] or 'undated'} {h['claim'][:160]}")
+
+
+def _replaces(con, start, target):
+    """Does any card in start replace target, directly or through other cards? That link back would hide both."""
+    todo, seen = list(start), set()
+    while todo:
+        ref = todo.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        for (linked,) in con.execute(
+            "select distinct supersedes from chunks where card_id=? and current=1 and supersedes is not null", (ref,)
+        ):
+            if target in store.refs(linked):
+                return True
+            todo += store.refs(linked)
+    return False
+
+
+def cmd_supersede(a):
+    con = index.connect()
+    index.sweep(con)
+    row = con.execute("select path from chunks where card_id=? and current=1", (a.new,)).fetchone()
+    if not row:
+        sys.exit(f"mememo: no card {a.new}")
+    old = store.refs(",".join(a.old))
+    if not a.undo:
+        _check_refs(con, old)
+        if a.new in old:
+            sys.exit("mememo: a card cannot supersede itself")
+        if _replaces(con, old, a.new):
+            sys.exit(
+                f"mememo: {a.new} is already replaced by one of those; undo that first: supersede --undo <new> <old>"
+            )
+    try:
+        store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo)
+    except (ValueError, OSError) as e:
+        sys.exit(f"mememo: {e}")
+    index.sweep(con)
+    print(f"{a.new} {'no longer' if a.undo else 'now'} supersedes {', '.join(old)}")
+    for ref in [r for r in old if not a.undo and not r.startswith("m-")]:
+        hidden, live = con.execute(
+            "select coalesce(sum(superseded), 0), coalesce(sum(1 - superseded), 0) from chunks"
+            " where current=1 and card_id is null and path=?",
+            (ref,),
+        ).fetchone()
+        print(f"  {ref}: {hidden} prose note(s) hidden, {live} dated later and still live; its cards are untouched")
 
 
 def cmd_search(a):
@@ -158,9 +241,14 @@ def main(argv=None):
     s.add_argument("--type", default="project", choices=store.TYPES)
     s.add_argument("--topic", default="notes")
     s.add_argument("--lane", help="global (default), here, or an explicit lane path")
-    s.add_argument("--supersedes")
+    s.add_argument("--supersedes", help="card ids or memory file paths this replaces, comma-separated")
     s.add_argument("--src")
     s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("supersede", help="mark older notes as replaced by an existing card")
+    s.add_argument("new", help="card id (m-...)")
+    s.add_argument("old", nargs="+", help="card ids or memory file paths")
+    s.add_argument("--undo", action="store_true", help="remove the link instead")
+    s.set_defaults(fn=cmd_supersede)
     s = sub.add_parser("search", help="search memory")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
