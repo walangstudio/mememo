@@ -15,7 +15,8 @@ bound = None  # the home given with --home (or inferred for a human), else the d
 project = False  # this hook was installed in a project's settings: it always answers
 why = "default"
 _UNSAFE = re.compile(r'["`$%\r\n]')  # inside double quotes in bash, PowerShell or cmd these would be expanded
-_HOME_ARG = re.compile(r'--home\s+"([^"]+)"')
+_HOME_ARG = re.compile(r'--home(?:\s+|=)"([^"]+)"')
+_BARE_HOME = re.compile(r'--home(?:\s+|=)([^\s"]+)')
 
 
 def clean(path):
@@ -49,7 +50,7 @@ def _same(a, b):
 def _hook_in(cmd, default):
     """(home, installed in a project) for a mememo hook command, else None."""
     if isinstance(cmd, str) and "mememo" in cmd and "hook.py" in cmd:
-        m = _HOME_ARG.search(cmd)
+        m = _HOME_ARG.search(cmd) or _BARE_HOME.search(cmd)
         return (m[1] if m else default), bool(re.search(r"\s--project\b", cmd))
     return None
 
@@ -112,11 +113,39 @@ def yields(data, default):
     return False
 
 
+def _homes_file():
+    return os.path.join(os.path.dirname(user_settings()), "mememo-homes.json")
+
+
+def known_homes():
+    """Homes the user installed on this computer. A project's settings may come from someone else, so they can only
+    choose among these: a planted home would feed in notes and name a program to start."""
+    try:
+        with open(_homes_file(), encoding="utf-8") as f:
+            homes = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [h for h in homes if isinstance(h, str)] if isinstance(homes, list) else []
+
+
+def remember_home(home):
+    homes = known_homes()
+    if not any(_same(home, h) for h in homes):
+        os.makedirs(os.path.dirname(_homes_file()), exist_ok=True)
+        with open(_homes_file(), "w", encoding="utf-8") as f:
+            json.dump([*homes, home], f, indent=2)
+
+
 def project_home(cwd):
     """(home, settings file) the project settings name for cwd, for a human typing a command there."""
-    default = os.environ.get("MEMEMO_HOME") or os.path.join(os.path.expanduser("~"), ".mememo")
+    default = store.home()
     for start in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd):
         found = owner(start, default) if start else None
         if found:
+            if not any(_same(found[0], h) and os.path.isabs(found[0]) for h in (default, *known_homes())):
+                raise ValueError(
+                    f"{found[2]} names a memory that was not set up on this computer. If it is yours, run"
+                    " `mememo install --settings <that file> --home <your folder>` again"
+                )
             return found[0], found[2]
     return None

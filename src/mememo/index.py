@@ -241,8 +241,9 @@ def _rebuild():
         from . import vectors  # a damaged vectors table alone is recreated, not a reason to lose the whole index
 
         vectors.repair(con)
-        con.execute("commit")
-        return sweep(con)
+        changed = _sweep(con, store.mem_root(), time.time())
+        con.execute("commit")  # one transaction: a prompt meanwhile still reads the old index
+        return changed
     finally:
         con.close()
 

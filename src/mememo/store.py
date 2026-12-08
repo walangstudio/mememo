@@ -22,7 +22,14 @@ _SECRETS = [
         r"AKIA[0-9A-Z]{16}",
         r"gh[pousr]_[A-Za-z0-9]{36}",
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+        r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}PRIVATE KEY-----|\Z)",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"glpat-[A-Za-z0-9_-]{20,}",
+        r"\bhf_[A-Za-z0-9]{30,}",
+        r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
+        r"(?i:Authorization:\s{0,9}Basic)\s{1,9}(?=\S{0,200}[A-Z0-9=])[A-Za-z0-9+/]{8,}={0,2}",
+        r"\bcurl\b[^\n]{0,300}?\s(?:-u|--user)[ =]?[\"']?[^\s:\"'$]{1,100}:[^\s\"'$]{3,}",
+        r"(?i)password\s{0,9}=\s{0,9}(?:\"[^\"\n$]{6,200}\"|'[^'\n$]{6,200}')",
         r"://[^\s:/@]{0,200}:[^\s@/]{1,200}@\S+",
         r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{0,200}:[^\s@]{1,200}@\S+",
         r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
@@ -43,8 +50,12 @@ _SECRETS = [
 ]
 
 
+def default_home():
+    return os.path.join(os.path.expanduser("~"), ".mememo")
+
+
 def home():
-    return os.environ.get("MEMEMO_HOME") or os.path.join(os.path.expanduser("~"), ".mememo")
+    return os.environ.get("MEMEMO_HOME") or default_home()
 
 
 def which(name):
@@ -105,15 +116,13 @@ def git_dirs(git):
     """(git dir, common dir) of a checkout, or None when its files point to a network share it is not on itself."""
     gitdir = common = git
     if os.path.isfile(git):
-        with open(git, encoding="utf-8", errors="replace") as f:
-            to = f.read().split("gitdir:", 1)[-1].strip()
+        to = read_text(git).split("gitdir:", 1)[-1].strip()
         if on_share(to) and not on_share(git):
             return None
         gitdir = common = os.path.join(os.path.dirname(git), to)
     pointer = os.path.join(gitdir, "commondir")
     if os.path.isfile(pointer):
-        with open(pointer, encoding="utf-8", errors="replace") as f:
-            to = f.read().strip()
+        to = read_text(pointer).strip()
         if on_share(to) and not on_share(git):
             return None
         common = os.path.normpath(os.path.join(gitdir, to))
@@ -324,7 +333,7 @@ def link_supersedes(path, card_id, old, undo=False):
             field = f" | supersedes: {', '.join(keep)}" if keep else ""
             rest = meta[: found.start()] + field + (" " + meta[found.end() :]).rstrip() if found else meta + field
             lines[i] = rest + line[len(meta) :]
-            tmp = path + ".tmp"
+            tmp = f"{path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as f:
                 f.write("".join(lines))
             os.replace(tmp, path)
@@ -353,4 +362,5 @@ def _locked(path):
         yield
     finally:
         os.close(fd)
-        os.remove(lock)
+        with contextlib.suppress(OSError):  # taken over as stale: the write itself is done
+            os.remove(lock)

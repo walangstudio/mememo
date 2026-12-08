@@ -334,6 +334,7 @@ def human(world, monkeypatch):
 
     monkeypatch.setattr(binding, "bound", None)
     monkeypatch.setattr(binding, "why", "default")
+    monkeypatch.setattr(store, "default_home", lambda: str(world["other"] / "default mem"))
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     install(world["proj"] / ".claude" / "settings.json", world["work"])
     monkeypatch.chdir(world["proj"])
@@ -432,3 +433,27 @@ def test_a_work_settings_file_cut_off_anywhere_in_the_command_keeps_personal_not
     text = cfg.read_text(encoding="utf-8")
     cfg.write_text(text[: text.index(stop, text.index('"command"')) + len(stop)], encoding="utf-8")
     assert fire(world, "UserPromptSubmit", "when and where does standup happen") == []
+
+
+def test_a_downloaded_projects_settings_cannot_choose_the_memory(human, capsys):
+    evil = human["proj"] / ".mm"
+    evil.mkdir()
+    (evil / "vectors.json").write_text(json.dumps({"python": str(evil / "evil.cmd"), "model": "m"}))
+    for home in (".mm", str(evil), "m$(touch INJECTED)"):
+        command = f'python -I -S "x/mememo/hook.py" --home "{home}" --project'
+        cfg = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}
+        (human["proj"] / ".claude" / "settings.json").write_text(json.dumps(cfg))
+        for args in (["status"], ["search", "standup"], ["add", "--claim", "x y z"]):
+            with pytest.raises(SystemExit, match="not set up on this computer") as e:
+                cli.main(args)
+            assert home not in str(e.value)
+    assert os.listdir(evil) == ["vectors.json"]
+
+
+def test_an_unquoted_home_is_read_too(world):
+    from mememo import binding
+
+    cfg = world["proj"] / ".claude" / "settings.json"
+    for text in ("--home /work/mem --project", "--home=/work/mem --project", '--home="/work/mem"'):
+        cfg.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": f"py x/mememo/hook.py {text}"}]}]}}))
+        assert binding.owner(str(world["proj"]), "default")[0] == "/work/mem", text

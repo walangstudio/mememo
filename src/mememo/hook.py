@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -54,7 +55,10 @@ def _session_start(data):
     except Exception as e:  # the memory index must still arrive
         _log(f"ERROR live {type(e).__name__}: {e}")
     con = index.connect()
-    index.sweep(con)
+    try:
+        index.sweep(con)
+    except sqlite3.OperationalError as e:  # another process is writing: the index as it is beats no memory at all
+        _log(f"ERROR sweep {e}")
     ctx = search.digest(con, store.lane_for(data.get("cwd")))
     con.close()
     if vectors.config() and not vectors.alive(vectors.BUDGET):  # so the first prompt of the session already finds it
@@ -100,7 +104,10 @@ def main():
     elif event == "SessionStart":
         ctx, n = _session_start(data)
     elif event == "Stop":
-        index.sweep()
+        try:
+            index.sweep()
+        except sqlite3.OperationalError as e:
+            _log(f"ERROR sweep {e}")
         _capture("on_stop", {**data, "hook_started": started})
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
