@@ -214,7 +214,7 @@ Fixes found by trials: body embellishment (protocol now: record only what was sa
 Memory kept serving branch and release state that had changed. Volatile facts are now read from the source when asked.
 
 - Exception to tie-breaker 1: a prompt about where a known repo stands runs `git ls-remote` in the hook, 6 s limit, reused for 2 minutes. Everything else stays offline. Completed in 2.2.0 (`live.py`).
-- Vectors (section 2 "revisit if blind set hit@5 < 0.8"): keyword search scored 10/44 on reworded blind questions, mdbr-leaf-ir + keywords 35/44. Optional extra, background process that keeps the model loaded, keyword fallback. Completed in 2.3.0 (`vectors.py`): 34/44 through the real search path. The cut-off (cosine 0.42) is deliberate: 0.36 finds 3 more on the blind set and recalls something for 10/20 invented projects instead of 3/20.
+- Vectors (section 2 "revisit if blind set hit@5 < 0.8"): keyword search scored 10/44 on reworded blind questions (12/44 since 2.3.0), mdbr-leaf-ir + keywords 35/44. Optional extra, background process that keeps the model loaded, keyword fallback. Completed in 2.3.0 (`vectors.py`): 34/44 through the real search path. The cut-off (cosine 0.42) is deliberate: 0.36 finds 3 more on the blind set and recalls something for 10/20 invented projects instead of 3/20.
 - Capture: agents do not reliably replace outdated notes themselves. Rules nominate turns, Haiku extracts, Sonnet picks the replaced note, code checks quotes and targets, the user decides. Completed in 2.3.0 (`capture.py`), off by default.
 - Work and personal memory are separate homes, bound per settings file. Completed in 2.3.0 (`binding.py`).
 - Jira, Confluence and Bitbucket PRs come through the agent's own MCP integrations, not through mememo.
