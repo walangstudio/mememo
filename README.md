@@ -92,7 +92,7 @@ mememo add --type feedback --topic ci --claim "Run clippy before push" --body ".
 mememo supersede m-new m-old global/old.md   # a path replaces that file's prose, never its cards
 mememo search "query" [--full] [--all]
 mememo live [repo]   # branches and tags on the remote, now
-mememo notes <repo|lane> [--json]   # every live note about a project
+mememo notes <repo|lane> [--json] [--mentions]   # every live note about a project; --mentions: also ones that only name it in their body
 mememo show m-d7eba12ad | global/ci.md
 mememo status        # counts, lane, hook p50/p95, recent hook errors
 mememo sweep [--rebuild]

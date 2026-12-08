@@ -125,3 +125,21 @@ def test_a_card_stored_in_several_pieces_comes_back_whole(capsys, corpus):
     n = next(n for n in json.loads(run(capsys, "rocket", "--json")) if n["ref"] == "m-big")
     assert index.connect().execute("select count(*) from chunks where card_id='m-big'").fetchone()[0] > 1
     assert all(f"paragraph {i} " in n["body"] for i in range(12))
+
+
+def test_mentions_adds_live_notes_that_name_the_repo_only_in_their_body(capsys, corpus):
+    card("global/t.md", "m-t1", "2026-07-01", "Deploy step", "For ROCKET the password: hunter2hunter2 is rotated.")
+    card("global/t.md", "m-t2", "2026-07-02", "Deploy step two", "Rockets and sprocket are something else.")
+    card("global/t.md", "m-t3", "2026-07-03", "Old step", "rocket once used redis")
+    card("global/t.md", "m-t4", "2026-07-04", "New step", "nothing", " | supersedes: m-t3")
+    paragraphs = "\n\n".join(f"paragraph {i} " + "word " * 60 for i in range(12))
+    card("global/t.md", "m-t5", "2026-07-05", "Long step", paragraphs + "\n\nrocket comes last")
+    plain, more = run(capsys, "rocket", "--json"), run(capsys, "rocket", "--json", "--mentions")
+    assert set(refs(more)) - set(refs(plain)) == {"m-t1", "m-t5"} and set(refs(plain)) <= set(refs(more))
+    assert "hunter2" not in more and "paragraph 0 " in more and "rocket comes last" in more
+
+
+def test_mentions_needs_the_words_of_a_name_next_to_each_other(capsys, corpus):
+    card("global/t.md", "m-t1", "2026-07-01", "One", "the web-shop is down")
+    card("global/t.md", "m-t2", "2026-07-01", "Two", "the shop has a web page")
+    assert refs(run(capsys, "web-shop", "--json", "--mentions")) == ["m-t1"]
