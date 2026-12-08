@@ -424,6 +424,8 @@ def test_a_refused_address_is_not_called_unreachable(rocket, monkeypatch):
         ("config", '[core] [INCLUDEIF "gitdir:/"]\n\tpath = x\n'),
         ("config.worktree", "[include]\n\tpath = x\n"),
         ("objects/info/alternates", "//evil.example/share/objects\n"),
+        ("objects/info/alternates", '"//evil.example/share/objects"\n'),
+        ("objects/info/alternates", "../../other/.git/objects\n"),
         ("objects/info/alternates", "\\\\evil.example\\share\\objects\n"),
     ],
 )

@@ -53,7 +53,7 @@ _CLOSE = re.compile(r"</[A-Za-z]\w*[-_][\w-]*\s*>")
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 ORPHAN_AGE = 6 * 3600  # a reply-less newest turn this old is not a running task any more
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5  # also bump when store's secret patterns change: stored text is cleaned again
 MIGRATE = (
     "alter table items add column unclear int default 0",
     "alter table items add column near text default '[]'",
@@ -176,6 +176,31 @@ def set_mode(mode):
         f.write(mode)
 
 
+_KEY_TAIL = re.compile(r"\[REDACTED\](?:(?!\[REDACTED\])[\s\S]){0,9000}?-----END [A-Z ]{0,30}PRIVATE KEY-----")
+
+
+def _upgrade(con):
+    """Text an older version stored gets today's redaction, and its replacements are matched again: they were proposed
+    without looking at the end of long notes."""
+    con.execute("begin immediate")
+    try:
+        if con.execute("pragma user_version").fetchone()[0] < SCHEMA_VERSION:
+            con.execute("pragma secure_delete=on")
+            con.create_function("clean", 1, lambda s: s and store.redact(_KEY_TAIL.sub("[REDACTED]", s)))
+            con.execute("update turns set user=clean(user), reply=clean(reply)")
+            con.execute("update items set claim=clean(claim), quote=clean(quote), evidence=clean(evidence)")
+            con.execute(f"{_REMATCH} where status='waiting' and op='supersede'")
+            _set_meta(con, compact=1)
+            con.execute(f"pragma user_version={SCHEMA_VERSION}")
+        con.execute("commit")
+    except BaseException:
+        con.execute("rollback")
+        raise
+
+
+_REMATCH = "update items set status='new', tries=0, op=null, targets='[]', keep='[]', near='[]'"
+
+
 def _db():
     os.makedirs(store.home(), exist_ok=True)
     if os.name != "nt" and not os.path.exists(
@@ -190,7 +215,7 @@ def _db():
         for ddl in MIGRATE:  # an older capture.db lacks these columns
             with contextlib.suppress(sqlite3.OperationalError):
                 con.execute(ddl)
-        con.execute(f"pragma user_version={SCHEMA_VERSION}")
+        _upgrade(con)
     con.execute("pragma synchronous=off")  # a lost last turn after a power cut is fine
     return con
 
@@ -807,15 +832,16 @@ def _step2(con, runner, settled):
             settled.append(r["id"])
 
 
-def _stated(con, ix, r, targets):
-    """Does every word of the claim come from the user's message, the project's name or the note it replaces? The model
-    also reads the agent's replies, which can carry text from anywhere."""
+def _said(text):
+    words = (w.strip(".,;:!\"'") for w in text.lower().split())
+    return [w for w in words if w and w not in ("the", "a", "an", "now", "btw", "fyi", "actually")]
+
+
+def _stated(con, r):
+    """Is the claim the user's whole message, word for word? Anything looser lets a model drop a "not", swap two names
+    or slip in text from the agent's reply."""
     turn = con.execute("select user from turns where id=?", (r["turn"],)).fetchone()
-    if not turn:
-        return False
-    have = set(_WORD.findall(" ".join([turn[0], r["lane"], *(_note(ix, t) for t in targets)]).lower()))
-    said = [w for w in _WORD.findall(r["claim"].lower()) if w not in search.STOP]
-    return all(w in have or (len(w) > 4 and w.isalpha() and any(h.startswith(w[:-2]) for h in have)) for w in said)
+    return bool(turn) and "?" not in turn[0] and _said(turn[0]) == _said(r["claim"])
 
 
 def _auto_ok(con, ix, r):
@@ -828,7 +854,7 @@ def _auto_ok(con, ix, r):
         and not r["hold"]
         and all(t.startswith("m-") for t in targets)  # prose files are for the user to decide
         and len(targets) <= 1
-        and _stated(con, ix, r, targets)
+        and _stated(con, r)
         and all(k and k[0] not in ("user", "feedback") for k in kinds.values())
     )
 
@@ -924,10 +950,7 @@ def apply(con, iid, replaces=None):
                 ).fetchone()
             gone = [t for t, d in seen.items() if d is None or d[0] is None]
             if gone:  # replaced or deleted since it was matched: two contradicting notes must not both stay live
-                con.execute(
-                    "update items set status='new', tries=0, op=null, targets='[]', keep='[]', near='[]' where id=?",
-                    (iid,),
-                )
+                con.execute(f"{_REMATCH} where id=?", (iid,))
                 return f"#{iid}: {', '.join(gone)} changed since it was matched; it is matched again by the next `{search.cli_command()} capture run`"
             # a note newer than what was said must not be hidden by it (prose is handled by the index's date rule)
             turn = con.execute("select ts from turns where id=?", (r["turn"],)).fetchone()

@@ -121,14 +121,15 @@ def _origin(path):
 
 
 def _plain(path):
-    """False when the checkout's files could send git elsewhere: config includes, or objects on a network share."""
+    """False when the checkout's files could send git elsewhere: config includes, or objects kept in another place
+    (that place can point on to a network share)."""
     dirs = store.git_dirs(os.path.join(path, ".git"))
     if not dirs:
         return False
     configs = [os.path.join(dirs[1], "config"), *(os.path.join(d, "config.worktree") for d in set(dirs))]
     if any(re.search(r"\[\s*include", store.read_text(p), re.I) for p in configs):
         return False
-    return not any(map(store.on_share, store.read_text(os.path.join(dirs[1], "objects/info/alternates")).splitlines()))
+    return not store.read_text(os.path.join(dirs[1], "objects/info/alternates")).strip()
 
 
 def _git(path, *args, stdin=None, timeout=1, remote=None):

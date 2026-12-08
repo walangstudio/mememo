@@ -9,7 +9,7 @@ import time
 
 from . import store
 
-VERSION = 3  # bump when chunk dates or supersede rules change: the next sweep rereads every file
+VERSION = 4  # bump when chunk dates, supersede rules or secret patterns change: the next sweep rereads every file
 _DAY = re.compile(r"\b20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b")
 _LOG_DAY = re.compile(rf"^[\s>*#\[(-]*({_DAY.pattern})", re.M)
 SCHEMA = """
