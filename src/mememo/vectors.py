@@ -221,6 +221,16 @@ def _claim(home_lock):
     return False
 
 
+def _claim_alone(lock):
+    """Claim the startup lock, then look again: another process may have finished starting in between."""
+    if alive() or not _claim(lock):
+        return False
+    if alive():
+        _unlock(lock)
+        return False
+    return True
+
+
 def alive(budget=1):
     try:
         _call({"q": ""}, budget)
@@ -426,7 +436,7 @@ class Server:
         lock = _path("vectors.lock")
         os.makedirs(store.home(), exist_ok=True)
         if not claimed:
-            if alive() or not _claim(lock):
+            if not _claim_alone(lock):
                 return "running"
         if self.watch and not config():  # turned off while this process was starting
             _unlock(lock)
@@ -509,7 +519,7 @@ def load_encoder(model_dir, threads=2):
 
 def main():
     cfg = config()
-    if not cfg or alive() or not _claim(_path("vectors.lock")):
+    if not cfg or not _claim_alone(_path("vectors.lock")):
         return
     try:
         reason = Server(load_encoder(cfg["model"]), watch=True).run(claimed=True)

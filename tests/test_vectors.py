@@ -910,3 +910,16 @@ def test_the_worker_has_ended_when_the_server_returns():
     with server():
         ready(1)
     assert not [t for t in threading.enumerate() if t not in before and "_worker" in t.name]
+
+
+def test_a_second_process_that_claims_the_lock_late_leaves(monkeypatch):
+    note("rel", SHIP)
+    with server():
+        ready(1)
+        first = json.load(open(vectors._path("vectors.run")))["token"]
+        answers = iter([False])  # it looked before the first one was ready
+        monkeypatch.setattr(vectors, "alive", lambda *a: next(answers, True))
+        late = vectors.Server(embed, poll=0.05, idle=0.2)
+        assert late.run() == "running"
+        assert json.load(open(vectors._path("vectors.run")))["token"] == first
+        assert not os.path.exists(vectors._path("vectors.lock"))

@@ -278,7 +278,7 @@ def _pick_home(explicit):
     else:
         try:
             found = binding.project_home(os.getcwd())
-        except OSError as e:
+        except (OSError, ValueError) as e:
             sys.exit(f"mememo: cannot tell whose memory this folder uses: {e}. Name it with --home <folder>.")
         if found:
             binding.bind(found[0], f"bound by {found[1]}")

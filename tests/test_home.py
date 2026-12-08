@@ -422,3 +422,13 @@ def test_an_unreadable_settings_file_is_named_to_a_human(world, monkeypatch):
     monkeypatch.chdir(world["proj"])
     with pytest.raises(SystemExit, match="settings.json.*--home"):
         cli.main(["status"])
+
+
+@pytest.mark.parametrize("stop", ["mememo", "hook.py", "--home", "work"])
+def test_a_work_settings_file_cut_off_anywhere_in_the_command_keeps_personal_notes_out(world, stop):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    cfg = world["proj"] / ".claude" / "settings.json"
+    install(cfg, world["work"])
+    text = cfg.read_text(encoding="utf-8")
+    cfg.write_text(text[: text.index(stop, text.index('"command"')) + len(stop)], encoding="utf-8")
+    assert fire(world, "UserPromptSubmit", "when and where does standup happen") == []

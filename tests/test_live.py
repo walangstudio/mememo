@@ -415,3 +415,35 @@ def test_a_refused_address_is_not_called_unreachable(rocket, monkeypatch):
     text = live.block(LANE)
     assert "not asked" in text and "could not be reached" not in text and "nothing here is confirmed" in text
     assert "pw12345" not in text
+
+
+@pytest.mark.parametrize(
+    "name, text",
+    [
+        ("config", "[include]\n\tpath = //evil.example/share/config\n"),
+        ("config", '[core] [INCLUDEIF "gitdir:/"]\n\tpath = x\n'),
+        ("config.worktree", "[include]\n\tpath = x\n"),
+        ("objects/info/alternates", "//evil.example/share/objects\n"),
+        ("objects/info/alternates", "\\\\evil.example\\share\\objects\n"),
+    ],
+)
+def test_git_never_runs_in_a_checkout_that_points_elsewhere(rocket, monkeypatch, name, text):
+    path = os.path.join(str(rocket), ".git", *name.split("/"))
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text)
+    ran = []
+    start = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: ran.append(cmd) or start(cmd, **kw))
+    out = live.block(LANE)
+    assert not [c for c in ran if "-C" in c]
+    assert '"main"' in out and "could not be read" in out
+
+
+@pytest.mark.parametrize("pointer", ["//evil.example/share/git", "\\\\evil.example\\share\\git"])
+def test_a_git_file_pointing_to_a_network_share_is_never_followed(tmp_path, monkeypatch, pointer):
+    (tmp_path / ".git").write_text(f"gitdir: {pointer}\n")
+    opened = []
+    real = open
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: opened.append(str(p)) or real(p, *a, **k))
+    assert store.git_config(str(tmp_path / ".git")) == ""
+    assert not [p for p in opened if "evil" in p]

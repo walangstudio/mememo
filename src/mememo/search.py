@@ -181,7 +181,7 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         )
     if ts:
         q = " OR ".join(f'"{t}"' for t in ts)
-        order = "c.date desc limit 1000" if state else "bm25(fts, 4.0, 1.0) limit 60"
+        order = "c.date desc, c.card_id desc limit 1000" if state else "bm25(fts, 4.0, 1.0) limit 60"
         rows = con.execute(
             f"select {_COLS}, -bm25(fts, 4.0, 1.0) from fts join chunks c on c.id=fts.rowid where fts match ? {where}"
             f" order by {order}",
@@ -189,7 +189,8 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         ).fetchall()
     elif state and lane:  # "where did we stop?" names no subject: it means this project
         rows = con.execute(
-            f"select {_COLS}, 1.0 from chunks c where c.lane=? and c.type='project' {where} order by c.date desc limit 60",
+            f"select {_COLS}, 1.0 from chunks c where c.lane=? and c.type='project' {where}"
+            " order by c.date desc, c.card_id desc limit 60",
             (lane,),
         ).fetchall()
     elif fallback:  # nothing but state words: ask by meaning alone

@@ -23,8 +23,8 @@ _SECRETS = [
         r"gh[pousr]_[A-Za-z0-9]{36}",
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
         r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-        r"://[^\s:/@]{1,200}:[^\s@/]{1,200}@\S+",
-        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{1,200}:[^\s@]{1,200}@\S+",
+        r"://[^\s:/@]{0,200}:[^\s@/]{1,200}@\S+",
+        r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{0,200}:[^\s@]{1,200}@\S+",
         r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
         r"(?i)(?:api[_-]?key|secret|token|password)\s*[=:]\s*[\"']?[A-Za-z0-9_\-/+=]{20,}",
         r"sk-ant-[A-Za-z0-9_-]{20,}",
@@ -96,22 +96,42 @@ def normalize_remote(url):
     return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
 
 
-def git_config(git):
-    """The text of a checkout's own git config (never read by git here), or ''."""
-    gitdir = git
+def on_share(path):
+    """A path on another machine: Windows signs in there as soon as it is opened."""
+    return path.strip().replace("\\", "/").startswith("//")
+
+
+def git_dirs(git):
+    """(git dir, common dir) of a checkout, or None when its files point to a network share it is not on itself."""
+    gitdir = common = git
     if os.path.isfile(git):
-        with open(git, encoding="utf-8") as f:
-            gitdir = f.read().split("gitdir:", 1)[-1].strip()
-        gitdir = os.path.join(os.path.dirname(git), gitdir)
-        common = os.path.join(gitdir, "commondir")
-        if os.path.isfile(common):
-            with open(common, encoding="utf-8") as f:
-                gitdir = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+        with open(git, encoding="utf-8", errors="replace") as f:
+            to = f.read().split("gitdir:", 1)[-1].strip()
+        if on_share(to) and not on_share(git):
+            return None
+        gitdir = common = os.path.join(os.path.dirname(git), to)
+    pointer = os.path.join(gitdir, "commondir")
+    if os.path.isfile(pointer):
+        with open(pointer, encoding="utf-8", errors="replace") as f:
+            to = f.read().strip()
+        if on_share(to) and not on_share(git):
+            return None
+        common = os.path.normpath(os.path.join(gitdir, to))
+    return gitdir, common
+
+
+def read_text(path):
     try:
-        with open(os.path.join(gitdir, "config"), encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read()
     except OSError:
         return ""
+
+
+def git_config(git):
+    """The text of a checkout's own git config (never read by git here), or ''."""
+    dirs = git_dirs(git)
+    return read_text(os.path.join(dirs[1], "config")) if dirs else ""
 
 
 def _origin_url(git):
@@ -236,15 +256,26 @@ def refs(supersedes):
 _last_id = 0
 
 
-def new_id():
-    """Ids sort by creation; the Windows clock can stand still for 15 ms, so never reuse a tick."""
+def new_id(at=None):
+    """Ids sort by creation, or by at (epoch seconds) for something said earlier. The Windows clock can stand still for
+    15 ms, so never reuse a tick."""
     global _last_id
-    _last_id = max(time.time_ns() // 1000, _last_id + 1)
-    return "m-" + format(_last_id, "x") + secrets.token_hex(4)
+    if at is None:
+        tick = _last_id = max(time.time_ns() // 1000, _last_id + 1)
+    else:
+        tick = int(at * 1e6)
+    return "m-" + format(tick, "x") + secrets.token_hex(4)
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, date=None):
-    """Append a card to <lane>/<topic>.md, creating it with frontmatter. Returns (card_id, path)."""
+def made_at(card_id):
+    """Epoch seconds a card id stands for, or None for an id written by hand."""
+    m = re.fullmatch(r"m-([0-9a-f]{13})[0-9a-f]{8}", card_id)
+    return int(m[1], 16) / 1e6 if m else None
+
+
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None):
+    """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
+    Returns (card_id, path)."""
     claim = " ".join(claim.split())
     if not claim:
         raise ValueError("claim is required")
@@ -260,10 +291,8 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, date=No
     if os.path.commonpath([root, os.path.realpath(path)]) != root:  # e.g. a symlinked lane folder
         raise ValueError(f"lane {lane!r} points outside the memory folder")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    cid = new_id()
-    if date and not re.fullmatch(r"\d{4}-\d\d-\d\d", date):
-        raise ValueError("date must be YYYY-MM-DD")
-    meta = f"id: {cid} | date: {date or time.strftime('%Y-%m-%d')}"
+    cid = new_id(at)
+    meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d', time.localtime(at))}"
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     card = f"\n## {claim}\n{meta}\n{body.strip()}\n"

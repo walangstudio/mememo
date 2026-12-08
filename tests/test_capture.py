@@ -623,7 +623,7 @@ def test_candidates_bodies_are_cut_and_prose_best_match_is_offered():
     got = capture._candidates(ix, "zebra staging port is 6543 now", "global")
     assert got[0]["id"] == "global/zebra-notes.md" and not got[0]["id"].startswith("m-")
     ask = capture._ask_note(ix, got[0])
-    assert len(ask["start"]) <= 600
+    assert 0 < len(ask["text"]) <= capture.SHOWN
 
 
 def test_candidates_merge_in_what_search_returns(monkeypatch):
@@ -855,8 +855,8 @@ def test_accept_all_sends_a_stale_item_back_to_step_two():
 
 
 def test_card_and_body_carry_the_day_the_turn_was_said(home):
-    before = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 40 * 86400))
-    old, _ = store.add_card("global", "zebra", "project", "The zebra service listens on port 5433", "b", date=before)
+    before = capture.time.time() - 40 * 86400
+    old, _ = store.add_card("global", "zebra", "project", "The zebra service listens on port 5433", "b", at=before)
     turn("The zebra service listens on port 6543 now")
     age("1=1", 30 * 86400)
     capture.run(settle([old]))
@@ -1177,3 +1177,87 @@ def test_messages_deleted_while_the_database_was_busy_are_wiped_later(home):
         if os.path.exists(path):
             with open(path, "rb") as f:
                 assert b"QUAGGAQUAGGA" not in f.read()
+
+
+def test_text_the_model_never_saw_is_carried_into_the_new_note(home):
+    far = "The firewall must allow 10.0.0.7 only."
+    body = (
+        "Runs on host acme-1.\n" + "\n".join(f"Filler line {i} about the zebra rack." for i in range(120)) + "\n" + far
+    )
+    old, _ = store.add_card("global", "zebra", "project", "The zebra service listens on port 5433", body)
+    turn("The zebra service listens on port 6543 now")
+    fake = settle([old], keep=["Runs on host acme-1."])
+    capture.run(fake)
+    assert far not in fake.prompts[-1]
+    (it,) = items("waiting")
+    cli.main(["review", "accept", str(it["id"])])
+    new = capture._note(index.connect(), items("applied")[0]["card"])
+    assert far in new and "Runs on host acme-1." in new
+
+
+def test_a_statement_made_before_a_note_of_the_same_day_never_hides_it(home):
+    turn("The zebra service listens on port 6543 now")
+    age("1=1", 5)
+    newer, _ = store.add_card("global", "zebra", "project", "The zebra service listens on port 7000", "b")
+    capture.run(settle([newer]))
+    (it,) = items("waiting")
+    assert "newer than what was said" in capture.apply(capture._db(), it["id"])
+
+
+def test_a_captured_card_is_ordered_by_when_it_was_said(home):
+    turn("The zebra service listens on port 6543 now")
+    age("1=1", 5)
+    capture.run(settle([], op="add"))
+    newer, _ = store.add_card("global", "other", "project", "The zebra service listens on port 7000", "b")
+    (it,) = items("waiting")
+    capture.apply(capture._db(), it["id"])
+    assert items("applied")[0]["card"] < newer
+
+
+@pytest.mark.parametrize("when", ["haiku", "sonnet"])
+def test_turning_capture_off_stops_a_running_job(home, when):
+    capture.set_mode("auto")
+    old = seed_note()
+    turn("The zebra service listens on port 6543 now")
+    fake = settle([old])
+    inner = fake.fn[when]
+    fake.fn[when] = lambda b: cli.main(["capture", "off"]) or inner(b)
+    capture.run(fake)
+    assert not items("applied") and len(fake.calls) == (1 if when == "haiku" else 2)
+    if when == "haiku":
+        assert capture._db().execute("select count(*) from items").fetchone()[0] == 0
+
+
+def test_a_reply_that_arrives_during_the_model_call_is_still_read(home):
+    turn("The zebra service listens on port 6543 now", reply=None)
+    age("1=1", 86400)
+    seen = []
+
+    def haiku(batch):
+        seen.append([x["agent_reply"] for x in batch])
+        if len(seen) == 1:
+            capture.on_stop({"session_id": "s1", "last_assistant_message": "Pushed zebra 2.0 and merged the PR."})
+        return []
+
+    capture.run(Fake(haiku=haiku))
+    assert seen[0] == [""] and any("Pushed zebra 2.0" in r for batch in seen[1:] for r in batch)
+
+
+def test_listing_the_review_also_purges_after_seven_days(home):
+    turn("my private note about zebra")
+    age("1=1", 8 * 86400)
+    capture._db().execute("delete from meta where k='purged_at'")
+    cli.main(["review"])
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_the_session_hook_itself_runs_the_purge(home):
+    turn("my private note about zebra")
+    capture.set_mode("off")
+    age("1=1", 8 * 86400)
+    capture._db().execute("delete from meta where k='purged_at'")
+    hook = os.path.join(os.path.dirname(capture.__file__), "hook.py")
+    ask = {"hook_event_name": "SessionStart", "session_id": "x", "source": "startup", "cwd": str(home)}
+    env = {**os.environ, "MEMEMO_HOME": str(home)}
+    subprocess.run([sys.executable, "-I", "-S", hook], input=json.dumps(ask).encode(), env=env, capture_output=True)
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
