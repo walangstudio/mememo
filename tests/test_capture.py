@@ -229,9 +229,9 @@ def test_auto_applies_only_safe_project_items(home):
         assert items("waiting") and not items("applied"), i
 
 
-def test_auto_waits_when_replacing_more_than_two_and_when_unsure():
+def test_auto_waits_when_replacing_more_than_one_and_when_unsure():
     capture.set_mode("auto")
-    olds = [seed_note(f"The zebra service listens on port {p}", body=f"b{p}") for p in (1111, 2222, 3333)]
+    olds = [seed_note(f"The zebra service listens on port {p}", body=f"b{p}") for p in (1111, 2222)]
     turn("The zebra service listens on port 6543 now")
     capture.run(settle(olds))
     assert items("waiting") and not items("applied")
@@ -450,7 +450,8 @@ def test_holds_say_why_and_block_auto(monkeypatch):
     ]
     turn("go on", reply="Released rocket 0.2 now")
     capture.run(Fake(haiku=work))
-    assert items("applied") and not items("waiting")  # a reachable remote confirmed the report
+    assert items("waiting") and not items("applied")  # auto never applies the agent's own report
+    assert "Read live from the remote" in capture.listing(capture._db())  # the remote's answer is shown in review
     con = capture._db()
     con.execute("delete from items")
     con.execute("update turns set status='new'")
@@ -693,3 +694,236 @@ def test_prose_replacement_is_proposed_for_review_only_and_says_so():
     assert (
         ix.execute("select count(*) from chunks where path like '%zebra-notes.md' and superseded=1").fetchone()[0] == 1
     )
+
+
+def age(sql_where, seconds, params=()):
+    capture._db().execute(f"update turns set ts=ts-? where {sql_where}", (seconds, *params))
+
+
+def test_short_corrections_are_not_acknowledgements():
+    for t in (
+        "no em dashes",
+        "stop using yarn",
+        "No, port 6543",
+        "no, use pnpm",
+        "yes use pnpm",
+        "continue with zebra only",
+    ):
+        assert capture.clean(t), t
+    for t in (
+        "ok",
+        "no",
+        "stop",
+        "Yes, thanks!",
+        "continue",
+        "go ahead",
+        "yes release it",
+        "continue your work",
+        "hello",
+    ):
+        assert capture.clean(t) == "", t
+
+
+def test_the_newest_reply_less_turn_of_a_session_is_not_consumed_and_a_late_reply_is_examined_once():
+    turn("zebra long task, the port is 6543", reply=None, sid="L")
+    age("session='L'", 7200)
+    fake = Fake(haiku=find("the port is 6543"))
+    capture.run(fake)
+    assert fake.calls == [] and capture._db().execute("select status from turns").fetchone()[0] == "new"
+    capture.on_stop({"session_id": "L", "last_assistant_message": "Released zebra 1.0 and pushed the tag"})
+    capture.run(fake)
+    assert [r["kind"] for r in items()] == ["new_fact"]
+
+
+def test_a_very_old_orphan_is_examined_and_reopens_for_finished_work_only():
+    turn("zebra long task, the port is 6543", reply=None, sid="L")
+    age("session='L'", 8 * 3600)
+    capture.run(Fake(haiku=find("the port is 6543")))
+    assert [r["kind"] for r in items()] == ["new_fact"]
+    capture.on_stop({"session_id": "L", "last_assistant_message": "Released zebra 1.0 and pushed the tag"})
+    both = lambda b: [  # noqa: E731
+        {"n": b[0]["n"], "kind": "new_fact", "claim": "A second user fact", "quote": "zebra long task"},
+        {"n": b[0]["n"], "kind": "state_change", "claim": "zebra 1.0 released", "quote": "Released zebra 1.0"},
+    ]
+    fake = Fake(haiku=both)
+    capture.run(fake)
+    assert sorted(r["kind"] for r in items()) == ["new_fact", "state_change"]  # no second user-side item
+    assert batch_of(fake)[0]["only_state_change"] is True
+
+
+def test_second_stop_updates_the_sessions_newest_turn_not_an_older_one():
+    turn("an interrupted question about zebra", reply=None)
+    turn("the zebra port is 6543", reply="first")
+    capture.on_stop({"session_id": "s1", "last_assistant_message": "second, the latest"})
+    rows = capture._db().execute("select user, reply from turns order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("an interrupted question about zebra", None),
+        ("the zebra port is 6543", "second, the latest"),
+    ]
+
+
+def cli_down(*a):
+    raise capture.CliError("usage limit reached")
+
+
+def test_cli_outage_burns_no_tries_and_backs_off_with_a_growing_delay(capsys):
+    turn("The zebra service listens on port 6543 now")
+    assert capture.run(cli_down) == "ok"
+    con = capture._db()
+    assert con.execute("select tries, status from turns").fetchone()[:] == (0, "new")
+    first = capture._meta(con, "retry_at")
+    assert float(first) > capture.time.time() and "usage limit" in capture._meta(con, "last_error")
+    assert not capture._due(con)
+    assert capture.run(Fake(haiku=find("listens on port 6543"))) == "waiting"
+    capture.run(cli_down, force=True)
+    assert float(capture._meta(con, "retry_at")) - capture.time.time() > float(first) - capture.time.time()
+    assert con.execute("select tries from turns").fetchone()[0] == 0
+    cli.main(["capture", "status"])
+    out = capsys.readouterr().out
+    assert "usage limit" in out and "retries" in out
+    capture.run(Fake(haiku=find("listens on port 6543")), force=True)
+    assert items() and capture._meta(con, "retry_at") in ("", "0", None) and not capture._meta(con, "fails") == "2"
+
+
+def test_unusable_replies_count_tries_but_cli_failures_do_not(monkeypatch):
+    def run_with(proc):
+        monkeypatch.setattr(sys.modules["shutil"], "which", lambda n: "claude")
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: proc)
+        return capture.claude_runner("haiku", "p", {})
+
+    ok = lambda out, rc=0: subprocess.CompletedProcess([], rc, out, "boom")  # noqa: E731
+    for proc in (ok("", 1), ok(json.dumps({"is_error": True, "result": "Not logged in"})), ok("rate limited", 1)):
+        with pytest.raises(capture.CliError):
+            run_with(proc)
+    with pytest.raises(ValueError):
+        run_with(ok(json.dumps({"result": "I cannot do that"})))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("c", 1)))
+    with pytest.raises(capture.CliError):
+        capture.claude_runner("haiku", "p", {})
+    monkeypatch.setattr(sys.modules["shutil"], "which", lambda n: None)
+    with pytest.raises(capture.CliError):
+        capture.claude_runner("haiku", "p", {})
+
+
+def two_items_same_target(old):
+    turn("The zebra service listens on port 6543 now", sid="a")
+    turn("The zebra service now listens on 6544", sid="b")
+    return Fake(
+        haiku=lambda b: [
+            {
+                "n": b[0]["n"],
+                "kind": "new_fact",
+                "claim": "Zebra listens on port 6543",
+                "quote": "listens on port 6543",
+            },
+            {
+                "n": b[1]["n"],
+                "kind": "new_fact",
+                "claim": "Zebra now listens on port 6544",
+                "quote": "now listens on 6544",
+            },
+        ],
+        sonnet=lambda b: [{"n": x["n"], "op": "supersede", "targets": [old], "keep": []} for x in b],
+    )
+
+
+def test_second_item_with_the_same_target_is_rematched_not_applied_in_auto_mode():
+    capture.set_mode("auto")
+    old = seed_note()
+    capture.run(two_items_same_target(old))
+    assert len(items("applied")) == 1
+    (rest,) = [r for r in items() if r["status"] != "applied"]
+    assert rest["status"] == "waiting" and rest["op"] == "unsure"  # matched again against today's notes
+    ix = index.connect()
+    index.sweep(ix)
+    live_new = ix.execute(
+        "select count(*) from chunks where current=1 and superseded=0 and claim like 'Zebra%'"
+    ).fetchone()[0]
+    assert live_new == 1
+
+
+def test_accept_all_sends_a_stale_item_back_to_step_two():
+    old = seed_note()
+    fake = two_items_same_target(old)
+    capture.run(fake)
+    assert len(items("waiting")) == 2
+    cli.main(["review", "accept", "all"])
+    assert len(items("applied")) == 1 and len(items("new")) == 1
+    capture.run(fake)
+    assert len(items("applied")) == 1 and items("waiting")[0]["op"] == "unsure"
+
+
+def test_card_and_body_carry_the_day_the_turn_was_said(home):
+    old = seed_note("The zebra service listens on port 5433")
+    turn("The zebra service listens on port 6543 now")
+    age("1=1", 30 * 86400)
+    capture.run(settle([old]))
+    said = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 30 * 86400))
+    capture.apply(capture._db(), items("waiting")[0]["id"])
+    text = open(os.path.join(store.mem_root(), *items("applied")[0]["path"].split("/")), encoding="utf-8").read()
+    assert f"date: {said}" in text and f"on {said}:" in text
+
+
+def test_an_old_fact_accepted_late_does_not_hide_a_newer_note_or_newer_prose(home):
+    newer = seed_note("The zebra service listens on port 7000")
+    day = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 10 * 86400))
+    path = os.path.join(store.mem_root(), "global", "zebra-notes.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("---\ndescription: zebra notes\n---\n" + day + " The zebra staging port is 5433 on host acme-1.\n")
+    turn("The zebra service listens on port 6543 now")
+    age("1=1", 30 * 86400)
+    capture.run(settle([newer, "global/zebra-notes.md"]))
+    capture.apply(capture._db(), items("waiting")[0]["id"])
+    ix = index.connect()
+    index.sweep(ix)
+    assert ix.execute("select count(*) from chunks where superseded=1").fetchone()[0] == 0
+
+
+def test_a_fact_that_becomes_true_again_is_captured_again():
+    turn("The zebra service listens on port 6543 now", sid="a")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert len(items()) == 1
+    turn("The zebra service listens on port 6543 now", sid="b")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert len(items()) == 1  # still waiting: not duplicated
+    cli.main(["review", "reject", "all"])
+    turn("The zebra service listens on port 6543 now", sid="c")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert len(items()) == 2 and len(items("waiting")) == 1
+    cli.main(["review", "accept", "all"])
+    turn("The zebra service listens on port 6543 now", sid="d")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert len(items()) == 2  # its card is still live
+    capture.undo(capture._db(), items("applied")[0]["id"])
+    turn("The zebra service listens on port 6543 now", sid="e")
+    capture.run(Fake(haiku=find("listens on port 6543")))
+    assert len(items()) == 3
+
+
+def test_auto_never_applies_the_agents_own_report_and_user_pushes_keep_the_hold(monkeypatch):
+    capture.set_mode("auto")
+    lane = store.lane_for(os.getcwd())
+    monkeypatch.setattr(live, "repos", lambda: {lane: "x"})
+    monkeypatch.setattr(live, "block", lambda _l: "<live-git>The remote could not be reached</live-git>")
+    turn("we pushed the zebra release, the tag is v1.2.3", reply="Released and pushed")
+    capture.run(
+        Fake(
+            haiku=lambda b: [
+                {
+                    "n": b[0]["n"],
+                    "kind": "new_fact",
+                    "claim": "The zebra release v1.2.3 was pushed",
+                    "quote": "the tag is v1.2.3",
+                }
+            ]
+        )
+    )
+    (it,) = items("waiting")  # no candidate notes at all: the hold must still be there
+    assert it["op"] == "add" and "remote could not be checked" in it["hold"]
+
+
+def test_named_prefers_the_longer_repo_name():
+    known = {"repos/a/mememo": "x", "repos/a/mememo-v1": "y", "repos/a/zebra": "z", "repos/a/-": "q"}
+    assert live.named("see mememo-v1 for it", known) == ["repos/a/mememo-v1"]
+    assert live.named("mememo only", known) == ["repos/a/mememo"]
+    assert live.named("mememo and zebra", known) == ["repos/a/mememo", "repos/a/zebra"]
