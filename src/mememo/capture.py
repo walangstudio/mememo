@@ -26,8 +26,15 @@ AUTO = re.compile(
     r"|The user forwarded|\[Request interrupted|Reply with|Base directory for this skill|Caveat:)",
     re.I,
 )
+_FILL = (
+    "ok|okay|oks|yes|yep|yeah|sure|thanks?|thank|you|please|pls|now|go|ahead|continue|proceed|done|it|that|this|all"
+    "|good|great|fine|cool|nice|perfect|lgtm|then|and|so|release|merge|push|commit|ship|do|work|your|on|with"
+)
+# "no" and "stop" are acknowledgements only alone: "no em dashes" and "stop using yarn" are corrections
 ACK = re.compile(
-    r"^\W*(?:ok(?:ay|s)?|yes|no|go|hi|continue|done|thanks?|proceed|sure|yep|stop|pause)\b(?:\W+\w+){0,2}\W*$", re.I
+    rf"^\W*(?:(?:ok(?:ay|s)?|yes|yep|yeah|sure|go|hi|hello|continue|done|thanks?|proceed|pause|great|cool|nice|perfect|lgtm)"
+    rf"(?:\W+(?:{_FILL})){{0,3}}|no|stop)\W*$",
+    re.I,
 )
 DONE = re.compile(
     r"\b(?:merged|released|pushed|deployed|committed|installed|migrated|moved to|tagged|is live|published"
@@ -40,20 +47,24 @@ _OPEN = re.compile(r"<[A-Za-z]\w*[-_][\w-]*(?:\s[^>]*)?>.*\Z", re.S)
 _CLOSE = re.compile(r"</[A-Za-z]\w*[-_][\w-]*\s*>")
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
-SCHEMA_VERSION = 3
+ORPHAN_AGE = 6 * 3600  # a reply-less newest turn this old is not a running task any more
+SCHEMA_VERSION = 4
 MIGRATE = (
     "alter table items add column unclear int default 0",
     "alter table items add column near text default '[]'",
     "alter table turns add column suspect int default 0",
+    "alter table turns add column user_done int default 0",
+    "alter table items add column evidence text default ''",
 )
 SCHEMA = """
 create table if not exists turns(id integer primary key, session text, lane text, ts real, user text, reply text,
-  status text default 'new', tries int default 0, suspect int default 0);
+  status text default 'new', tries int default 0, suspect int default 0, user_done int default 0);
 create table if not exists items(id integer primary key, turn int, ts real, date text, lane text, kind text,
   who text, type text, claim text, quote text, key text unique, status text default 'new', op text,
   targets text default '[]', keep text default '[]', hold text default '', tries int default 0, token text,
-  card text, path text, unclear int default 0, near text default '[]');
+  card text, path text, unclear int default 0, near text default '[]', evidence text default '');
 create table if not exists calls(day text primary key, n int);
+create table if not exists meta(k text primary key, v text);
 """
 
 ONE = """You triage turns between a developer and a coding agent for a long-term memory. Return an item for a turn only if it holds one of:
@@ -62,6 +73,7 @@ rule: the USER states a lasting preference or instruction for future work ("alwa
 new_fact: the USER states a durable fact (where something is, who, what was decided, how it works).
 state_change: the AGENT's reply reports a finished outcome that changes project state (merged, released, deployed, committed, moved). Use it when finished_work_regex_matched is true or the reply clearly says so.
 Several turns may be about the same thing (successive versions, repeated corrections): return only the final state, on the last such turn.
+When only_state_change is true the user's side of the turn was already handled: return only state_change items for it.
 Return nothing for ordinary task requests, questions, approvals and chatter.
 agent_before is the agent's previous message: context to understand what the user refers to, never evidence and never a source for a quote. user may be empty (an automated or skipped message); then only state_change is possible.
 claim = the thing to remember, one sentence, using only what was said. The claim must name its project or subject so it makes sense on its own: use `project` when it is given, else the name used in the text. If you still cannot tell which project or subject the turn is about, set unclear to true.
@@ -121,6 +133,10 @@ SCHEMA2 = {
 
 class Capped(Exception):
     pass
+
+
+class CliError(Exception):
+    """The model CLI itself failed (missing, offline, rate limited, timed out, not logged in): nothing was wrong with the data."""
 
 
 def _path(name):
@@ -217,14 +233,21 @@ def on_stop(data):
         return
     con = _db()
     row = con.execute(
-        "select id, status from turns where session=? and reply is null order by id desc limit 1",
-        (data.get("session_id") or "",),
+        "select id, status, reply from turns where session=? order by id desc limit 1", (data.get("session_id") or "",)
     ).fetchone()
     if row:
         reply = store.redact(data.get("last_assistant_message") or "")[-3000:]
+        status, finished = row["status"], bool(DONE.search(reply))
         # a skipped message with finished work in the reply stays, so only state_change can come from it
-        status = "new" if row["status"] == "skip" and DONE.search(reply) else row["status"]
-        con.execute("update turns set reply=?, status=? where id=?", (reply, status, row["id"]))
+        if status == "skip" and finished:
+            status = "new"
+        # analysed before its reply came: only the finished work is left to find, the user side is done
+        reopen = status == "done" and finished and reply != row["reply"]
+        con.execute(
+            "update turns set reply=?, status=?, user_done=user_done or ?, tries=case when ? then 0 else tries end"
+            " where id=?",
+            (reply, "new" if reopen else status, int(reopen), int(reopen), row["id"]),
+        )
     go = _due(con)
     con.close()
     if go:
@@ -243,13 +266,37 @@ def _lock_fresh(p):
         return False
 
 
+_ELIGIBLE = (
+    "t.status='new' and t.tries<? and (t.reply is not null or (t.ts<? and (t.ts<?"
+    " or exists (select 1 from turns n where n.session=t.session and n.id>t.id))))"
+)
+
+
+def _eligible_args():
+    now = time.time()
+    return MAX_TRIES, now - DUE_AGE, now - ORPHAN_AGE
+
+
+def _meta(con, key):
+    r = con.execute("select v from meta where k=?", (key,)).fetchone()
+    return r[0] if r else None
+
+
+def _set_meta(con, **kv):
+    for k, v in kv.items():
+        con.execute("insert into meta values(?,?) on conflict(k) do update set v=excluded.v", (k, str(v)))
+
+
 def _due(con):
-    n, oldest = con.execute(
-        "select count(*), min(ts) from turns where status='new' and tries<?", (MAX_TRIES,)
-    ).fetchone()
-    more = con.execute("select 1 from items where status='new'").fetchone()
+    n, oldest = con.execute(f"select count(*), min(t.ts) from turns t where {_ELIGIBLE}", _eligible_args()).fetchone()
+    more = con.execute("select 1 from items where status='new' and tries<?", (MAX_TRIES,)).fetchone()
     ready = n >= DUE_TURNS or (n and time.time() - oldest > DUE_AGE) or more
-    return bool(ready) and _calls_today(con) < DAILY_CALLS and not _lock_fresh(_path("capture.lock"))
+    return (
+        bool(ready)
+        and _calls_today(con) < DAILY_CALLS
+        and time.time() >= float(_meta(con, "retry_at") or 0)
+        and not _lock_fresh(_path("capture.lock"))
+    )
 
 
 def spawn():
@@ -302,25 +349,37 @@ def claude_runner(model, prompt, schema):
 
     exe = shutil.which("claude")
     if not exe:
-        raise RuntimeError("claude CLI not found")
+        raise CliError("claude CLI not found")
     cwd = _path("capture-cwd")
     os.makedirs(cwd, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE")}
     env[GUARD] = "1"
-    p = subprocess.run(
-        [exe, "-p", "--model", model, "--restricted", "--tools", "", "--strict-mcp-config"]
-        + ["--permission-prompts", "none", "--no-session-persistence", "--output-format", "json"]
-        + ["--json-schema", json.dumps(schema)],
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        cwd=cwd,
-        env=env,
-        timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return json.loads(p.stdout)["structured_output"]
+    try:
+        p = subprocess.run(
+            [exe, "-p", "--model", model, "--restricted", "--tools", "", "--strict-mcp-config"]
+            + ["--permission-prompts", "none", "--no-session-persistence", "--output-format", "json"]
+            + ["--json-schema", json.dumps(schema)],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=cwd,
+            env=env,
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise CliError(f"{type(e).__name__}: {e}") from e
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        out = None
+    if p.returncode or out is None or out.get("is_error"):
+        said = (out or {}).get("result") if isinstance(out, dict) else None
+        raise CliError(f"exit {p.returncode}: {str(said or p.stderr or p.stdout)[:200].strip()}")
+    if "structured_output" not in out:
+        raise ValueError("the reply had no structured_output")
+    return out["structured_output"]
 
 
 def _ask(con, runner, model, prompt, schema):
@@ -334,10 +393,16 @@ def _ask(con, runner, model, prompt, schema):
         os.utime(_path("capture.lock"))
     try:
         out = runner(model, prompt, schema)
-        return out if isinstance(out, dict) and isinstance(out.get("items"), list) else None
-    except Exception as e:  # a failed call leaves its rows waiting for a bounded retry
+    except CliError as e:  # not the data's fault: no try is spent, and the next attempt waits longer
+        fails = int(_meta(con, "fails") or 0) + 1
+        wait = min(300 * 2 ** (fails - 1), 6 * 3600)
+        _set_meta(con, fails=fails, retry_at=time.time() + wait, last_error=str(e)[:200], last_error_at=time.time())
+        raise
+    except Exception as e:  # a reply that arrived but cannot be used counts as a try
         _log(f"model call failed: {type(e).__name__}: {e}")
         return None
+    _set_meta(con, fails=0, retry_at=0)
+    return out if isinstance(out, dict) and isinstance(out.get("items"), list) else None
 
 
 def _quoted(quote, text):
@@ -375,9 +440,9 @@ def _project(r, before):
 def _step1(con, runner):
     while True:
         rows = con.execute(
-            "select id, session, lane, user, reply, suspect from turns where status='new' and tries<? and (reply is not null or ts<?)"
-            " order by id limit ?",
-            (MAX_TRIES, time.time() - DUE_AGE, BATCH1),
+            f"select t.id, t.session, t.lane, t.user, t.reply, t.suspect, t.ts, t.user_done from turns t where {_ELIGIBLE}"
+            " order by t.id limit ?",
+            (*_eligible_args(), BATCH1),
         ).fetchall()
         if not rows:
             return
@@ -390,6 +455,7 @@ def _step1(con, runner):
                 "user": r["user"][:1400],
                 "agent_reply": (r["reply"] or "")[-900:],
                 "finished_work_regex_matched": bool(DONE.search(r["reply"] or "")),
+                "only_state_change": bool(r["user_done"]),
             }
             for r in rows
         ]
@@ -406,9 +472,18 @@ def _step1(con, runner):
         con.execute(f"update turns set status='done' where id in ({','.join('?' * len(ids))})", ids)
 
 
+def _card_live(cid):
+    ix = index.connect()
+    return bool(ix.execute("select 1 from chunks where card_id=? and current=1 and superseded=0", (cid,)).fetchone())
+
+
 def _make_item(con, turn, it):
     kind = it.get("kind")
-    text = turn["user"] if kind in USER_KINDS else turn["reply"] if kind == "state_change" else None
+    text = (
+        turn["reply"]
+        if kind == "state_change"
+        else turn["user"] if kind in USER_KINDS and not turn["user_done"] else None
+    )
     claim = store.redact(norm(it.get("claim") or ""))[:300]
     quote = norm(it.get("quote") or "")
     if text is None or not claim or not _quoted(quote, text):
@@ -420,13 +495,18 @@ def _make_item(con, turn, it):
     except Exception as e:
         _log(f"repo lookup failed: {type(e).__name__}: {e}")
     key = hashlib.sha256(f"{lane}\0{claim.lower()}".encode()).hexdigest()
+    old = con.execute("select id, status, card from items where key=?", (key,)).fetchone()
+    if old:  # only a fact that is still pending or still live counts as already captured
+        if old["status"] in ("new", "waiting") or (old["status"] == "applied" and _card_live(old["card"])):
+            return
+        con.execute("update items set key=? where id=?", (f"{key}#{old['id']}", old["id"]))
     con.execute(
         "insert or ignore into items(turn, ts, date, lane, kind, who, type, claim, quote, key, token, unclear)"
         " values(?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             turn["id"],
             time.time(),
-            time.strftime("%Y-%m-%d"),
+            time.strftime("%Y-%m-%d", time.localtime(turn["ts"])),
             lane,
             kind,
             "user" if kind in USER_KINDS else "agent",
@@ -537,8 +617,12 @@ def _evidence(it, suspect):
         why.append("the remote could not be checked")
     if "could not be reached" in block:
         why.append("the remote could not be checked")
-    elif not block and it["kind"] == "state_change":
-        why.append("the agent's own report, not confirmed by the remote")
+    elif it["kind"] == "state_change":  # the remote answering is not the remote confirming this claim
+        why.append(
+            "the agent's own report: the remote's answer is shown below, check that it matches"
+            if block
+            else "the agent's own report, not confirmed by the remote"
+        )
     if it["unclear"]:
         why.append("unclear which project this is about")
     if suspect and it["who"] == "user":
@@ -575,6 +659,7 @@ def _prepare(con, ix, r, notes):
     """The question for the model about one item, or None when the code settled it alone (no similar note)."""
     user, suspect = con.execute("select user, suspect from turns where id=?", (r["turn"],)).fetchone()
     block, hold = _evidence(r, suspect)
+    con.execute("update items set evidence=? where id=?", (block[:2000], r["id"]))
     cands = _candidates(ix, f"{r['claim']} {user[:600]}", r["lane"])
     if not cands:
         _settle(con, r["id"], "add", [], [], hold)
@@ -642,15 +727,28 @@ def _auto_ok(con, ix, r):
     kinds = {t: ix.execute("select type from chunks where card_id=? and current=1", (t,)).fetchone() for t in targets}
     return (
         r["type"] == "project"
+        and r["kind"] != "state_change"  # the agent's own report: the user decides
         and r["op"] in ("add", "supersede")
         and not r["hold"]
         and all(t.startswith("m-") for t in targets)  # prose files are for the user to decide
-        and len(targets) <= 2
+        and len(targets) <= 1
         and all(k and k[0] not in ("user", "feedback") for k in kinds.values())
     )
 
 
-def run(runner=None):
+def _auto_round(con, ids):
+    ix = index.connect()
+    for r in con.execute(
+        f"select * from items where status='waiting' and id in ({','.join(map(str, ids))})"
+    ).fetchall():
+        try:
+            if _auto_ok(con, ix, r):
+                apply(con, r["id"])
+        except Exception as e:
+            _log(f"auto apply {r['id']} failed: {e}")
+
+
+def run(runner=None, force=False):
     mode = get_mode()
     if os.environ.get(GUARD) or mode == "off":
         return "off"
@@ -658,26 +756,35 @@ def run(runner=None):
         if not got:
             return "busy"
         con, settled = _db(), []
-        for step in (
-            lambda: _step1(con, runner or claude_runner),
-            lambda: _step2(con, runner or claude_runner, settled),
-        ):
-            try:
-                step()
-            except Capped:
-                _log("daily call cap reached")
-            except Exception as e:  # the next step and the lock release must still happen
-                _log(f"step failed: {type(e).__name__}: {e}")
-        if mode == "auto" and settled:
-            ix = index.connect()
-            for r in con.execute(
-                f"select * from items where status='waiting' and id in ({','.join(map(str, settled))})"
-            ).fetchall():
+        if not force and time.time() < float(_meta(con, "retry_at") or 0):
+            con.close()
+            return "waiting"
+
+        def go(*steps):
+            for step in steps:
                 try:
-                    if _auto_ok(con, ix, r):
-                        apply(con, r["id"])
-                except Exception as e:
-                    _log(f"auto apply {r['id']} failed: {e}")
+                    step()
+                except Capped:
+                    _log("daily call cap reached")
+                except CliError as e:
+                    _log(f"model CLI failed, backing off: {e}")
+                    return
+                except Exception as e:  # the next step and the lock release must still happen
+                    _log(f"step failed: {type(e).__name__}: {e}")
+
+        go(lambda: _step1(con, runner or claude_runner), lambda: _step2(con, runner or claude_runner, settled))
+        for _ in range(2):
+            if mode != "auto" or not settled:
+                break
+            todo, settled = settled, []
+            _auto_round(con, todo)
+            if not con.execute(
+                f"select 1 from items where status='new' and id in ({','.join(map(str, todo))})"
+            ).fetchone():
+                break
+            go(lambda: _step2(con, runner or claude_runner, settled))  # sent back: matched again against today's notes
+        if mode == "auto" and settled:
+            _auto_round(con, settled)
         con.execute("delete from turns where status in ('done','failed') and ts<?", (time.time() - 7 * 86400,))
         con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,))
         con.close()
@@ -704,10 +811,22 @@ def apply(con, iid, replaces=None):
         if found:  # a crash after the write, before the status update
             cid, rel = found
         else:
+            seen = {}
             for t in targets:
                 what = "card_id=?" if t.startswith("m-") else "path=? and card_id is null"
-                if not ix.execute(f"select 1 from chunks where {what} and current=1", (t,)).fetchone():
-                    raise ValueError(f"#{iid}: the note {t} is gone; reject this one")
+                seen[t] = ix.execute(
+                    f"select max(coalesce(date, '')) from chunks where {what} and current=1 and superseded=0", (t,)
+                ).fetchone()
+            gone = [t for t, d in seen.items() if d is None or d[0] is None]
+            if gone:  # replaced or deleted since it was matched: two contradicting notes must not both stay live
+                con.execute(
+                    "update items set status='new', tries=0, op=null, targets='[]', keep='[]', near='[]' where id=?",
+                    (iid,),
+                )
+                return f"#{iid}: {', '.join(gone)} changed since it was matched; it is matched again by the next `mememo capture run`"
+            # a note newer than what was said must not be hidden by it (prose is handled by the index's date rule)
+            newer = [t for t, d in seen.items() if t.startswith("m-") and d[0] > r["date"]]
+            targets = [t for t in targets if t not in newer]
             who = "The user said" if r["who"] == "user" else "The agent reported"
             body = "\n".join([f'{who} on {r["date"]}: "{r["quote"]}"'] + [f"> {k}" for k in json.loads(r["keep"])])
             cid, path = store.add_card(
@@ -718,6 +837,7 @@ def apply(con, iid, replaces=None):
                 body,
                 supersedes=", ".join(targets) or None,
                 src=src,
+                date=r["date"],
             )
             rel = os.path.relpath(path, store.mem_root()).replace(os.sep, "/")
         _finish(con, iid, cid, rel)
@@ -810,6 +930,9 @@ def listing(con):
                 out.append(f"  to replace one: mememo review accept {r['id']} --replaces <card id above>")
         if r["hold"]:
             out.append(f"  check before accepting: {r['hold']}")
+        if r["evidence"]:
+            shown = [re.sub(r"</?live-git[^>]*>", "", x).strip() for x in r["evidence"].splitlines()]
+            out += ["  remote: " + x for x in shown if x][:8]
     return "\n".join(out)
 
 
@@ -839,13 +962,24 @@ def cmd_capture(a):
     if a.action in ("on", "auto", "off"):
         set_mode("review" if a.action == "on" else a.action)
     elif a.action == "run":
-        print(run())
+        print(run(force=True))
         return
     con = _db()
 
     def n(table, status):
         return con.execute(f"select count(*) from {table} where status=?", (status,)).fetchone()[0]
 
+    err = _meta(con, "last_error")
+    if err and int(_meta(con, "fails") or 0):
+        at = float(_meta(con, "retry_at") or 0)
+        print(
+            f"last error: {err} ({_meta(con, 'fails')} in a row); "
+            + (
+                f"retries after {time.strftime('%H:%M', time.localtime(at))}"
+                if at > time.time()
+                else "retries on the next trigger"
+            )
+        )
     print(
         f"capture {get_mode()}  turns waiting {n('turns', 'new')}  items waiting for review {n('items', 'waiting')}"
         f"  model calls today {_calls_today(con)}/{DAILY_CALLS}"

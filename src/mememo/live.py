@@ -63,9 +63,10 @@ def remember(cwd):
 
 
 def named(text, known):
-    """The known repos whose folder name appears as a word in text."""
+    """The known repos whose folder name appears as words in text. A name inside a longer named one (mememo, mememo-v1) loses."""
     words = set(re.findall(r"[a-z0-9]+", text.lower()))
-    return [k for k in known if set(re.findall(r"[a-z0-9]+", k.rsplit("/", 1)[1])) <= words]
+    hit = {k: w for k in known if (w := set(re.findall(r"[a-z0-9]+", k.rsplit("/", 1)[1]))) and w <= words}
+    return [k for k, w in hit.items() if not any(w < o for o in hit.values())]
 
 
 def wanted(prompt, lane):
