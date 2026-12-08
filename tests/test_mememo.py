@@ -770,16 +770,53 @@ def test_more_secret_shapes_are_found():
         "curl --user 'admin:hunter22' https://x",
         "https://hooks.slack.com/services/" + "T00000000/B00000000/abcdefghijklmnop",
         'password = "correct horse battery"',
+        "password = 'my$ecret'",
+        "Authorization: Basic ajpqampq",
+        "curl -H 'authorization: basic YTpi' https://x",
+        "curl --user 'admin:pa$word' https://x",
+        "curl -u $USER:hunter22 https://x",
+        "curl -sSu admin:hunter22 https://x",
+        "xapp-" + "1-A0000000000-1111111111111-abcdef0123456789",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ):
         assert store.find_secret(bad), bad
-    for fine in ("curl -u $USER:$PASS https://x", "docker run -u 1000:1000 app", "Authorization: Basic auth is used"):
+    for fine in (
+        "curl -u $USER:$PASS https://x",
+        "docker run -u 1000:1000 app",
+        "Authorization: Basic auth is used",
+        "Authorization: Basic Authentication is supported",
+        "Authorization: Basic credentials are required",
+        'curl -u "admin:${PASS}" https://x',
+        "curl -u 'admin:$PASS' https://x",
+        'password = "$(cat file)"',
+        'password = "required"',
+        'password="changeme"',
+        "curl -u user:password https://x",
+        "curl -u 'user:<password>' https://x",
+    ):
         assert not store.find_secret(fine), fine
 
 
 def test_a_private_key_is_removed_whole():
-    key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----"
-    assert store.redact(f"a\n{key}\nb") == "a\n[REDACTED]\nb"
-    assert store.redact("a\n" + key[:60]) == "a\n[REDACTED]"
+    rows = "\n".join(["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ" + "Ab+/" * 5] * 4)
+    for kind in ("OPENSSH PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"):
+        key = f"-----BEGIN {kind}-----\n{rows}\n-----END {kind}-----"
+        assert store.redact(f"a\n{key}\nb") == "a\n[REDACTED]\nb"
+        assert store.redact("a " + " ".join(key.split("\n")) + " b") == "a [REDACTED] b"
+        assert store.redact("a\n" + key[:200]) == "a\n[REDACTED]"  # cut off
+
+
+def test_a_note_that_only_mentions_a_key_header_keeps_its_text():
+    text = "A PEM file starts with -----BEGIN PRIVATE KEY-----\nRotate the zebra certificate every March"
+    assert store.redact(text) == "A PEM file starts with [REDACTED]\nRotate the zebra certificate every March"
+
+
+def test_many_key_headers_stay_fast():
+    import time
+
+    t = time.perf_counter()
+    store.redact("-----BEGIN PRIVATE KEY-----\n" * 20000)
+    assert time.perf_counter() - t < 3
 
 
 def test_a_busy_index_still_gives_the_session_its_digest(monkeypatch):

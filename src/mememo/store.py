@@ -1,5 +1,6 @@
 """Memory files: paths, lanes, frontmatter, cards, secrets. Stdlib only (hook path)."""
 
+import binascii
 import contextlib
 import hashlib
 import os
@@ -16,20 +17,28 @@ _PASS = r"(?:passwords?|passwd|pwd)"
 _KEY = r"(?:secret|token|api_?key|access_?key|private_?key)"
 _VALUE = r"(?:(?=[^\s\"'`]{0,200}\d)[^\s\"'`,;<>${}()*]{6,}|[^\s\"'`,;<>${}()*]{16,})"
 _PLAIN = r"(?![\d.,:/TZ-]+(?:[\s)\"'`,;]|$))"  # a count, date or time: "max_token: 128000"
+_NOT_VAR = r"(?!\$(?:[A-Z_][A-Z0-9_]*'|[{(]))"  # '$PASS' and '${x}' are placeholders, '$ecret' is a password
+_REAL = (
+    r"(?!<|(?i:required|optional|string|change[-_]?me|password|passwd|pass|secret|example|x+|\*+|\.+)(?:[\s\"']|\Z))"
+)
+_BASIC = re.compile(r"(?i)\bAuthorization[\"']?\s{0,9}[:=]\s{0,9}[\"']?Basic\s{1,9}([A-Za-z0-9+/]{4,}={0,2})")
 _SECRETS = [
     re.compile(p)
     for p in (
         r"AKIA[0-9A-Z]{16}",
         r"gh[pousr]_[A-Za-z0-9]{36}",
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
-        r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,30}PRIVATE KEY-----|\Z)",
+        # through its END line, or over the base64 lines of a cut-off key; a bare header in prose hides nothing else
+        r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN)[\s\S]){0,20000}?"
+        r"-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----|(?:\s+[A-Za-z0-9+/=]{16,})+(?:\s+[A-Za-z0-9+/=]+\Z)?)?",
+        r"\bxapp-[A-Za-z0-9-]{20,}",
         r"github_pat_[A-Za-z0-9_]{20,}",
         r"glpat-[A-Za-z0-9_-]{20,}",
         r"\bhf_[A-Za-z0-9]{30,}",
         r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
-        r"(?i:Authorization:\s{0,9}Basic)\s{1,9}(?=\S{0,200}[A-Z0-9=])[A-Za-z0-9+/]{8,}={0,2}",
-        r"\bcurl\b[^\n]{0,300}?\s(?:-u|--user)[ =]?[\"']?[^\s:\"'$]{1,100}:[^\s\"'$]{3,}",
-        r"(?i)password\s{0,9}=\s{0,9}(?:\"[^\"\n$]{6,200}\"|'[^'\n$]{6,200}')",
+        rf"\bcurl\b[^\n]{{0,300}}?\s(?:-[A-Za-z]{{0,8}}u|--user)[ =]?(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL}[^'\n]{{3,}}'"
+        rf"|\"?[^\s:\"']{{1,100}}:(?!\$){_REAL}[^\s\"']{{3,}})",
+        rf"(?i:password)\s{{0,9}}=\s{{0,9}}(?:\"(?!\$){_REAL}[^\"\n]{{6,200}}\"|'{_NOT_VAR}{_REAL}[^'\n]{{6,200}}')",
         r"://[^\s:/@]{0,200}:[^\s@/]{1,200}@\S+",
         r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{0,200}:[^\s@]{1,200}@\S+",
         r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
@@ -243,18 +252,26 @@ def chunks(path, text):
             }
 
 
+def _is_basic(m):
+    """Basic credentials are base64 of user:password; "Basic Authentication" is prose."""
+    try:
+        return b":" in binascii.a2b_base64(m[1].rstrip("=") + "=" * (-len(m[1].rstrip("=")) % 4))
+    except ValueError:
+        return False
+
+
 def find_secret(text):
     for rx in _SECRETS:
         m = rx.search(text)
         if m:
             return m.group(0)
-    return None
+    return next((m.group(0) for m in _BASIC.finditer(text) if _is_basic(m)), None)
 
 
 def redact(text):
     for rx in _SECRETS:
         text = rx.sub("[REDACTED]", text)
-    return text
+    return _BASIC.sub(lambda m: "[REDACTED]" if _is_basic(m) else m.group(0), text)
 
 
 def refs(supersedes):

@@ -807,8 +807,8 @@ def test_unusable_replies_count_tries_but_cli_failures_do_not(monkeypatch):
 
 
 def two_items_same_target(old):
-    turn("The zebra service listens on port 6543 now", sid="a")
-    turn("The zebra service now listens on 6544", sid="b")
+    turn("Zebra listens on port 6543", sid="a")
+    turn("Zebra now listens on port 6544", sid="b")
     return Fake(
         haiku=lambda b: [
             {
@@ -821,7 +821,7 @@ def two_items_same_target(old):
                 "n": b[1]["n"],
                 "kind": "new_fact",
                 "claim": "Zebra now listens on port 6544",
-                "quote": "now listens on 6544",
+                "quote": "now listens on port 6544",
             },
         ],
         sonnet=lambda b: [{"n": x["n"], "op": "supersede", "targets": [old], "keep": []} for x in b],
@@ -1276,3 +1276,48 @@ def test_auto_saves_only_what_the_users_own_words_say(home, claim, saved):
     sonnet = lambda b: [{"n": x["n"], "op": "add", "targets": [], "keep": []} for x in b]  # noqa: E731
     capture.run(Fake(haiku=haiku, sonnet=sonnet))
     assert (len(items("applied")), len(items("waiting"))) == ((1, 0) if saved else (0, 1))
+
+
+@pytest.mark.parametrize(
+    "user, claim, saved",
+    [
+        ("The zebra service must not expose port 6543", "The zebra service must expose port 6543", False),
+        ("zebra replaces rocket", "rocket replaces zebra", False),
+        ("It is wrong that zebra exposes port 6543", "zebra exposes port 6543", False),
+        ("Zebra exposes port 6543?", "Zebra exposes port 6543", False),
+        ("zebra keeps logs for <30 days", "zebra keeps logs for 30 days", False),
+        ("btw the zebra service exposes port 6543 now.", "Zebra service exposes port 6543", True),
+    ],
+)
+def test_auto_never_changes_what_the_user_said(home, user, claim, saved):
+    capture.set_mode("auto")
+    turn(user)
+    capture.run(Fake(haiku=lambda b: [{"n": x["n"], "kind": "new_fact", "claim": claim, "quote": user} for x in b]))
+    assert (len(items("applied")), len(items("waiting"))) == ((1, 0) if saved else (0, 1))
+
+
+def test_an_older_queue_is_cleaned_and_its_replacements_are_matched_again(home):
+    token = "github_" + "pat_" + "a" * 35
+    old = seed_note(body=chr(10).join([*(f"line {i} " + "word " * 20 for i in range(30)), "Keep the firewall closed."]))
+    turn("The zebra service listens on port 6543 now")
+    capture.run(settle([old]))
+    turn("and another thing about zebra", sid="s2")
+    con = capture._db()
+    key = "[REDACTED] b3BlbnNzaC1rZXk -----END OPENSSH PRIVATE KEY-----"
+    con.execute("update turns set user=?, reply=? where session='s2'", (f"zebra uses {token}", f"x {key} y"))
+    con.execute("update items set keep='[]', evidence=?", (token,))
+    con.execute("pragma user_version=4")
+    con.close()
+    con = capture._db()
+    assert not items("waiting") and len(items("new")) == 1
+    dump = " ".join(str(tuple(r)) for t in ("turns", "items") for r in con.execute(f"select * from {t}"))
+    assert token not in dump and "b3Blbn" not in dump
+    fake = settle([old])
+    capture.run(fake)
+    assert token not in " ".join(fake.prompts)
+    (it,) = items("waiting")
+    capture.apply(con, it["id"])
+    ix = index.connect()
+    index.sweep(ix)
+    (body,) = ix.execute("select group_concat(body) from chunks where card_id=?", (items("applied")[0]["card"],))
+    assert "Keep the firewall closed." in body[0]
