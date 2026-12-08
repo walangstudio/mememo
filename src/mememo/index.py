@@ -37,8 +37,12 @@ def connect(readonly=False):
         return con
     os.makedirs(store.home(), exist_ok=True)
     con = sqlite3.connect(db_path(), timeout=5, isolation_level=None)
-    con.execute("pragma journal_mode=wal")
-    con.executescript(SCHEMA)
+    try:
+        con.execute("pragma journal_mode=wal")
+        con.executescript(SCHEMA)
+    except sqlite3.Error:
+        con.close()  # Windows cannot delete a damaged file that is still open
+        raise
     return con
 
 
@@ -213,7 +217,20 @@ def _sweep(con, root, now):
 
 def reindex():
     """Rebuild from files, in place: other tables (the vectors) and open connections survive. Old (deleted/edited-away)
-    chunks survive only in history/ snapshots."""
+    chunks survive only in history/ snapshots. A damaged database is replaced."""
+    try:
+        return _rebuild()
+    except sqlite3.OperationalError:  # locked or busy, not damaged
+        raise
+    except sqlite3.DatabaseError:
+        pass
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(db_path() + suffix):
+            os.remove(db_path() + suffix)
+    return sweep()
+
+
+def _rebuild():
     con = connect()
     try:
         con.execute("begin immediate")
