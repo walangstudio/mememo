@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0 - 2026-12-08
+
+Optional search by meaning, optional capture, and separate memories per project. Everything new is off until you turn it on.
+
+- `mememo vectors on` (extra `mememo[vectors]`): finds notes asked with other words through a small local model in a background process. Keyword results stay the fallback. "Latest" questions keep their newest-first path and only ask by meaning when it finds nothing.
+- `mememo capture on`: corrections, facts, rules and finished work from your turns are matched to the note they replace and queued for `mememo review`. `capture auto` applies only project facts you stated, one replaced note at a time. Cards carry the day something was said, and an older statement never replaces a newer note.
+- `mememo install --home <folder>` binds hooks and the advertised commands to one memory. A global install stays silent in a project bound to another one, also when that project's settings file is damaged.
+- `mememo notes <repo|lane> [--json]` lists every live note about a project.
+- `mememo sweep --rebuild` rebuilds in place and replaces a damaged index.
+- Query words ending in "-ing" match the same notes as the index does.
+- `bench/recall.py` measures recall on an invented corpus, with floors in the tests.
+
 ## 2.2.0 - 2026-12-08
 
 Branches and tags are read from the remote before answering, not from a note.

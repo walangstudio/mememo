@@ -59,10 +59,29 @@ def _session_start(data):
     con.close()
     if vectors.config() and not vectors.alive(vectors.BUDGET):  # so the first prompt of the session already finds it
         vectors.start()
+    try:
+        if os.path.exists(os.path.join(store.home(), "capture.db")):
+            from mememo import capture
+
+            ctx += capture.notice()
+    except Exception as e:
+        _log(f"ERROR capture {type(e).__name__}: {e}")
     return ctx, 0
 
 
+def _capture(name, data):
+    try:  # capture must never cost the agent a note, nor a single import while it is off
+        if os.path.exists(os.path.join(store.home(), "capture.mode")):
+            from mememo import capture
+
+            getattr(capture, name)(data)
+    except Exception as e:
+        _log(f"ERROR capture {type(e).__name__}: {e}")
+
+
 def main():
+    if os.environ.get("MEMEMO_CAPTURE_CHILD"):  # the capture model's own session
+        return
     t = time.perf_counter()
     data = json.loads(sys.stdin.buffer.read() or b"{}")
     if binding.yields(data, DEFAULT_HOME):
@@ -70,6 +89,7 @@ def main():
     event = data.get("hook_event_name", "")
     ctx, n = "", 0
     if event == "UserPromptSubmit":
+        _capture("record_prompt", data)
         if (data.get("prompt") or "").lstrip().startswith("/"):
             return
         ctx, n = _prompt(data)
@@ -77,6 +97,7 @@ def main():
         ctx, n = _session_start(data)
     elif event == "Stop":
         index.sweep()
+        _capture("on_stop", data)
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
         sys.stdout.buffer.write(json.dumps(out).encode())
