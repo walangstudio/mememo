@@ -208,3 +208,11 @@ E2E trials with `claude -p`, isolated settings + MEMEMO_HOME, auto memory off, n
 | save then recall in a new session | saved via `mememo add` after a search; recalled |
 | update via agent (5433 -> 6543 -> 7000) | superseded correctly; after protocol fix, carried "Postgres 16" forward |
 Fixes found by trials: body embellishment (protocol now: record only what was said); supersede dropped a still-true fact (protocol now: carry forward).
+
+## 13. Revision 2026-12-08: sources decide (status: in progress)
+
+Memory kept serving branch and release state that had changed. Volatile facts are now read from the source when asked.
+
+- Exception to tie-breaker 1: a prompt about where a known repo stands runs `git ls-remote` in the hook, 6 s limit, reused for 2 minutes. Everything else stays offline. Completed in 2.2.0 (`live.py`).
+- Vectors (section 2 "revisit if blind set hit@5 < 0.8"): keyword search scored 10/44 on reworded blind questions, mdbr-leaf-ir + keywords 35/44. Optional extra, background process that keeps the model loaded, keyword fallback. Not started.
+- Jira, Confluence and Bitbucket PRs come through the agent's own MCP integrations, not through mememo.

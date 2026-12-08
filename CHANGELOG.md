@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0 - 2026-12-08
+
+Branches and tags are read from the remote before answering, not from a note.
+
+- A prompt that asks where a known repo stands ("latest version", "is it pushed", "which branches") gets a `<live-git>` block above the notes: default branch, newest tag, remote branches newest first, local branches that are not on the remote. It tells the agent that the remote wins and to replace the note that disagrees.
+- If the remote does not answer within 6 seconds, the block says so and gives the time of the last check.
+- Known repos are learned at session start: the checkout you are in, or the ones directly below the folder you start in. Git runs with your existing access and never prompts. Nothing is fetched or written to the checkout.
+- Only those prompts wait for the network (about 3 s here, reused for 2 minutes unless you push or fetch). All others are as fast as before.
+- `mememo live [repo]` prints the same check for any agent or script.
+
 ## 2.1.0 - 2026-12-08
 
 Recall answers "what is the latest" from the newest note instead of the best-worded one.
