@@ -94,9 +94,9 @@ def _index_file(con, rel, text, now, mtime, redate=False):
     type_ = meta.get("type") if meta.get("type") in store.TYPES else "project"
     live = set()
     for c in store.chunks(rel, text):
-        body = store.redact(c["body"])
+        claim, body = store.redact(c["claim"]), store.redact(c["body"])
         key = "\0".join(str(c[k]) for k in ("card_id", "supersedes", "date", "src"))
-        csha = hashlib.sha256(f"{rel}\0{key}\0{c['claim']}\0{body}".encode()).hexdigest()
+        csha = hashlib.sha256(f"{rel}\0{key}\0{claim}\0{body}".encode()).hexdigest()
         live.add(csha)
         # Prose takes its own date, else the date of the prose above it, else none. Never the file time: a copy or
         # git clone resets that and would make old notes look new.
@@ -125,17 +125,17 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 c["supersedes"],
                 written,
                 c["src"],
-                c["claim"],
+                claim,
                 body,
                 now,
                 now,
             ),
         )
-        con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, c["claim"], body))
+        con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, claim, body))
     for cid, csha in con.execute("select id, sha from chunks where path=? and current=1", (rel,)).fetchall():
         if csha not in live:
             con.execute("update chunks set current=0, last_seen=? where id=?", (now, cid))
-    return lane, type_, meta.get("description", "")
+    return lane, type_, store.redact(meta.get("description", ""))
 
 
 def sweep(con=None):
@@ -208,6 +208,10 @@ def _sweep(con, root, now):
     if changed:
         _mark_superseded(con)
     if stale:
+        for row in con.execute("select id, claim, body from chunks where current=0").fetchall():
+            if any(store.redact(x) != x for x in row[1:]):  # indexed before its secret was known; history/ has the text
+                con.execute("insert into fts(fts, rowid, claim, body) values('delete',?,?,?)", row)
+                con.execute("delete from chunks where id=?", row[:1])
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         gone = con.execute("select id, claim, body from chunks where current=0 and card_id is null").fetchall()
         con.executemany("update chunks set date=? where id=?", [(_note_date(c, b, today), i) for i, c, b in gone])

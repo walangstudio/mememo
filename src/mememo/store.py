@@ -18,9 +18,9 @@ _KEY = r"(?:secret|token|api_?key|access_?key|private_?key)"
 _VALUE = r"(?:(?=[^\s\"'`]{0,200}\d)[^\s\"'`,;<>${}()*]{6,}|[^\s\"'`,;<>${}()*]{16,})"
 _PLAIN = r"(?![\d.,:/TZ-]+(?:[\s)\"'`,;]|$))"  # a count, date or time: "max_token: 128000"
 _NOT_VAR = r"(?!\$(?:[A-Z_][A-Z0-9_]*'|[{(]))"  # '$PASS' and '${x}' are placeholders, '$ecret' is a password
-_REAL = (
-    r"(?!<|(?i:required|optional|string|change[-_]?me|password|passwd|pass|secret|example|x+|\*+|\.+)(?:[\s\"']|\Z))"
-)
+_FAKE = r"<[^<>\n]{1,60}>|(?i:required|optional|string|change[-_]?me|password|passwd|pass|secret|example|x+|\*+|\.+)"
+_REAL = rf"(?!(?:{_FAKE})(?:[\s\"']|\Z))"
+_REAL_QUOTED = rf"(?!(?:{_FAKE})[\"'])"  # "secret" is a placeholder, "secret garden" is a password
 _BASIC = re.compile(r"(?i)\bAuthorization[\"']?\s{0,9}[:=]\s{0,9}[\"']?Basic\s{1,9}([A-Za-z0-9+/]{4,}={0,2})")
 _SECRETS = [
     re.compile(p)
@@ -30,15 +30,19 @@ _SECRETS = [
         r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{24,}",
         # through its END line, or over the base64 lines of a cut-off key; a bare header in prose hides nothing else
         r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN)[\s\S]){0,20000}?"
-        r"-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----|(?:\s+[A-Za-z0-9+/=]{16,})+(?:\s+[A-Za-z0-9+/=]+\Z)?)?",
+        r"-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----"
+        r"|(?:\s+(?:Proc-Type|DEK-Info):\s*\S+|\s+(?:Version|Comment):[^\n]{0,80})*"
+        r"(?:\s+[A-Za-z0-9+/=]{16,})+(?:\s+[A-Za-z0-9+/=]+\Z)?)?",
         r"\bxapp-[A-Za-z0-9-]{20,}",
         r"github_pat_[A-Za-z0-9_]{20,}",
         r"glpat-[A-Za-z0-9_-]{20,}",
         r"\bhf_[A-Za-z0-9]{30,}",
         r"hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
-        rf"\bcurl\b[^\n]{{0,300}}?\s(?:-[A-Za-z]{{0,8}}u|--user)[ =]?(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL}[^'\n]{{3,}}'"
-        rf"|\"?[^\s:\"']{{1,100}}:(?!\$){_REAL}[^\s\"']{{3,}})",
-        rf"(?i:password)\s{{0,9}}=\s{{0,9}}(?:\"(?!\$){_REAL}[^\"\n]{{6,200}}\"|'{_NOT_VAR}{_REAL}[^'\n]{{6,200}}')",
+        rf"\bcurl\b[^\n]{{0,300}}?\s(?:-[A-Za-z]{{0,8}}u|--user)[ =]?"
+        rf"(?:'[^':\n]{{1,100}}:{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{3,}}'|\"[^\":\n]{{1,100}}:(?!\$){_REAL_QUOTED}[^\"\n]{{3,}}\""
+        rf"|[^\s:\"']{{1,100}}:(?!\$){_REAL}[^\s\"']{{3,}})",
+        rf"(?i:password)\s{{0,9}}=\s{{0,9}}"
+        rf"(?:\"(?!\$){_REAL_QUOTED}[^\"\n]{{6,200}}\"|'{_NOT_VAR}{_REAL_QUOTED}[^'\n]{{6,200}}')",
         r"://[^\s:/@]{0,200}:[^\s@/]{1,200}@\S+",
         r"(?i)(?:mysql|postgres(?:ql)?|mongodb)(?:\+\w{1,20})?://[^\s:/]{0,200}:[^\s@]{1,200}@\S+",
         r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
