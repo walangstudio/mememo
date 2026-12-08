@@ -3,9 +3,10 @@
 import datetime
 import os
 import re
+import sqlite3
 import sys
 
-from . import binding, store
+from . import binding, store, vectors
 
 STOP = set("""
 a about above after again all also am an and any are as at be because been before being below between both but by
@@ -101,10 +102,73 @@ def _take(hits, k, floor=0.0):
     return out
 
 
-def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None):
-    """state: newest first instead of best match (default: decided from the prompt). skip: card id to leave out."""
+_KEYS = ("id", "path", "lane", "type", "card_id", "date", "claim", "body", "current", "superseded")
+COS_MIN = 0.42  # a note is kept if its meaning is this close to the question ...
+COVER = 0.8  # ... or this share of the question's words is literally in it (an invented name never is)
+KW_WEIGHT = 0.06
+
+
+def _boost(score, here, glob):
+    # additive: a note of this project beats a better global one only by a hair; x1.5 buried good matches (measured)
+    return score + 0.05 if here else score + 0.02 if glob else score
+
+
+def _blend(con, rows, ts, vec, lane, k, skip, where):
+    """Meaning (cosine) plus a small keyword term; rows are the keyword hits, vec is [(sha, cosine)] from vectors.ask."""
+    cos = dict(vec)
+    seen = {r[0] for r in rows}
+    extra = [s for s in cos if s not in seen]
+    if extra:
+        marks = ",".join("?" * len(extra))
+        rows = rows + [
+            r + (0.0,) for r in con.execute(f"select {_COLS} from chunks c where c.sha in ({marks}) {where}", extra)
+        ]
+    best = max((r[10] for r in rows), default=0) or 1.0
+    low = min(cos.values(), default=0.0)  # a note with a vector, but outside the best 50, is no closer than the 50th
+    rest = [r[0] for r in rows if r[0] not in cos]
+    try:
+        marks = ",".join("?" * len(rest))
+        embedded = {
+            s
+            for (s,) in con.execute(
+                f"select sha from embeddings where model=? and sha in ({marks})", [vectors.MODEL, *rest]
+            )
+        }
+    except sqlite3.Error:
+        embedded = set()
+    hits = []
+    for r in rows:
+        c = cos.get(r[0])
+        if r[4] and r[4] == skip:
+            continue
+        if c is None and r[0] not in embedded:  # not embedded yet: today's keyword rule, so recall never drops
+            matched = _matched(ts, r[6] + " " + r[7])
+            if not _relevant(matched, len(ts), r[10]):
+                continue
+            c = COS_MIN  # ranks as if on the keep line: higher buried vector matches in the half-built measurement
+        elif (c is None or c < COS_MIN) and _matched(ts, r[6] + " " + r[7]) < COVER * len(ts):
+            continue
+        score = (low if c is None else c) + KW_WEIGHT * r[10] / best
+        hits.append({**dict(zip(_KEYS, r)), "score": _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)})
+    hits.sort(key=lambda h: -h["score"])
+    return _take(hits, k)
+
+
+def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None, semantic=True):
+    """state: newest first instead of best match (default: decided from the prompt). skip: card id to leave out.
+    semantic: also ask the vector process (if `mememo vectors on`); a state question only when its own path found nothing.
+    """
     state = is_state(prompt) if state is None else state
+    vec = None
+    if state and semantic and not include_old:  # the newest-note path stays; only an empty answer may ask by meaning
+        kept = search(con, prompt, lane, k, include_old, True, skip, semantic=False)
+        vec = None if kept else vectors.lookup(prompt)
+        if kept or vec is None:
+            return kept
+        state = False
     ts = terms(prompt, _STATE_WORDS if state else frozenset())
+    if vec is None and ts and semantic and not state and not include_old:
+        vec = vectors.lookup(prompt)
     where = "and c.current=1 and c.superseded=0"
     if include_old:  # relinking a card re-indexes it; do not also list the same text as deleted
         where = (
@@ -126,6 +190,8 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         ).fetchall()
     else:
         return []
+    if vec is not None:
+        return _blend(con, rows, ts, vec, lane, k, skip, where)
     hits = []
     for r in rows:
         if r[4] and r[4] == skip:

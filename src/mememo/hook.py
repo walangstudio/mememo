@@ -7,7 +7,7 @@ import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # after stdlib: backports can't shadow it
 
-from mememo import binding, index, live, search, store  # noqa: E402
+from mememo import binding, index, live, search, store, vectors  # noqa: E402
 
 DEFAULT_HOME = store.home()  # what a hook without --home uses, before any binding
 
@@ -57,6 +57,8 @@ def _session_start(data):
     index.sweep(con)
     ctx = search.digest(con, store.lane_for(data.get("cwd")))
     con.close()
+    if vectors.config() and not vectors.alive(vectors.BUDGET):  # so the first prompt of the session already finds it
+        vectors.start()
     return ctx, 0
 
 

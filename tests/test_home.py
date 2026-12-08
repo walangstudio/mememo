@@ -253,3 +253,15 @@ def test_a_damaged_unbound_project_install_still_means_the_default_home(world):
     cfg.write_text(cfg.read_text(encoding="utf-8")[:-1] + ",,}", encoding="utf-8")
     env = {"MEMEMO_HOME": str(world["work"])}
     assert fire(world, "UserPromptSubmit", "when and where does standup happen", extra_env=env) == []
+
+
+def test_vector_search_is_asked_only_in_the_project_home(world):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    install(world["proj"] / ".claude" / "settings.json", world["work"])
+    for key in ("personal", "work"):  # on, with an interpreter that cannot start: each attempt leaves a line in its log
+        (world[key] / "vectors.json").write_text(json.dumps({"python": str(world["other"] / "none"), "model": "m"}))
+    before = tree(world["personal"])
+    out = "\n".join(fire(world, "SessionStart") + fire(world, "UserPromptSubmit", "when and where does standup happen"))
+    assert "main office" in out and "garden office" not in out
+    assert (world["work"] / "vectors.log").exists()
+    assert tree(world["personal"]) == before

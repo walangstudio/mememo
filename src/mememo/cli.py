@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import __version__, binding, index, live, notes, search, store
+from . import __version__, binding, index, live, notes, search, store, vectors
 
 
 def _lane(arg):
@@ -28,7 +28,7 @@ def _older_versions(con, cid, claim):
     """Live notes that share most of the claim's words, so a forgotten --supersedes is noticed while it is cheap."""
     ts = search.terms(claim)
     out = {}
-    for h in search.search(con, claim, k=12, state=False, skip=cid):
+    for h in search.search(con, claim, k=12, state=False, skip=cid, semantic=False):
         if h["type"] == "project" and search._matched(ts, h["claim"]) * 2 >= len(ts) > 1:
             out.setdefault(h["card_id"] or h["path"], h)
     return list(out.items())[:3]
@@ -301,6 +301,12 @@ def main(argv=None):
     s.add_argument("--rebuild", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+    s = sub.add_parser("vectors", help="optional meaning-based search (needs the mememo[vectors] extra)")
+    s.add_argument("action", choices=("on", "off", "status"))
+    s.add_argument("--from", dest="source", help="folder with the model files, for machines without internet")
+    s.add_argument("--models", help="where to keep the model (shared between homes); default ~/.cache/mememo/models")
+    s.add_argument("--python", help="interpreter that has the extra installed; default: found automatically")
+    s.set_defaults(fn=vectors.cmd)
     s = sub.add_parser("import", help="copy markdown memory files (e.g. a Claude memory dir)")
     s.add_argument("src")
     s.add_argument("--lane")
