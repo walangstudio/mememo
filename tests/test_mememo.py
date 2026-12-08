@@ -780,6 +780,8 @@ def test_more_secret_shapes_are_found():
         "password = '<3 my cat'",
         "curl --user 'admin:secret garden' https://x",
         'curl --user "admin:secret garden" https://x',
+        'curl --user "admin:hunter22',  # cut off
+        "curl --user 'admin:hunter22",
         "xapp-" + "1-A0000000000-1111111111111-abcdef0123456789",
         "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ):
@@ -827,7 +829,9 @@ def test_an_upgrade_forgets_old_rows_with_secrets_it_did_not_know():
     path = os.path.join(store.mem_root(), "global", "z.md")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("## zebra deployment SECRETHEAD\nuse SECRETBODY here\n\n## zebra stays\nolder text\n")
+        f.write(
+            "## zebra deployment SECRETHEAD\nsee the vault\n\n## zebra login\nuse SECRETBODY here\n\n## zebra stays\nolder text\n"
+        )
     index.sweep()
     with open(path, "w", encoding="utf-8") as f:
         f.write("## zebra deployment\nuse the vault\n")
