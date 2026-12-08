@@ -17,6 +17,7 @@ MODES = ("off", "review", "auto")
 BATCH1, BATCH2 = 20, 10
 DUE_TURNS, DUE_AGE = 10, 1800
 DAILY_CALLS, MAX_TRIES = 40, 3
+SHOWN, MAX_UNSEEN = 1500, 6000  # characters of a note the model sees; the rest is copied into its replacement
 MAX_FAILS = 8  # CLI failures in a row, about 10 hours with the growing delay, before a batch is charged for them
 MAX_PLAIN, MAX_LINES = 300, 3  # a longer or multi-line message may hold an untagged paste
 LOCK_STALE = 900  # seconds; a run touches the lock before every model call
@@ -133,6 +134,10 @@ SCHEMA2 = {
         }
     },
 }
+
+
+class Off(Exception):
+    """Capture was turned off while a job was running."""
 
 
 class Capped(Exception):
@@ -434,7 +439,13 @@ def claude_runner(model, prompt, schema):
     return out["structured_output"]
 
 
+def _check_on():
+    if get_mode() == "off":
+        raise Off
+
+
 def _ask(con, runner, model, prompt, schema):
+    _check_on()
     if _calls_today(con) >= DAILY_CALLS:
         raise Capped
     con.execute(
@@ -458,6 +469,7 @@ def _ask(con, runner, model, prompt, schema):
         _log(f"model call failed: {type(e).__name__}: {e}")
         return None
     _set_meta(con, fails=0, retry_at=0)
+    _check_on()
     return out if isinstance(out, dict) and isinstance(out.get("items"), list) else None
 
 
@@ -525,7 +537,12 @@ def _step1(con, runner):
                     _make_item(con, by[it["n"]], it)
             except Exception as e:  # one odd item must not cost the rest of the batch
                 _log(f"item skipped: {type(e).__name__}: {e}")
-        con.execute(f"update turns set status='done' where id in ({','.join('?' * len(ids))})", ids)
+        for r in rows:  # a reply that came during the call was not read: the turn stays, for its finished work only
+            con.execute(
+                "update turns set status=case when reply is ? then 'done' else status end,"
+                " user_done=case when reply is ? then user_done else 1 end where id=?",
+                (r["reply"], r["reply"], r["id"]),
+            )
 
 
 def _card_live(cid):
@@ -651,14 +668,22 @@ def _search_rows(ix, text, lane):
     return [(None, h["path"], h["lane"], h["type"], h["card_id"], h["date"], h["claim"]) for h in hits]
 
 
+def _split(full):
+    """(what the model is shown of a note's body, the lines after it), cut between lines."""
+    body = full.split("\n", 1)[1] if "\n" in full else ""
+    if len(body) <= SHOWN:
+        return body, []
+    cut = body.rfind("\n", 0, SHOWN) + 1
+    return body[: cut or SHOWN], body[cut:].splitlines()
+
+
 def _ask_note(ix, c):
-    full = _note(ix, c["id"])
     return {
         "id": c["id"],
         "type": c["type"],
         "date": c["date"],
         "claim": c["claim"],
-        "start": full.split("\n", 1)[1][:600] if "\n" in full else "",
+        "text": _split(_note(ix, c["id"]))[0],
     }
 
 
@@ -700,7 +725,10 @@ def verify(res, cands, notes):
     hay = [norm(notes[t]) for t in targets]
     if any(not any(x in h for h in hay) for x in keep):
         return "unsure", [], []
-    return op, targets, keep
+    unseen = [norm(x) for t in targets for x in _split(notes[t])[1] if x.strip()]
+    if sum(map(len, unseen)) > MAX_UNSEEN:  # too much to copy along, and hiding it unread would lose it
+        return "unsure", [], []
+    return op, targets, keep + [x for x in dict.fromkeys(unseen) if x not in keep]
 
 
 def _settle(con, iid, op, targets, keep, hold, near=()):
@@ -798,6 +826,8 @@ def _auto_round(con, ids):
     for r in con.execute(
         f"select * from items where status='waiting' and id in ({','.join(map(str, ids))})"
     ).fetchall():
+        if get_mode() != "auto":
+            return
         try:
             if _auto_ok(con, ix, r):
                 apply(con, r["id"])
@@ -823,6 +853,8 @@ def run(runner=None, force=False):
                     step()
                 except Capped:
                     _log("daily call cap reached")
+                except Off:
+                    return
                 except CliError as e:
                     _log(f"model CLI failed, backing off: {e}")
                     return
@@ -842,7 +874,7 @@ def run(runner=None, force=False):
             go(lambda: _step2(con, runner or claude_runner, settled))  # sent back: matched again against today's notes
         if mode == "auto" and settled:
             _auto_round(con, settled)
-        purge(con)
+        purge(con, everything=get_mode() == "off")
         con.close()
     return "ok"
 
@@ -886,7 +918,12 @@ def apply(con, iid, replaces=None):
                 )
                 return f"#{iid}: {', '.join(gone)} changed since it was matched; it is matched again by the next `{search.cli_command()} capture run`"
             # a note newer than what was said must not be hidden by it (prose is handled by the index's date rule)
-            newer = [t for t, d in seen.items() if t.startswith("m-") and d[0] > r["date"]]
+            turn = con.execute("select ts from turns where id=?", (r["turn"],)).fetchone()
+            day_end = time.mktime(time.strptime(r["date"], "%Y-%m-%d")) + 86399
+            said = turn[0] if turn else min(r["ts"], day_end)
+            newer = [
+                t for t, d in seen.items() if t.startswith("m-") and (d[0], store.made_at(t) or 0) > (r["date"], said)
+            ]
             if newer:
                 con.execute("update items set status='stale' where id=?", (iid,))
                 return f"#{iid} not saved: {', '.join(newer)} is newer than what was said on {r['date']}"
@@ -901,7 +938,7 @@ def apply(con, iid, replaces=None):
                 body,
                 supersedes=", ".join(targets) or None,
                 src=src,
-                date=r["date"],
+                at=said,
             )
             rel = os.path.relpath(path, store.mem_root()).replace(os.sep, "/")
         _finish(con, iid, cid, rel)
@@ -1081,6 +1118,7 @@ def cmd_review(a):
     con = _db()
     try:
         if not a.action:
+            purge_daily(con)
             print(listing(con))
         elif a.action == "undo":
             print(undo(con, int(a.ids[0])) if a.ids else "mememo: undo needs an id")

@@ -110,3 +110,18 @@ def test_a_name_without_letters_matches_nothing():
 
     assert not live.names("", "any note at all") and not live.names("repos/acme/火箭", "any note at all")
     assert live.names("repos/acme/moon-rocket", "the moon rocket launch")
+
+
+def test_another_owners_repo_of_the_same_name_is_left_out(capsys, corpus):
+    card("repos/other/rocket/o.md", "m-o1", "2026-07-01", "Rocket of the other owner", "x")
+    assert refs(run(capsys, "repos/other/rocket", "--json"))[0] == "m-o1"
+    assert "m-a2" not in refs(run(capsys, "other/rocket", "--json"))
+    assert "m-o1" not in refs(run(capsys, "acme/rocket", "--json"))
+
+
+def test_a_card_stored_in_several_pieces_comes_back_whole(capsys, corpus):
+    body = "\n\n".join(f"paragraph {i} " + "word " * 60 for i in range(12))
+    card("repos/acme/rocket/big.md", "m-big", "2026-07-01", "A big card", body)
+    n = next(n for n in json.loads(run(capsys, "rocket", "--json")) if n["ref"] == "m-big")
+    assert index.connect().execute("select count(*) from chunks where card_id='m-big'").fetchone()[0] > 1
+    assert all(f"paragraph {i} " in n["body"] for i in range(12))

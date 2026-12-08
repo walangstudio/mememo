@@ -30,6 +30,8 @@ def collect(con, arg):
     out, cards = [], {}
     for cid, date, type_, lane_, path, claim, body, src in rows:
         stem = os.path.splitext(os.path.basename(path))[0]
+        if lane_ != lane and lane_.startswith("repos/") and repo and lane_.rsplit("/", 1)[1] == repo.rsplit("/", 1)[-1]:
+            continue  # another owner's repo of the same name
         if not (lane_ == lane or (repo and live.names(repo, f"{stem} {claim}"))):
             continue
         if cid in cards:  # a long card is stored in pieces

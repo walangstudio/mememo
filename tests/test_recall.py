@@ -12,7 +12,7 @@ from mememo import search  # noqa: E402
 
 # Keyword results on the invented corpus at 2.2.0 plus the stem fix. Raise a floor when recall improves; never lower one.
 FLOORS = {"exact": (15, 15), "latest": (6, 7)}
-CEILINGS = {"unrelated": 0, "superseded": 0}  # unwanted answers; a superseded note must never come back
+CEILINGS = {"missing": 2, "unrelated": 0, "superseded": 0}  # unwanted answers; a superseded note must never come back
 
 
 @pytest.fixture(scope="module")

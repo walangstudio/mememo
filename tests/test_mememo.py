@@ -742,3 +742,14 @@ def test_ids_made_in_one_clock_tick_keep_their_order(monkeypatch):
     monkeypatch.setattr(store.time, "time_ns", lambda: now)
     made = [store.new_id() for _ in range(50)]
     assert made == sorted(made)
+
+
+def test_a_url_password_without_a_user_name_is_a_secret():
+    for bad in ("redis://:correcthorse7@cache:6379", "https://:password123@host/x", "postgres://:p/ss@host/db"):
+        assert store.find_secret(bad), bad
+
+
+def test_the_newest_of_many_cards_of_one_day_is_not_cut_off():
+    for i in range(70):
+        store.add_card("repos/o/foo", f"n{i}", "project", f"step {i} finished", "")
+    assert claims("what is the status?", lane="repos/o/foo")[0] == "step 69 finished"

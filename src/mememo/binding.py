@@ -61,7 +61,12 @@ def _installed(path, default):
     try:
         cfg = json.loads(text)
     except ValueError:  # Claude Code may skip this file, but another home's notes must still stay out of the project
-        return _hook_in(text.replace('\\"', '"'), default) if "mememo" in text else None
+        text = text.replace('\\"', '"')
+        if "mememo" not in text and '"hooks"' not in text:
+            return None
+        if "hook.py" in text and _HOME_ARG.search(text):
+            return _hook_in(text, default)
+        raise ValueError(f"{path} is not valid JSON, so the memory it names is unknown") from None
     hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
     for entries in hooks.values() if isinstance(hooks, dict) else ():
         for entry in entries if isinstance(entries, list) else ():
