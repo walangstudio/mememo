@@ -41,8 +41,15 @@ def _same(a, b):
 
 def _installed_home(path, default):
     """The home the first mememo hook in a settings file is bound to, or None without one."""
-    with open(path, encoding="utf-8") as f:
-        cfg = json.load(f)
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+    try:
+        cfg = json.loads(text)
+    except ValueError:  # Claude Code may skip this file, but another home's notes must still stay out of the project
+        if not ("mememo" in text and "hook.py" in text):
+            return None
+        m = _HOME_ARG.search(text.replace('\\"', '"'))
+        return m.group(1) if m else default
     for entries in cfg.get("hooks", {}).values():
         for entry in entries:
             for hook in entry.get("hooks", []):

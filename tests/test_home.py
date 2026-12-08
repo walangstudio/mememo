@@ -234,3 +234,22 @@ def test_a_project_install_in_the_user_folder_is_the_user_install(world):
     install(world["user_cfg"] / "settings.json", world["personal"])
     out = fire(world, "UserPromptSubmit", "when and where does standup happen", cwd=world["user_cfg"].parent)
     assert len(out) == 1 and "garden office" in out[0]
+
+
+@pytest.mark.parametrize("damage", [lambda t: "\ufeff" + t, lambda t: t[:-1] + ",,}"])
+def test_a_damaged_work_settings_file_never_lets_personal_notes_in(world, damage):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    cfg = world["proj"] / ".claude" / "settings.json"
+    install(cfg, world["work"])
+    cfg.write_text(damage(cfg.read_text(encoding="utf-8")), encoding="utf-8")
+    assert "garden office" not in "\n".join(fire(world, "UserPromptSubmit", "when and where does standup happen"))
+    assert tree(world["personal"]) == world["before"]["personal"]
+
+
+def test_a_damaged_unbound_project_install_still_means_the_default_home(world):
+    install(world["user_cfg"] / "settings.json", world["personal"])
+    cfg = world["proj"] / ".claude" / "settings.json"
+    install(cfg)
+    cfg.write_text(cfg.read_text(encoding="utf-8")[:-1] + ",,}", encoding="utf-8")
+    env = {"MEMEMO_HOME": str(world["work"])}
+    assert fire(world, "UserPromptSubmit", "when and where does standup happen", extra_env=env) == []
