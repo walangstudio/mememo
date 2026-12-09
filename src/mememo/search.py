@@ -91,6 +91,18 @@ def _newest_first(hits, ts):
     )
 
 
+def _subject(hits, ts):
+    """Newest-first would put any note naming the project above the one about the subject ("What PostgreSQL version
+    does Pelican use?"). Words found in fewer notes than the most common word name the subject: keep the notes that
+    have one. A word no note has ("cities" against "city") decides nothing; if no note has a subject word, keep all."""
+    texts = [" " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"])).lower()) for h in hits]
+    df = {t: sum(" " + _stem(t) in x for x in texts) for t in ts}
+    top = max(df.values(), default=0)
+    rare = [_stem(t) for t in ts if 0 < df[t] < top]
+    kept = [h for h, x in zip(hits, texts) if any(" " + t in x for t in rare)]
+    return kept or hits
+
+
 def _take(hits, k, floor=0.0):
     out, per_file = [], {}
     for h in hits:
@@ -225,7 +237,7 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
     if not state:
         return _take(hits, k, floor=0.5)
     # Rules do not go stale with age, so they keep their own places and cannot be crowded out by recent notes.
-    every = _newest_first([h for h in hits if h["type"] not in _RULES], ts)
+    every = _subject(_newest_first([h for h in hits if h["type"] not in _RULES], ts), ts)
     # a passing mention in some other project's note is not the subject
     notes = [h for h in every if _matched(ts, h["path"] + " " + h["claim"])] or every
     rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)
@@ -308,4 +320,15 @@ def digest(con, lane, budget=8000):
             break
         lines.append(line)
         used += len(line) + 1
+    # A small memory is shown whole, every live note, like a native memory file; search matters once it outgrows that.
+    notes = con.execute(
+        "select path, type, date, claim from chunks where current=1 and superseded=0 and lane in (?, 'global')"
+        " and card_id is not null order by date desc, card_id desc",
+        (lane,),
+    ).fetchall()
+    shown = {(r[0], r[3]) for r in rows}
+    whole = list(dict.fromkeys(f"- [{t} {d or 'undated'}] {c}" for p, t, d, c in notes if (p, c) not in shown))
+    title = "All other live notes (newest first):"
+    if whole and len(lines) == len(rows) and used + len(title) + 1 + sum(len(x) + 1 for x in whole) <= budget:
+        lines += [title, *whole]
     return "\n".join([head, *lines, "</mememo>"])

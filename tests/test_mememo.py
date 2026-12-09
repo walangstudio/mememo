@@ -291,6 +291,38 @@ def test_state_question_returns_the_newest_note():
         assert hits and "v0.6.0" in hits[0]["claim"], q
 
 
+def test_version_question_finds_the_subject_not_the_newest_project_note():
+    card("global/db.md", "m-a1", "2026-01-01", "Pelican CRM databases were upgraded from PostgreSQL 14 to 16")
+    for i, topic in enumerate(
+        ("rate limit raised", "monitoring moved", "flags moved", "api deprecated", "owner moved")
+    ):
+        card(f"global/n{i}.md", f"m-b{i}", f"2026-02-0{i + 1}", f"Pelican CRM {topic}")
+    con = swept()
+    hits = search.search(con, "What PostgreSQL version does Pelican CRM use?", semantic=False)
+    assert hits and "PostgreSQL 14 to 16" in hits[0]["claim"]
+
+
+def test_subject_word_works_with_two_notes_and_never_empties_the_answer():
+    card("global/db.md", "m-a1", "2026-01-01", "Pelican CRM databases were upgraded from PostgreSQL 14 to 16")
+    card("global/rl.md", "m-a2", "2026-02-01", "Pelican CRM rate limit raised")
+    q = "What PostgreSQL version does Pelican CRM use?"
+    assert "PostgreSQL" in search.search(swept(), q, semantic=False)[0]["claim"]
+    for i in range(5):
+        card(f"global/d{i}.md", f"m-c{i}", f"2026-03-0{i + 1}", f"Pelican CRM deploy note {i}")
+    card("global/sp.md", "m-d1", "2026-04-01", "Sparrow app tuned PostgreSQL buffers")
+    card("global/db.md", "m-a3", "2026-05-01", "unrelated cleanup", supersedes="m-a1")
+    assert search.search(swept(), q, semantic=False)  # no Pelican note names PostgreSQL: newest Pelican notes, not []
+
+
+def test_subject_filter_keeps_the_rule_slot():
+    for i in range(5):
+        card(f"global/d{i}.md", f"m-c{i}", f"2026-03-0{i + 1}", f"Pelican CRM deploy note {i}")
+    card("global/db.md", "m-a1", "2026-02-01", "Pelican CRM postgres upgraded to 16")
+    card("global/r.md", "m-r1", "2026-01-01", "Always pin Pelican CRM release versions", type_="feedback")
+    hits = search.search(swept(), "What is the current Pelican CRM postgres version?", semantic=False)
+    assert "postgres upgraded" in hits[0]["claim"] and any(h["type"] == "feedback" for h in hits)
+
+
 def test_state_question_without_a_subject_uses_the_lane():
     card("repos/o/rocket/s.md", "m-a1", "2026-03-01", "rocket v0.4.0 released")
     card("repos/o/rocket/s.md", "m-a2", "2026-06-01", "rocket v0.6.0 merged")
@@ -463,7 +495,17 @@ def test_same_day_notes_order_by_creation_time():
     con = swept()
     cli.main(["supersede", old, con.execute("select card_id from chunks where claim='giraffe'").fetchone()[0]])
     assert "v1.1" in search.search(con, "rocket latest version")[0]["claim"]
-    assert "v1.1" in search.digest(con, "global") and "v1.0" not in search.digest(con, "global")
+    index_part = search.digest(con, "global").split("All other live notes")[0]
+    assert "v1.1" in index_part and "v1.0" not in index_part
+
+
+def test_small_memory_digest_lists_every_live_note_but_not_replaced_ones():
+    card("global/db.md", "m-a1", "2026-01-01", "pelican runs PostgreSQL 14")
+    card("global/db.md", "m-a2", "2026-01-02", "pelican listens on port 6432")
+    card("global/up.md", "m-a3", "2026-02-01", "pelican runs PostgreSQL 16", supersedes="m-a1")
+    text = search.digest(swept(), "global")
+    assert "port 6432" in text and "PostgreSQL 16" in text and "PostgreSQL 14" not in text
+    assert "All other live notes" not in search.digest(swept(), "global", budget=len(text) - 200)
 
 
 def test_add_with_supersedes_saves_even_if_the_index_is_broken(home):
