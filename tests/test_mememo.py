@@ -131,6 +131,23 @@ def test_hook_envelope_and_fail_open(home):
     assert again is None  # already injected this session
 
 
+def test_prompt_with_nothing_in_memory_says_so_once_notes_were_shown_it_stays_quiet(home):
+    from mememo import hook
+
+    store.add_card("global", "ci", "project", "Osprey Gateway CI runs on Jenkins", "noted")
+    store.add_card("global", "qa", "project", "Osprey Gateway QA is done by the in-house QA team", "noted")
+    store.add_card("global", "sl", "project", "The Egret Search team chats in the Slack channel #es-dev", "noted")
+    swept()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    for prompt in ("What Slack channel does the Osprey Gateway team use?", "What VPN do we use?"):
+        assert hook._prompt({**ask, "prompt": prompt}) == (search.NOTHING, 0), prompt
+    assert hook._prompt({**ask, "prompt": "ok"}) == ("", 0)
+    text, n = hook._prompt({**ask, "prompt": "What CI does Osprey Gateway run on?"})
+    assert n == 1 and "Jenkins" in text and "UNKNOWN" not in text
+    assert hook._prompt({**ask, "prompt": "What CI does Osprey Gateway run on?"}) == ("", 0)  # shown already
+    assert "never write a command or tool call as text" in search.PROTOCOL
+
+
 def test_install_is_idempotent(tmp_path):
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}))

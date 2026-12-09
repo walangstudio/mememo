@@ -18,7 +18,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 | Event | What mememo does |
 |---|---|
 | SessionStart | Sweeps changed files into the index, injects the save protocol plus a budgeted index (rules first, then this project, then recent) |
-| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes (top 3 with verbatim body), skips notes already shown this session (except for state questions), injects nothing for unrelated prompts. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
+| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes (top 3 with verbatim body), skips notes already shown this session (except for state questions). When no note clears the relevance gate it injects one line: memory has nothing, so a remembered fact is UNKNOWN unless the code or the user says otherwise. Near misses (a note that only names the subject) are never injected. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
 | Stop (async) | Sweeps files the agent edited. With capture on, starts a background run when enough turns wait |
 
 A memory is a card inside a topic file:

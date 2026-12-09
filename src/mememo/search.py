@@ -27,6 +27,10 @@ HEADER = (
     "newest date wins. Before stating a version, branch, PR or release as current, check the repo; if you cannot, "
     "give the note's date. If the answer is not in memory or the code, say you don't know instead of guessing."
 )
+NOTHING = (
+    "<mememo-recall>\nMemory has nothing on this prompt. If it asks for a remembered fact, the answer is UNKNOWN unless"
+    " the code or the user says otherwise.\n</mememo-recall>"
+)
 # A question about where something stands now: the newest note is the answer, not the best-worded one.
 _STATE = re.compile(
     r"\b(?:current|latest|newest|state|status|version|progress|resume|le(?:ft|ave) off|up to date"
@@ -152,12 +156,13 @@ def _names(con, prompt, ts):
 def _about(h, names, rest):
     """A prompt that names something ("Heron Analytics") wants notes that name it too, so a sibling ("Heron ERP") or
     another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words, one of
-    which the note must also have, so a note that only names the subject is not an answer."""
+    which the note must have half of, so a note that only names the subject, or shares one word of several, is a
+    near miss, not an answer."""
     if not names or h["type"] in _RULES:
         return True
     # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
     text = " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
-    return any(n in text for n in names) and (not rest or _matched(rest, text) > 0)
+    return any(n in text for n in names) and (not rest or _matched(rest, text) * 2 >= len(rest))
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where, about):
@@ -323,7 +328,7 @@ def recall_block(hits, budget=BUDGET_CHARS):
 
 
 PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
-Relevant memories are injected automatically per prompt inside <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`.
+Relevant memories are injected automatically per prompt inside <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`. Without a shell tool, never write a command or tool call as text: answer from the injected notes, or say UNKNOWN.
 Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) with Bash (in PowerShell prefix the command with `& `):
   {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a later question may use>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
 --keys: the subject (project, tool, person) first, then the attribute the claim sets, then other words someone would ask with that the claim lacks, e.g. "heron analytics, orm, database layer, data access".

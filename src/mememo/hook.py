@@ -22,6 +22,8 @@ def _prompt(data):
     con = index.connect(readonly=True)
     hits = search.search(con, data.get("prompt") or "", lane)
     con.close()
+    # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
+    block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING
     sid = data.get("session_id") or ""
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
     if sid and hits and not search.is_state(data.get("prompt") or ""):
@@ -34,7 +36,7 @@ def _prompt(data):
         os.makedirs(os.path.dirname(seen_path), exist_ok=True)
         with open(seen_path, "a") as f:
             f.write("".join(f"{h['id']}\n" for h in hits))
-    return "\n".join(filter(None, (_live(data, lane), search.recall_block(hits)))), len(hits)
+    return "\n".join(filter(None, (_live(data, lane), block or search.recall_block(hits)))), len(hits)
 
 
 def _live(data, lane):
