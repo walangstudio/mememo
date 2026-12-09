@@ -311,6 +311,12 @@ def clean_keys(keys):
     return ", ".join(dict.fromkeys(k for k in out if k)) or None
 
 
+def slot(keys):
+    """The first two keys, subject and attribute, name the fact a card states; None without both."""
+    ks = (clean_keys(keys) or "").split(", ")
+    return tuple(ks[:2]) if len(ks) >= 2 else None
+
+
 def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None, keys=None):
     """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
     keys: search words beside the claim, the first two its subject and attribute. Returns (card_id, path)."""

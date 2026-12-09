@@ -36,20 +36,27 @@ def _older_versions(con, cid, claim):
 
 def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
-    if a.supersedes:
-        refs = store.refs(a.supersedes)
+    refs, same = store.refs(a.supersedes), []
+    if refs or (store.slot(a.keys) and not a.no_supersede):
         try:
             con = index.connect()
             index.sweep(con)
             _check_refs(con, refs)
+            if not a.no_supersede:
+                same = [x for x in index.same_slot(con, _lane(a.lane), a.type, a.keys) if x[0] not in refs]
         except sqlite3.Error as e:  # saving the note matters more than checking the link
-            print(f"mememo: could not check --supersedes ({e})", file=sys.stderr)
-        a.supersedes = ", ".join(refs)
+            print(f"mememo: could not check older versions ({e})", file=sys.stderr)
     try:
-        cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, a.supersedes, a.src, keys=a.keys)
+        cid, path = store.add_card(
+            _lane(a.lane), a.topic, a.type, a.claim, body, ", ".join(refs + [x[0] for x in same]), a.src, keys=a.keys
+        )
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
+    for old, date, claim in same:
+        print(f"  supersedes {old} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")
+    if same:
+        print(f"  not the same fact? undo with: supersede --undo {cid} {' '.join(x[0] for x in same)}")
     try:
         con = index.connect()
         index.sweep(con)
@@ -300,6 +307,9 @@ def main(argv=None):
     s.add_argument("--supersedes", help="card ids or memory file paths this replaces, comma-separated")
     s.add_argument("--src")
     s.add_argument("--keys", help="search words beside the claim, comma-separated: subject, attribute, other words")
+    s.add_argument(
+        "--no-supersede", action="store_true", help="keep live cards with the same subject and attribute keys live"
+    )
     s.set_defaults(fn=cmd_add)
     s = sub.add_parser("supersede", help="mark older notes as replaced by an existing card")
     s.add_argument("new", help="card id (m-...)")

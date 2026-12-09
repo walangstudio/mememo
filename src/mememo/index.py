@@ -69,6 +69,19 @@ def _add_keys(con):
         raise
 
 
+def same_slot(con, lane, type_, keys):
+    """[(card id, date, claim)] of live cards of this lane and type whose keys start with the same subject and attribute:
+    the fact a new card with these keys restates. Never across lanes, never on a guess from the wording."""
+    want = store.slot(keys)
+    rows = con.execute(
+        "select card_id, date, claim, keys from chunks where current=1 and superseded=0 and card_id is not null"
+        " and keys is not null and lane=? and type=? order by date, card_id",
+        (lane, type_),
+    )
+    out = {cid: (cid, date, claim) for cid, date, claim, k in rows if want and store.slot(k) == want}
+    return list(out.values())
+
+
 def _snapshot(rel, text, sha, fold_appends=True):
     """Save a version. A pure append replaces the previous snapshot, which it fully contains."""
     d = os.path.join(store.home(), "history", *rel.split("/"))

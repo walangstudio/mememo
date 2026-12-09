@@ -29,7 +29,7 @@ id: m-d7eba12ad | date: 2026-09-25 | supersedes: m-d7ae7bb40
 User said on 2026-09-25: "the lighthouse staging database moved again, now to port 7000." ...
 ```
 
-`keys` (from `add --keys`) are searched like the claim: the subject, the attribute, and words a later question may use that the claim lacks. A question that names a two-word name ("Heron Analytics") only gets notes that name it, never its sibling ("Heron ERP").
+`keys` (from `add --keys`) are searched like the claim: the subject, the attribute, and words a later question may use that the claim lacks. A question that names a two-word name ("Heron Analytics") only gets notes that name it, never its sibling ("Heron ERP"). A new card whose first two keys match a live card of the same type in the same lane supersedes it automatically; `add` prints what it linked, `--no-supersede` keeps both, and capture does the same with the keys its model proposes.
 
 Plain markdown (for example imported Claude topic files) works too: it is chunked by paragraph.
 
@@ -90,7 +90,7 @@ Hooks and every command the agent is given are bound to that folder. Claude Code
 ## Commands
 
 ```
-mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--keys "subject, attribute, more words"] [--lane global|here] [--supersedes m-...,global/old.md]
+mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--keys "subject, attribute, more words"] [--no-supersede] [--lane global|here] [--supersedes m-...,global/old.md]
 mememo supersede m-new m-old global/old.md   # a path replaces that file's prose, never its cards
 mememo search "query" [--full] [--all]
 mememo live [repo]   # branches and tags on the remote, now

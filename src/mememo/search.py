@@ -333,6 +333,7 @@ Save durable knowledge (user corrections, preferences, decisions, non-obvious ou
   {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a later question may use>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
 --keys: the subject (project, tool, person) first, then the attribute the claim sets, then other words someone would ask with that the claim lacks, e.g. "heron analytics, orm, database layer, data access".
 The body records only what was actually said or observed (quote the user; exact values); never add steps, rules or details nobody stated.
+A live card of the same type in this lane whose first two keys match is replaced automatically (add prints it): reuse the keys search shows on the card yours replaces, and give a rejected idea or side note its own attribute ("database proposal"). --no-supersede keeps both.
 Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id, or its file path for notes without an id; comma-separate several> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). If add lists possible older versions that your card replaces, run `{cmd} supersede <new id> <old id or path>`. Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
 
 

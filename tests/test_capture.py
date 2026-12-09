@@ -184,6 +184,35 @@ def test_review_mode_only_queues_then_accept_supersedes_and_undo_restores(home):
     assert os.listdir(home / "history" / "global")
 
 
+def test_apply_replaces_a_live_card_with_the_same_subject_and_attribute_keys():
+    lane = store.lane_for(os.getcwd())
+    old, _ = store.add_card(
+        lane, "zebra", "project", "The zebra service listens on port 5433", "b", keys="zebra service, port"
+    )
+    host, _ = store.add_card(
+        lane, "zebra", "project", "The zebra service runs on acme-1", "b", keys="zebra service, host"
+    )
+    turn("The zebra service listens on port 6543 now")
+    claim = "The zebra service listens on port 6543"
+    fake = Fake(
+        haiku=lambda b: [
+            {"n": x["n"], "kind": "new_fact", "claim": claim, "quote": "port 6543", "keys": "Zebra Service, Port|x"}
+            for x in b
+        ],
+        sonnet=lambda b: [{"n": x["n"], "op": "add", "targets": [], "keep": []} for x in b],
+    )
+    capture.run(fake)
+    (it,) = items("waiting")
+    assert it["keys"] == "zebra service, port x"
+    con = capture._db()
+    con.execute("update items set keys='zebra service, port' where id=?", (it["id"],))
+    assert capture.apply(con, it["id"]).endswith(f"hides {old}")
+    ix = index.connect()
+    index.sweep(ix)
+    live = {r[0] for r in ix.execute("select card_id from chunks where current=1 and superseded=0")}
+    assert old not in live and host in live and len(live) == 2
+
+
 def test_model_answers_the_code_cannot_check_become_unsure():
     old = seed_note()
     other = seed_note("The rocket build is green", body="ci")

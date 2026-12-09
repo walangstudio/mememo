@@ -373,6 +373,31 @@ def test_a_named_project_never_ties_with_its_sibling():
     ]
 
 
+def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
+    def add(claim, keys, *extra):
+        cli.main(["add", "--claim", claim, "--keys", keys, "--topic", "db", *extra])
+        out = capsys.readouterr().out
+        return out.split()[1], out
+
+    a, _ = add("Heron Analytics talks to its database through ActiveRecord", "heron analytics, orm, database")
+    erp, _ = add("Heron ERP talks to its database through Django ORM", "heron erp, orm")
+    rule, _ = add(
+        "Always review Heron Analytics ORM migrations", "heron analytics, orm", "--type", "feedback", "--topic", "r"
+    )
+    other, _ = add("Heron Analytics ORM migrations live in db/migrate", "heron analytics, orm", "--lane", "dirs/x-1")
+    side, _ = add("Someone suggested Drizzle for Heron Analytics; not adopted", "heron analytics, orm proposal")
+    b, out = add("Heron Analytics talks to its database through Prisma 5", "Heron Analytics, ORM, data access")
+    assert f"supersedes {a} " in out and "same subject and attribute keys" in out and f"--undo {b} {a}" in out
+    c, out = add("Heron Analytics moved the ORM to Drizzle", "heron analytics, orm", "--no-supersede")
+    assert "same subject" not in out
+    hidden = {r[0] for r in swept().execute("select card_id from chunks where superseded=1")}
+    assert hidden == {a}
+    d, out = add("Heron Analytics went back to Prisma 5", "heron analytics, orm")
+    assert f"supersedes {b} " in out and f"supersedes {c} " in out and erp not in out and side not in out
+    hidden = {r[0] for r in swept().execute("select card_id from chunks where superseded=1")}
+    assert hidden == {a, b, c} and not {erp, rule, other, side} & hidden
+
+
 def test_an_index_from_before_keys_is_upgraded(home):
     con = sqlite3.connect(os.path.join(home, "index.db"))
     con.executescript(
