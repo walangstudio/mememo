@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -321,6 +322,54 @@ def test_subject_filter_keeps_the_rule_slot():
     card("global/r.md", "m-r1", "2026-01-01", "Always pin Pelican CRM release versions", type_="feedback")
     hits = search.search(swept(), "What is the current Pelican CRM postgres version?", semantic=False)
     assert "postgres upgraded" in hits[0]["claim"] and any(h["type"] == "feedback" for h in hits)
+
+
+def test_keys_find_a_card_whose_claim_lacks_the_asked_word(capsys):
+    cli.main(["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--topic", "ha"])
+    cli.main(
+        ["add", "--claim", "Heron Analytics will ship a React Native app", "--keys", "Heron Analytics, Mobile Plan|x"]
+    )
+    con = swept()
+    assert not search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    cli.main(
+        ["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm"]
+    )
+    hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
+    assert hits and "Prisma 5" in hits[0]["claim"] and "keys: heron analytics, orm" in search.recall_block(hits)
+    assert "React Native" in search.search(swept(), "heron analytics mobile plan", semantic=False)[0]["claim"]
+    assert "keys: heron analytics, mobile plan x\n" in open(os.path.join(store.mem_root(), "global", "notes.md")).read()
+
+
+def test_a_named_project_never_ties_with_its_sibling():
+    card("global/a.md", "m-a1", "2026-01-01", "The primary database of Heron ERP is MySQL 8.0")
+    card("global/a.md", "m-a2", "2026-01-02", "Heron ERP talks to its database through Django ORM")
+    card("global/a.md", "m-a3", "2026-01-03", "The Heron Analytics team chats in the Slack channel #ha-dev")
+    card("global/a.md", "m-a4", "2026-01-04", "Heron Analytics runs on Java 21")
+    card("global/a.md", "m-a5", "2026-01-05", "Heron ERP product analytics use Segment")
+    card("global/r.md", "m-r1", "2026-01-06", "Heron rule: never change the ORM on a Friday", type_="feedback")
+    con = swept()
+    for q in ("What ORM does Heron Analytics use?", "what orm does heron analytics use"):
+        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-r1"], q
+    assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
+    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"]) == [
+        " heron analytics "
+    ]
+
+
+def test_an_index_from_before_keys_is_upgraded(home):
+    con = sqlite3.connect(os.path.join(home, "index.db"))
+    con.executescript(
+        "create table chunks(id integer primary key, sha text unique, path text, lane text, type text, card_id text,"
+        " supersedes text, date text, src text, claim text, body text, current int default 1,"
+        " superseded int default 0, first_seen real, last_seen real);"
+        "create virtual table fts using fts5(claim, body, content='chunks', content_rowid='id');"
+        "pragma user_version=5;"
+    )
+    con.close()
+    card("global/a.md", "m-a1", "2026-01-01", "Heron Analytics will ship a React Native app")
+    with open(os.path.join(store.mem_root(), "global", "a.md"), "a", encoding="utf-8") as f:
+        f.write("\n## Heron ERP ships no app\nid: m-a2 | date: 2026-01-02 | keys: heron erp, mobile plan\nnoted\n")
+    assert "Heron ERP" in search.search(swept(), "heron mobile plan", semantic=False)[0]["claim"]
 
 
 def test_state_question_without_a_subject_uses_the_lane():

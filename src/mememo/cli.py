@@ -46,7 +46,7 @@ def cmd_add(a):
             print(f"mememo: could not check --supersedes ({e})", file=sys.stderr)
         a.supersedes = ", ".join(refs)
     try:
-        cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, a.supersedes, a.src)
+        cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, a.supersedes, a.src, keys=a.keys)
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
@@ -299,6 +299,7 @@ def main(argv=None):
     s.add_argument("--lane", help="global (default), here, or an explicit lane path")
     s.add_argument("--supersedes", help="card ids or memory file paths this replaces, comma-separated")
     s.add_argument("--src")
+    s.add_argument("--keys", help="search words beside the claim, comma-separated: subject, attribute, other words")
     s.set_defaults(fn=cmd_add)
     s = sub.add_parser("supersede", help="mark older notes as replaced by an existing card")
     s.add_argument("new", help="card id (m-...)")

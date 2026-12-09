@@ -211,7 +211,7 @@ def _pack(text, size=700):
 
 
 def chunks(path, text):
-    """Yield dicts: claim, body, card_id, date, supersedes, src. Cards stay whole; prose packs to ~700 chars."""
+    """Yield dicts: claim, body, card_id, date, supersedes, src, keys. Cards stay whole; prose packs to ~700 chars."""
     meta, body = parse_frontmatter(text)
     desc = meta.get("description", "")
     stem = os.path.splitext(os.path.basename(path))[0].replace("_", " ").replace("-", " ")
@@ -237,6 +237,7 @@ def chunks(path, text):
                 "date": fields.get("date"),
                 "supersedes": fields.get("supersedes"),
                 "src": fields.get("src"),
+                "keys": clean_keys(fields.get("keys")),
             }
             for part in _pack(rest, 1400):
                 yield {"claim": heading, "body": part, **card}
@@ -252,6 +253,7 @@ def chunks(path, text):
                 "date": None,
                 "supersedes": None,
                 "src": None,
+                "keys": None,
                 "heading": heading,
             }
 
@@ -303,15 +305,22 @@ def made_at(card_id):
     return int(m[1], 16) / 1e6 if m else None
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None):
+def clean_keys(keys):
+    """Search keys as one line: lower case, comma-separated, no "|" (it ends the field)."""
+    out = (" ".join(k.replace("|", " ").split()).lower() for k in (keys or "").split(","))
+    return ", ".join(dict.fromkeys(k for k in out if k)) or None
+
+
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None, keys=None):
     """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
-    Returns (card_id, path)."""
+    keys: search words beside the claim, the first two its subject and attribute. Returns (card_id, path)."""
     claim = " ".join(claim.split())
+    keys = clean_keys(keys)
     if not claim:
         raise ValueError("claim is required")
     if type_ not in TYPES:
         raise ValueError(f"type must be one of {TYPES}")
-    hit = find_secret(claim + "\n" + body)
+    hit = find_secret(f"{claim}\n{body}\n{keys or ''}")
     if hit:
         raise ValueError(f"refusing to store a secret-looking value: {hit[:12]}...")
     if not valid_lane(lane):
@@ -325,6 +334,7 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
     meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d', time.localtime(at))}"
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
+    meta += f" | keys: {keys}" if keys else ""
     card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
     with _locked(path):
         new = not os.path.exists(path)

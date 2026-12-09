@@ -78,7 +78,7 @@ def _age(date):
         return 0
 
 
-_COLS = "c.sha, c.path, c.lane, c.type, c.card_id, c.date, c.claim, c.body, c.current, c.superseded"
+_COLS = "c.sha, c.path, c.lane, c.type, c.card_id, c.date, c.claim, c.body, c.current, c.superseded, c.keys"
 _RULES = ("feedback", "user")
 
 
@@ -95,7 +95,9 @@ def _subject(hits, ts):
     """Newest-first would put any note naming the project above the one about the subject ("What PostgreSQL version
     does Pelican use?"). Words found in fewer notes than the most common word name the subject: keep the notes that
     have one. A word no note has ("cities" against "city") decides nothing; if no note has a subject word, keep all."""
-    texts = [" " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"])).lower()) for h in hits]
+    texts = [
+        " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) for h in hits
+    ]
     df = {t: sum(" " + _stem(t) in x for x in texts) for t in ts}
     top = max(df.values(), default=0)
     rare = [_stem(t) for t in ts if 0 < df[t] < top]
@@ -114,7 +116,7 @@ def _take(hits, k, floor=0.0):
     return out
 
 
-_KEYS = ("id", "path", "lane", "type", "card_id", "date", "claim", "body", "current", "superseded")
+_KEYS = ("id", "path", "lane", "type", "card_id", "date", "claim", "body", "current", "superseded", "keys")
 COS_MIN = 0.42  # a note is kept if its meaning is this close to the question ...
 COVER = 0.8  # ... or this share of the question's words is literally in it (an invented name never is)
 KW_WEIGHT = 0.06
@@ -125,7 +127,40 @@ def _boost(score, here, glob):
     return score + 0.05 if here else score + 0.02 if glob else score
 
 
-def _blend(con, rows, ts, vec, lane, k, skip, where):
+def _text(r):
+    return f"{r[6]} {r[7]} {r[10] or ''}"
+
+
+def _names(con, prompt, ts):
+    """Two-word names of query terms next to each other in the prompt that memory knows ("Heron Analytics"): the prompt
+    or some note writes it capitalized mid-sentence, so "product analytics" is not one."""
+    words = re.findall(r"[a-z0-9]+", prompt.lower())
+    out = []
+    for a, b in dict.fromkeys(zip(words, words[1:])):
+        if a not in ts or b not in ts or not (a + b).isalpha():
+            continue
+        cap = re.compile(rf"[a-z0-9,;:)]\s+{a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
+        rows = con.execute(
+            "select c.claim, c.body from fts join chunks c on c.id=fts.rowid where fts match ? limit 50",
+            (f'"{a} {b}"',),
+        ).fetchall()
+        if rows and (cap.search(prompt) or any(cap.search(f"{c} {d}") for c, d in rows)):
+            out.append(f" {a} {b} ")
+    return out
+
+
+def _about(h, names, rest):
+    """A prompt that names something ("Heron Analytics") wants notes that name it too, so a sibling ("Heron ERP") or
+    another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words, one of
+    which the note must also have, so a note that only names the subject is not an answer."""
+    if not names or h["type"] in _RULES:
+        return True
+    # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
+    text = " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
+    return any(n in text for n in names) and (not rest or _matched(rest, text) > 0)
+
+
+def _blend(con, rows, ts, vec, lane, k, skip, where, about):
     """Meaning (cosine) plus a small keyword term; rows are the keyword hits, vec is [(sha, cosine)] from vectors.ask.
     No subject word (ts empty, a bare "what is the status?"): only real cosine matches of this lane and global."""
     cos = dict(vec)
@@ -136,7 +171,7 @@ def _blend(con, rows, ts, vec, lane, k, skip, where):
         rows = rows + [
             r + (0.0,) for r in con.execute(f"select {_COLS} from chunks c where c.sha in ({marks}) {where}", extra)
         ]
-    best = max((r[10] for r in rows), default=0) or 1.0
+    best = max((r[11] for r in rows), default=0) or 1.0
     low = min(cos.values(), default=0.0)  # a note with a vector, but outside the best 50, is no closer than the 50th
     rest = [r[0] for r in rows if r[0] not in cos]
     try:
@@ -158,14 +193,15 @@ def _blend(con, rows, ts, vec, lane, k, skip, where):
             if c is None or c < COS_MIN or r[2] not in (lane, store.GLOBAL):
                 continue
         elif c is None and r[0] not in embedded:  # not embedded yet: today's keyword rule, so recall never drops
-            matched = _matched(ts, r[6] + " " + r[7])
-            if not _relevant(matched, len(ts), r[10]):
+            matched = _matched(ts, _text(r))
+            if not _relevant(matched, len(ts), r[11]):
                 continue
             c = COS_MIN  # ranks as if on the keep line: higher buried vector matches in the half-built measurement
-        elif (c is None or c < COS_MIN) and _matched(ts, r[6] + " " + r[7]) < COVER * len(ts):
+        elif (c is None or c < COS_MIN) and _matched(ts, _text(r)) < COVER * len(ts):
             continue
-        score = (low if c is None else c) + KW_WEIGHT * r[10] / best
+        score = (low if c is None else c) + KW_WEIGHT * r[11] / best
         hits.append({**dict(zip(_KEYS, r)), "score": _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)})
+    hits = [h for h in hits if about(h)]
     hits.sort(key=lambda h: -h["score"])
     return _take(hits, k)
 
@@ -193,9 +229,9 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         )
     if ts:
         q = " OR ".join(f'"{t}"' for t in ts)
-        order = "c.date desc, c.card_id desc limit 1000" if state else "bm25(fts, 4.0, 1.0) limit 60"
+        order = "c.date desc, c.card_id desc limit 1000" if state else "bm25(fts, 4.0, 1.0, 4.0) limit 60"
         rows = con.execute(
-            f"select {_COLS}, -bm25(fts, 4.0, 1.0) from fts join chunks c on c.id=fts.rowid where fts match ? {where}"
+            f"select {_COLS}, -bm25(fts, 4.0, 1.0, 4.0) from fts join chunks c on c.id=fts.rowid where fts match ? {where}"
             f" order by {order}",
             (q,),
         ).fetchall()
@@ -209,13 +245,19 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         rows = []
     else:
         return []
+    names = _names(con, prompt, ts)
+    rest = [] if state else [t for t in ts if not any(f" {t} " in n for n in names)]
+
+    def about(h):
+        return _about(h, names, rest)
+
     if vec is not None:
-        return _blend(con, rows, ts, vec, lane, k, skip, where)
+        return _blend(con, rows, ts, vec, lane, k, skip, where, about)
     hits = []
     for r in rows:
         if r[4] and r[4] == skip:
             continue
-        if ts and not _relevant(_matched(ts, " ".join((r[1], r[6], r[7]) if state else (r[6], r[7]))), len(ts), r[10]):
+        if ts and not _relevant(_matched(ts, f"{r[1]} {_text(r)}" if state else _text(r)), len(ts), r[11]):
             continue
         mult = 1.5 if lane and r[2] == lane else 1.2 if r[2] == store.GLOBAL else 1.0
         hits.append(
@@ -230,16 +272,18 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
                 "body": r[7],
                 "current": r[8],
                 "superseded": r[9],
-                "score": r[10] * mult,
+                "keys": r[10],
+                "score": r[11] * mult,
             }
         )
+    hits = [h for h in hits if about(h)]
     hits.sort(key=lambda h: -h["score"])
     if not state:
         return _take(hits, k, floor=0.5)
     # Rules do not go stale with age, so they keep their own places and cannot be crowded out by recent notes.
     every = _subject(_newest_first([h for h in hits if h["type"] not in _RULES], ts), ts)
     # a passing mention in some other project's note is not the subject
-    notes = [h for h in every if _matched(ts, h["path"] + " " + h["claim"])] or every
+    notes = [h for h in every if _matched(ts, f"{h['path']} {h['claim']} {h['keys'] or ''}")] or every
     rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)
     top = _take(notes, k - len(rules))
     # Only the first three are shown in full: the newest, this project's own ("CI status" matches every project), a rule.
@@ -257,7 +301,8 @@ def _label(h):
         tags.append("SUPERSEDED")
     elif not h.get("current", 1):
         tags.append("DELETED")
-    return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
+    keys = f" | keys: {h['keys']}" if h.get("keys") else ""
+    return f"[{' '.join(t for t in tags if t)} | {h['path']}{keys}]"
 
 
 def recall_block(hits, budget=BUDGET_CHARS):
@@ -280,7 +325,8 @@ def recall_block(hits, budget=BUDGET_CHARS):
 PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
 Relevant memories are injected automatically per prompt inside <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`.
 Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) with Bash (in PowerShell prefix the command with `& `):
-  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
+  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a later question may use>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
+--keys: the subject (project, tool, person) first, then the attribute the claim sets, then other words someone would ask with that the claim lacks, e.g. "heron analytics, orm, database layer, data access".
 The body records only what was actually said or observed (quote the user; exact values); never add steps, rules or details nobody stated.
 Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id, or its file path for notes without an id; comma-separate several> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). If add lists possible older versions that your card replaces, run `{cmd} supersede <new id> <old id or path>`. Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
 

@@ -17,12 +17,12 @@ create table if not exists files(path text primary key, lane text, type text, de
   mtime real, size int, sha text);
 create table if not exists chunks(id integer primary key, sha text unique, path text, lane text, type text,
   card_id text, supersedes text, date text, src text, claim text, body text,
-  current int default 1, superseded int default 0, first_seen real, last_seen real);
+  current int default 1, superseded int default 0, first_seen real, last_seen real, keys text);
 create index if not exists chunks_path on chunks(path);
 create index if not exists chunks_card on chunks(card_id);
-create virtual table if not exists fts using fts5(claim, body, content='chunks', content_rowid='id',
-  tokenize='porter unicode61');
 """
+FTS = """create virtual table if not exists fts using fts5(claim, body, keys, content='chunks', content_rowid='id',
+  tokenize='porter unicode61')"""
 
 
 def db_path():
@@ -40,10 +40,33 @@ def connect(readonly=False):
     try:
         con.execute("pragma journal_mode=wal")
         con.executescript(SCHEMA)
+        if "keys" not in _columns(con, "chunks"):
+            _add_keys(con)
+        con.execute(FTS)
     except sqlite3.Error:
         con.close()  # Windows cannot delete a damaged file that is still open
         raise
     return con
+
+
+def _columns(con, table):
+    return {r[1] for r in con.execute(f"pragma table_info({table})")}
+
+
+def _add_keys(con):
+    """An index from before search keys: the next sweep rereads every file and fills them in."""
+    con.execute("begin immediate")
+    try:
+        if "keys" not in _columns(con, "chunks"):  # another process may have done it while this one waited
+            con.execute("alter table chunks add column keys text")
+            con.execute("drop table if exists fts")
+            con.execute(FTS)
+            con.execute("insert into fts(fts) values('rebuild')")
+            con.execute("pragma user_version=0")
+        con.execute("commit")
+    except BaseException:
+        con.execute("rollback")
+        raise
 
 
 def _snapshot(rel, text, sha, fold_appends=True):
@@ -94,8 +117,9 @@ def _index_file(con, rel, text, now, mtime, redate=False):
     type_ = meta.get("type") if meta.get("type") in store.TYPES else "project"
     live = set()
     for c in store.chunks(rel, text):
-        claim, body = store.redact(c["claim"]), store.redact(c["body"])
+        claim, body, keys = store.redact(c["claim"]), store.redact(c["body"]), c["keys"] and store.redact(c["keys"])
         key = "\0".join(str(c[k]) for k in ("card_id", "supersedes", "date", "src"))
+        key += f"\0{keys}" if keys else ""  # the hash of a card without keys stays what it was
         csha = hashlib.sha256(f"{rel}\0{key}\0{claim}\0{body}".encode()).hexdigest()
         live.add(csha)
         # Prose takes its own date, else the date of the prose above it, else none. Never the file time: a copy or
@@ -114,8 +138,8 @@ def _index_file(con, rel, text, now, mtime, redate=False):
             )
             continue
         cur = con.execute(
-            "insert into chunks(sha,path,lane,type,card_id,supersedes,date,src,claim,body,first_seen,last_seen)"
-            " values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "insert into chunks(sha,path,lane,type,card_id,supersedes,date,src,claim,body,first_seen,last_seen,keys)"
+            " values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 csha,
                 rel,
@@ -129,9 +153,10 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 body,
                 now,
                 now,
+                keys,
             ),
         )
-        con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, claim, body))
+        con.execute("insert into fts(rowid, claim, body, keys) values(?,?,?,?)", (cur.lastrowid, claim, body, keys))
     for cid, csha in con.execute("select id, sha from chunks where path=? and current=1", (rel,)).fetchall():
         if csha not in live:
             con.execute("update chunks set current=0, last_seen=? where id=?", (now, cid))
@@ -208,9 +233,9 @@ def _sweep(con, root, now):
     if changed:
         _mark_superseded(con)
     if stale:
-        for row in con.execute("select id, claim, body from chunks where current=0").fetchall():
-            if any(store.redact(x) != x for x in row[1:]):  # indexed before its secret was known; history/ has the text
-                con.execute("insert into fts(fts, rowid, claim, body) values('delete',?,?,?)", row)
+        for row in con.execute("select id, claim, body, keys from chunks where current=0").fetchall():
+            if any(x and store.redact(x) != x for x in row[1:]):  # indexed before its secret was known; history/ has it
+                con.execute("insert into fts(fts, rowid, claim, body, keys) values('delete',?,?,?,?)", row)
                 con.execute("delete from chunks where id=?", row[:1])
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         gone = con.execute("select id, claim, body from chunks where current=0 and card_id is null").fetchall()
