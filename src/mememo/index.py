@@ -133,14 +133,28 @@ def _bare(claim, body):
     """No word in the body that the claim lacks, once capture's "The user said on <date>:" around a quote is set
     aside: an empty body, a quote of the claim, or the claim again. Words are split on whitespace and lose only the
     punctuation around them, so "/srv/zebra/data" is not "/srv/zebra-data". "The admin port is 9000" under "Zebra
-    listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not"."""
+    listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not". The body's
+    words keep the claim's order: "Heron API calls Heron Worker" under "Heron Worker calls Heron API" is not bare."""
     words, said = _tokens(claim), _tokens(_SAID.sub(r"\1", body.replace("\r\n", "\n"), count=1))
-    return said <= words and (not said or _negated(said) == _negated(words))
+    return _in_order(said, words) and (not said or _negated(said) == _negated(words))
+
+
+def _in_order(said, words):
+    """said follows words in their order; it may start over at the first word, a restatement of the claim."""
+    i = 0
+    for w in said:
+        if w in words[i:]:
+            i = words.index(w, i) + 1
+        elif words and w == words[0]:
+            i = 1
+        else:
+            return False
+    return True
 
 
 def _tokens(text):
     words = (w.strip(".,;:!?\"'()[]{}") for w in text.split())
-    return {w.lower() if w.replace("'", "").isalpha() else w for w in words} - {""}
+    return [w for w in (w.lower() if w.replace("'", "").isalpha() else w for w in words) if w]
 
 
 def _negated(words):

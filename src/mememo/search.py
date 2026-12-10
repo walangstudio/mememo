@@ -184,13 +184,19 @@ def _naming(con, prompt, ts, state, fts):
     if not names:
         return None
     rest = [] if state else [t for t in ts if not any(t in n for n in names)]
+    # and its other forms, whole words ("owns" is "owned"), only to tell a near miss: a word it matches keeps the note
+    bases = [
+        next((t[: -len(x)] for x in ("ing", "ed", "s") if t.endswith(x) and len(t) - len(x) >= 3), t) for t in rest
+    ]
+    forms = re.compile(" (?:" + "|".join(rf"{re.escape(b)}(?:s|es|ed|ing)?" for b in bases) + ") ") if rest else None
     after = [(re.compile(rf"\b(?i:{a})[ \t]+([A-Z]\w*)"), b) for a, b in names]
 
     def look(h):
         # ponytail: one other asked word; half of them dropped real answers in the scale test ("X went back from A
         # to B for the CDN" for "What CDN serves X static assets?"). A common word still slips through.
         text = _norm(f"{h['lane']} {h['claim']} {h['body']} {h['keys'] or ''}")
-        answers = not rest or _matched(rest, text) > 0 or (h.get("cos") or 0) >= NAME_COS
+        answers = not rest or _matched(rest, text) > 0 or bool(forms.search(text))
+        answers = answers or (h.get("cos") or 0) >= NAME_COS
         named = any(_phrase(text, a, b) for a, b in names)
         both = named or any(_matched([a, b], text) == 2 for a, b in names)
         sibling = not named and any(
@@ -265,6 +271,8 @@ def search(
         kept = search(con, prompt, lane, k, include_old, True, skip, semantic=False, unknown=unknown, _main=main)
         vec = None if main else vectors.lookup(prompt)
         if main or vec is None:
+            if _main is not None:
+                _main += main
             return kept
         state, fallback = False, True
     ts = terms(prompt, _STATE_WORDS if state or fallback else frozenset())
@@ -382,11 +390,18 @@ def _label(h):
     return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
 
 
-def recall_block(hits, budget=BUDGET_CHARS, shown=None):
+def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None):
     """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
     not the ones after it. What origin/main would show of the hits it returns (marked "main") is budgeted first, as
-    main shows it; the rest gets what is left. shown: a list that gets the hits put in the block."""
-    base = sorted((h for h in hits if "main" in h), key=lambda h: h["main"]) if any("main" in h for h in hits) else hits
+    main shows it; the rest gets what is left. shown: a list that gets the hits put in the block; full: those with a body.
+    base: what main would show from, when that is not the main-marked hits (a session that hides notes shown before).
+    """
+    if base is None:
+        base = (
+            sorted((h for h in hits if "main" in h), key=lambda h: h["main"])
+            if any("main" in h for h in hits)
+            else hits
+        )
     planned, used = {}, 0
     for i, h in enumerate(base):
         entry = f"{_label(h)} {h['claim']}"
@@ -396,6 +411,8 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None):
             break
         planned[h["id"]] = entry
         used += len(entry)
+    here = {h["id"] for h in hits}
+    used -= sum(len(e) for i, e in planned.items() if i not in here)  # shown earlier in the session: room for the rest
     lines = ["<mememo-recall>", HEADER]
     for i, h in enumerate(hits):
         entry = planned.get(h["id"])
@@ -412,15 +429,17 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None):
         lines.append(entry)
         if shown is not None:
             shown.append(h)
+        if full is not None and "\n" in entry:
+            full.append(h)
     return "\n".join([*lines, "</mememo-recall>"]) if len(lines) > 2 else ""
 
 
-PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
+PROTOCOL = """Persistent memory is mememo (replaces auto memory; MEMORY.md is unused). Current lane: {lane}.
 Notes arrive per prompt in <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`. No shell tool: never write a command or tool call as text; answer from the notes or say UNKNOWN.
-Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) via Bash (PowerShell: `& `):
-  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <more words>" [--lane global (user-wide)|here (project)] [--supersedes <card id or path>] [--src <file or commit>]
-Body: only what was said or observed (quote the user, exact values), nothing nobody stated.
-Search first; for a card stating an older version pass --supersedes <its id, else path; comma-separated> and copy its still-true facts (superseded cards leave recall). Reusing the first two keys `search` shows on a bare non-rule card of your type and lane replaces it (--no-supersede keeps both); a side note gets its own attribute. If add lists one yours replaces, run `{cmd} supersede <new id> <old id or path>`. Never delete memory files or store secrets."""
+Save durable knowledge (corrections, preferences, decisions, non-obvious outcomes, project state) via Bash (PowerShell: prefix `& `):
+  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a question may use>" [--lane global (user-wide)|here (project)] [--supersedes <card id or path>] [--src <file or commit>]
+Body: only what was said or seen (quote the user, exact values).
+Search first; for an older version's card pass --supersedes <its id, else path; comma-separated> and copy its still-true facts (superseded ones leave recall). Reusing the first two keys `search` shows on a non-rule card of your type and lane whose body only restates its claim replaces it (--no-supersede keeps both); a side note gets its own attribute. If add lists one yours replaces, run `{cmd} supersede <new id> <old id or path>`. Never delete memory files or store secrets."""
 
 
 def base_python(windowed=False):

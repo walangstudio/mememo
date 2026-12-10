@@ -17,29 +17,49 @@ def _seen_file(sid):
     return os.path.join(store.home(), "sessions", "".join(c for c in sid if c.isalnum() or c in "-_") + ".txt")
 
 
+def _mains_file(seen_path):
+    return seen_path[: -len(".txt")] + ".main.txt"
+
+
+def _read(path):
+    if not os.path.exists(path):
+        return set()
+    with open(path) as f:
+        return set(f.read().split())
+
+
 def _prompt(data):
     lane = store.lane_for(data.get("cwd"))
     con = index.connect(readonly=True)
-    hits = search.search(con, data.get("prompt") or "", lane, unknown=True)
+    plain = []  # what origin/main's pipeline returns here
+    hits = search.search(con, data.get("prompt") or "", lane, unknown=True, _main=plain)
     con.close()
     # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
     block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING
     sid = data.get("session_id") or ""
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
-    remember = sid and hits and not search.is_state(data.get("prompt") or "")
+    remember = sid and (hits or plain) and not search.is_state(data.get("prompt") or "")
+    base = None
     if remember:
         seen_path = _seen_file(sid)
-        seen = set()
-        if os.path.exists(seen_path):
-            with open(seen_path) as f:
-                seen = set(f.read().split())
-        hits = [h for h in hits if h["id"] not in seen]
-    shown = []
-    block = block or search.recall_block(hits, shown=shown)
-    if remember and shown:  # one left out of the block is not seen
+        seen, mains = _read(seen_path), _read(_mains_file(seen_path))
+        # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
+        base = [h for h in plain if h["id"] not in mains]
+        once = {x[1:] for x in seen if x.startswith("~")}
+        # an extra shown without its body does not come back as an extra; main's own hits still do
+        hits = [h for h in hits if h["id"] not in seen and ("main" in h or h["id"] not in once)]
+    shown, full = [], []
+    block = block or search.recall_block(hits, shown=shown, full=full, base=base)
+    # One left out of the block is not seen; nor is an extra shown without its body, so a later prompt can still show it
+    # whole. What main itself would mark is kept apart (_mains_file), so the layout of main's hits stays main's.
+    whole = {h["id"] for h in full}
+    if remember:
+        marks = [h["id"] if "main" in h or not h["body"] or h["id"] in whole else "~" + h["id"] for h in shown]
         os.makedirs(os.path.dirname(seen_path), exist_ok=True)
         with open(seen_path, "a") as f:
-            f.write("".join(f"{h['id']}\n" for h in shown))
+            f.write("".join(f"{m}\n" for m in marks))
+        with open(_mains_file(seen_path), "a") as f:  # main marks every hit it returns as seen
+            f.write("".join(f"{h['id']}\n" for h in base))
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
 
 
@@ -54,8 +74,10 @@ def _live(data, lane):
 
 def _session_start(data):
     sid = data.get("session_id") or ""
-    if sid and os.path.exists(_seen_file(sid)) and data.get("source") in ("clear", "compact"):
-        os.remove(_seen_file(sid))
+    if sid and data.get("source") in ("clear", "compact"):
+        for path in (_seen_file(sid), _mains_file(_seen_file(sid))):
+            if os.path.exists(path):
+                os.remove(path)
     try:
         live.remember(data.get("cwd") or os.getcwd())
     except Exception as e:  # the memory index must still arrive

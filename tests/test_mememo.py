@@ -928,6 +928,70 @@ def test_without_meaning_a_note_naming_the_subject_is_never_hidden(home, q):
     assert "m-a1" in text and "m-a2" in text and "UNKNOWN" not in text
 
 
+def test_an_extra_shown_without_its_body_comes_back_whole_later_in_the_session(home):
+    from mememo import hook
+
+    for i in range(3):
+        store.add_card("global", f"t{i}", "project", f"Zebra tuning padding {i}", f"Configuration detail {i}")
+    store.add_card(
+        "global",
+        "rt",
+        "project",
+        "Zebra runtime uses Python 3.14",
+        "Runtime flag is PYTHONUTF8=1.",
+        keys="zebra, tuning",
+    )
+    swept()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    first, _ = hook._prompt({**ask, "prompt": "zebra tuning"})
+    assert "Configuration detail 0" in first
+    second, _ = hook._prompt({**ask, "prompt": "Zebra runtime"})
+    assert "PYTHONUTF8=1" in second  # as main shows it: the first prompt gave the runtime claim at most, no body
+
+
+def test_an_extra_shown_without_its_body_is_not_repeated_on_every_prompt(home, monkeypatch):
+    from mememo import hook
+
+    swept()
+    hits = [{"id": "x1", "body": "a long body", "claim": "Extra claim", "type": "project"}]
+    monkeypatch.setattr(search, "search", lambda *a, **k: [dict(h) for h in hits])
+    monkeypatch.setattr(search, "recall_block", lambda hs, shown, **k: shown.extend(hs) or "block")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"}
+    assert [hook._prompt(ask)[1] for _ in range(2)] == [1, 0]  # the claim alone once
+    hits[0]["main"] = 0
+    assert hook._prompt(ask)[1] == 1  # main returns it now: it comes back, with its body
+
+
+def test_a_body_that_swaps_the_claims_words_is_not_bare():
+    assert not index._bare("Heron Worker calls Heron API", "Heron API calls Heron Worker.")
+    assert index._bare("Heron Worker calls Heron API", "Heron Worker calls Heron API.")
+    assert index._bare("Heron Worker calls Heron API", 'The user said on 2026-01-01: "Worker calls Heron API"')
+    claim = "Zebra listens on port 5433"
+    assert index._bare(claim, f'The user said on 2026-01-01: "{claim}"\n{claim}.')  # a quote, then restated
+
+
+def test_a_near_miss_is_told_by_whole_word_forms_only(monkeypatch):
+    names = {("heron", "analytics"): True}
+    con = swept()
+    monkeypatch.setattr(search, "_names", lambda *a, **k: names)  # the probe needs no notes here
+    _, look = search._naming(
+        con, "What string does Heron Analytics use?", ["string", "heron", "analytics"], False, "fts"
+    )
+    assert look({"lane": "global", "claim": "Heron Analytics streams logs", "body": "", "keys": "", "cos": 0.4})[1]
+    _, look = search._naming(con, "Who owns Heron Analytics?", ["owns", "heron", "analytics"], False, "fts")
+    assert not look(
+        {"lane": "global", "claim": "Heron Analytics is owned by Dana", "body": "", "keys": "", "cos": 0.4}
+    )[1]
+
+
+def test_a_note_with_the_asked_word_in_another_form_is_no_near_miss(monkeypatch):
+    card("global/h.md", "m-a1", "2026-11-02", "Heron Analytics is the reporting product, owned by Dana")
+    card("global/h.md", "m-a2", "2026-11-01", "Heron Analytics runs on PostgreSQL 15")
+    con = swept()
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(s, 0.45) for (s,) in con.execute("select sha from chunks")])
+    assert "m-a1" in [h["card_id"] for h in search.search(con, "Who owns Heron Analytics?", unknown=True)]
+
+
 def test_the_session_protocol_is_no_longer_than_mains():
     assert len(search.PROTOCOL) <= 1329 and search.PROTOCOL.count("{cmd}") <= 4  # main lists no fewer notes
 
