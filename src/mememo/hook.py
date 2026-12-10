@@ -12,25 +12,44 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 
 from mememo import binding, index, live, search, store, vectors  # noqa: E402
 
 DEFAULT_HOME = store.home()  # what a hook without --home uses, before any binding
-CLEAR_WAIT = 2  # a clear waits this long for a prompt holding the session, then leaves a .clear for the next one
 
 
 def _seen_file(sid):
     return os.path.join(store.home(), "sessions", "".join(c for c in sid if c.isalnum() or c in "-_") + ".txt")
 
 
-def _marks(path):
-    """The words of a session file: bare ids are what origin/main marks (and reads); "!id" HEAD showed whole, "~id"
-    HEAD showed as its claim alone. Unreadable is empty, all of it: recall matters more than not repeating a note.
-    None: bytes that are not text, so the file is written over."""
+def _marks(path, gen):
+    """(marks of generation gen, whether the file holds others) of a session file, each mark written "<gen>:<mark>":
+    a bare id is what main marks (origin/main writes it bare, as generation 0), "!id" HEAD showed whole, "~id" HEAD
+    showed as its claim alone. Unreadable is empty, all of it: recall matters more than not repeating a note. Bytes
+    that are not text say the file holds others, so it is written over."""
     try:
         with open(path, "rb") as f:
-            return set(f.read().decode("utf-8").split())
+            words = f.read().decode("utf-8").split()
     except FileNotFoundError:
-        return set()
+        return set(), False
     except (OSError, UnicodeDecodeError) as e:
         _warn(f"ERROR session read {e}")
-        return None if isinstance(e, UnicodeDecodeError) else set()
+        return set(), isinstance(e, UnicodeDecodeError)
+    pairs = [w.split(":", 1) if ":" in w else ("0", w) for w in words]
+    mine = {m for g, m in pairs if g == str(gen)}
+    return mine, len(mine) < len(pairs)
+
+
+def _generation(seen_path):
+    """How many clears the session has had: clear n is the file <seen>.clear.<n> (_forget), so a clear takes no lock,
+    deletes nothing and is never lost in a write it races. Marks planned under an earlier generation are void.
+    None: it cannot be told."""
+    n = 0  # ponytail: a stat per clear on every prompt and an empty file per clear, kept like the session files
+    while True:
+        try:
+            os.stat(f"{seen_path}.clear.{n + 1}")
+        except FileNotFoundError:
+            return n
+        except OSError as e:
+            _warn(f"ERROR session read {e}")
+            return None
+        n += 1
 
 
 def _warn(line):
@@ -62,8 +81,9 @@ def _prompt(data):
         except OSError as e:  # recall still goes out; marks are only written under the lock
             _warn(f"ERROR session lock {e}")
             locked = False
-        marks, cleared = _marks(seen_path), _read_bytes(seen_path + ".clear")
-        mode, marks = ("a", marks) if marks is not None and cleared is None else ("w", set())
+        gen = _generation(seen_path)
+        locked = locked and gen is not None  # an unknown generation reads nothing and marks nothing
+        marks, others = _marks(seen_path, gen) if gen is not None else (set(), False)
         # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
         base = [h for h in plain if h["id"] not in marks]
         hits = [h for h in hits if "!" + h["id"] not in marks]
@@ -73,11 +93,9 @@ def _prompt(data):
         # main marks every hit it returns; HEAD marks only what the block holds, and how
         new = [h["id"] for h in base] + [("!" if not h["body"] or h["id"] in whole else "~") + h["id"] for h in shown]
         try:
-            if locked:
-                with open(seen_path, mode) as f:
-                    f.write("".join(f"{m}\n" for m in new))
-                if cleared is not None and _read_bytes(seen_path + ".clear") == cleared:  # not a newer clear
-                    os.remove(seen_path + ".clear")
+            if locked:  # a file that holds older generations, or bytes that are not text, is written over
+                with open(seen_path, "w" if others else "a") as f:
+                    f.write("".join(f"{gen}:{m}\n" for m in ([*marks, *new] if others else new)))
         except OSError as e:
             _warn(f"ERROR session write {e}")
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
@@ -93,28 +111,23 @@ def _live(data, lane):
 
 
 def _forget(seen_path):
-    """A clear forgets what the session was shown: under the session lock, or, when a prompt holds it past CLEAR_WAIT,
-    by a <file>.clear that tells the next locked prompt to drop what it reads. The memory index must still arrive."""
+    """A clear starts a new generation by making one new file (_generation); a prompt that planned before it, and
+    writes after it, writes marks of the old generation, which no later prompt reads. The memory index must still
+    arrive. Not an append to the session file: on Windows an append is a seek and a write, which a racing write loses.
+    """
     try:
-        with store._locked(seen_path, wait=CLEAR_WAIT):
-            open(seen_path, "w").close()
-    except FileNotFoundError:  # no session state yet
-        pass
+        os.makedirs(os.path.dirname(seen_path), exist_ok=True)
+        n = _generation(seen_path)
+        if n is None:
+            return
+        while True:
+            try:  # two clears at once: each gets its own number
+                os.close(os.open(f"{seen_path}.clear.{n + 1}", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return
+            except FileExistsError:
+                n += 1
     except OSError as e:
         _warn(f"ERROR session clear {e}")
-        try:
-            with open(seen_path + ".clear", "wb") as f:
-                f.write(f"{os.getpid()} {time.time_ns()}".encode())
-        except OSError as e:
-            _warn(f"ERROR session clear {e}")
-
-
-def _read_bytes(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return None
 
 
 def _session_start(data):

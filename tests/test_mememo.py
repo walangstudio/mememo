@@ -704,7 +704,7 @@ def test_add_saves_when_another_add_holds_the_lock_and_a_keyless_add_never_waits
 def test_a_locked_topic_file_fails_the_add_without_blaming_the_add_lock(capsys):
     os.makedirs(os.path.join(store.mem_root(), "global"))
     done = held(os.path.join(store.mem_root(), "global", "notes.md"))
-    with pytest.raises(SystemExit, match="notes.md.lock"):
+    with pytest.raises(SystemExit, match="notes.md.klock"):
         cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
     assert "not checked" not in capsys.readouterr().err
     done.set()
@@ -793,7 +793,9 @@ def test_a_long_entry_is_left_out_not_the_notes_after_it(home):
     text, n = hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"})
     assert n == 1 and "fast profile" in text and "padding" not in text
     with open(hook._seen_file("s1")) as f:
-        assert [m for m in f.read().split() if m[0] in "!~"] == ["!" + search.search(swept(), "fast profile")[0]["id"]]
+        assert [m for m in f.read().split() if m[2] in "!~"] == [
+            "0:!" + search.search(swept(), "fast profile")[0]["id"]
+        ]
 
 
 def test_an_index_whose_fts_has_keys_gets_mains_fts_back(home):
@@ -970,7 +972,7 @@ def test_an_extra_shown_as_its_claim_comes_back_only_with_its_body(home):
     assert "Prisma 5" in first and "make db-migrate" not in first  # an extra, its claim alone
     hook._prompt({**ask, "prompt": "Which firewall port does Heron Analytics open?"})
     with open(hook._seen_file("s1")) as f:
-        assert f.read().split().count("~" + search.search(swept(), "Prisma 5")[0]["id"]) == 1  # not its claim again
+        assert f.read().split().count("0:~" + search.search(swept(), "Prisma 5")[0]["id"]) == 1  # not its claim again
     second, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})  # only its keys say orm
     assert "make db-migrate" in second
     third, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})
@@ -995,8 +997,8 @@ def test_prompts_of_one_session_take_turns_on_its_state(home, monkeypatch):
     zebra_runtime()
     real, inside, go, out, read = hook._marks, threading.Event(), threading.Event(), {}, {}
 
-    def paused(path):  # B stops right after reading the session state
-        marks = read[threading.current_thread().name] = real(path)
+    def paused(*a):  # B stops right after reading the session state
+        marks = read[threading.current_thread().name] = real(*a)
         if threading.current_thread().name == "B":
             inside.set()
             go.wait(5)
@@ -1016,7 +1018,7 @@ def test_prompts_of_one_session_take_turns_on_its_state(home, monkeypatch):
     for t in run.values():
         t.join(10)
     assert "PYTHONUTF8=1" in out["B"]  # as main shows it to B, which read the state before A
-    assert any(m[0] in "!~" for m in read["A"])  # A read the state after B wrote what it showed
+    assert any(m[0] in "!~" for m in read["A"][0])  # A read the state after B wrote what it showed
 
 
 def test_unreadable_or_unwritable_session_state_still_gives_recall(home, capsys):
@@ -1133,35 +1135,66 @@ def test_a_prompt_that_cannot_lock_its_session_gives_recall_and_marks_nothing(ho
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
 
 
-def test_a_clear_waits_for_a_prompt_that_holds_the_session(home, monkeypatch):
+def delayed_prompt(monkeypatch, ask, during):
+    """Run a prompt that stops right after reading the session state, call during(), then let it write."""
     import threading
 
     from mememo import hook
 
-    zebra_runtime()
     real, inside, go = hook._marks, threading.Event(), threading.Event()
 
-    def paused(path):  # B stops right after reading the session state
-        marks = real(path)
+    def paused(*a):
+        marks = real(*a)
         if threading.current_thread().name == "B":
             inside.set()
             go.wait(10)
         return marks
 
     monkeypatch.setattr(hook, "_marks", paused)
-    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
-    b = threading.Thread(target=hook._prompt, args=(ask,), name="B")
+    out = []
+    b = threading.Thread(target=lambda: out.append(hook._prompt(ask)), name="B")
     b.start()
     assert inside.wait(5)
-    clear = threading.Thread(target=hook._forget, args=(hook._seen_file("s1"),))
-    clear.start()
-    clear.join(0.5)
-    assert clear.is_alive()  # it waits for B
+    during()
     go.set()
     b.join(10)
-    clear.join(10)
-    assert not os.path.exists(hook._seen_file("s1") + ".clear")  # it cleared under the lock
-    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]  # B's marks went before the clear
+    monkeypatch.setattr(hook, "_marks", real)
+    assert out  # B ran to the end
+
+
+def test_a_clear_while_a_prompt_holds_the_session_voids_what_it_writes(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    delayed_prompt(monkeypatch, ask, lambda: hook._forget(path))  # no lock: it does not wait for the prompt
+    assert hook._generation(path) == 1 and "0:!" in open(path).read()  # B wrote, under the old generation
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert hook._prompt(ask) == ("", 0)
+    assert hook._prompt(ask)[1] == 0
+    delayed_prompt(monkeypatch, ask, lambda: (hook._forget(path), hook._forget(path)))  # two clears
+    assert hook._generation(path) == 3
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and hook._prompt(ask) == ("", 0)
+    assert "1:" not in open(path).read()  # older generations are written over
+    hook._forget(path)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]  # clears in a row each count
+
+
+def test_a_clear_on_a_session_that_never_recalled_makes_one_file(home):
+    from mememo import hook
+
+    hook._session_start({"cwd": str(home), "session_id": "s9", "source": "clear"})
+    assert [f for f in os.listdir(os.path.dirname(hook._seen_file("s9"))) if f.startswith("s9")] == [
+        f for f in os.listdir(os.path.dirname(hook._seen_file("s9"))) if f.startswith("s9.txt.clear.")
+    ] and len(os.listdir(os.path.dirname(hook._seen_file("s9")))) == 1
+
+
+def test_a_note_file_that_is_gone_gets_no_lock_file(home):
+    cid, path = store.add_card("global", "x", "project", "Kiwi deploys on Fridays", "")
+    with pytest.raises(ValueError):
+        store.link_supersedes(path + ".gone.md", cid, ["m-x"])
+    assert not os.path.exists(path + ".gone.md" + store.KLOCK) and os.path.exists(path + store.KLOCK)
 
 
 def test_a_filesystem_without_locks_still_takes_the_write(home, monkeypatch, capsys):
@@ -1175,40 +1208,7 @@ def test_a_filesystem_without_locks_still_takes_the_write(home, monkeypatch, cap
     assert "Kiwi deploys" in open(path, encoding="utf-8").read() and "no file locks" in capsys.readouterr().err
 
 
-def test_a_clear_that_cannot_lock_leaves_a_mark_a_newer_clear_is_not_undone(home, monkeypatch):
-    import contextlib
-
-    from mememo import hook
-
-    zebra_runtime()
-    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
-    path = hook._seen_file("s1")
-    assert hook._prompt(ask)[1]
-
-    @contextlib.contextmanager
-    def denied(*a, **k):
-        raise PermissionError(13, "denied")
-        yield
-
-    with monkeypatch.context() as m:
-        m.setattr(store, "_locked", denied)
-        hook._forget(path)
-    assert os.path.exists(path + ".clear")
-    real = search.recall_block
-
-    def again(*a, **k):  # a second clear lands while this prompt runs
-        with open(path + ".clear", "wb") as f:
-            f.write(b"a newer clear")
-        return real(*a, **k)
-
-    monkeypatch.setattr(search, "recall_block", again)
-    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
-    assert open(path + ".clear", "rb").read() == b"a newer clear"  # kept for the next prompt
-    monkeypatch.setattr(search, "recall_block", real)
-    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and not os.path.exists(path + ".clear")
-
-
-def test_a_bad_byte_is_written_over_and_a_clear_past_a_holder_is_honoured(home, monkeypatch):
+def test_a_bad_byte_is_written_over(home):
     from mememo import hook
 
     zebra_runtime()
@@ -1218,12 +1218,6 @@ def test_a_bad_byte_is_written_over_and_a_clear_past_a_holder_is_honoured(home, 
         f.write(b"\xff\n")
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
-    monkeypatch.setattr(hook, "CLEAR_WAIT", 0.2)
-    done = held(path)
-    hook._forget(path)
-    done.set()
-    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and not os.path.exists(path + ".clear")
-    assert hook._prompt(ask) == ("", 0)
 
 
 def test_clear_forgets_what_the_session_was_shown(home):
@@ -1235,7 +1229,7 @@ def test_clear_forgets_what_the_session_was_shown(home):
     hook._session_start({"cwd": str(home), "session_id": "s1", "source": "resume"})
     assert hook._prompt(ask) == ("", 0)
     hook._session_start({"cwd": str(home), "session_id": "s1", "source": "clear"})
-    assert os.path.getsize(hook._seen_file("s1")) == 0 and "runtime detail 0" in hook._prompt(ask)[0]
+    assert "runtime detail 0" in hook._prompt(ask)[0]
 
 
 def test_a_body_that_swaps_the_claims_words_is_not_bare():

@@ -348,4 +348,4 @@ def test_a_lock_file_stays_and_never_blocks_the_next_write():
     other, _ = store.add_card("global", "ci", "feedback", "Run the formatter before every commit", "")
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    assert cid in text and other in text and os.path.exists(path + ".lock")
+    assert cid in text and other in text and os.path.exists(path + store.KLOCK)  # an older build's .lock is ignored

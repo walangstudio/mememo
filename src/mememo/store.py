@@ -368,6 +368,8 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
 
 def link_supersedes(path, card_id, old, undo=False):
     """Add refs to an existing card's supersedes field, or remove them."""
+    if not os.path.exists(path):  # no lock file for a note file that is gone
+        raise ValueError(f"no card {card_id} in {path}")
     with _locked(path):
         with open(path, encoding="utf-8", newline="") as f:
             lines = f.read().splitlines(keepends=True)
@@ -421,13 +423,15 @@ else:
 
 
 _BUSY = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}  # what each OS says while another holds it
+KLOCK = ".klock"
 _NOLOCK = {errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}  # a filesystem without locks (some NFS, FUSE)
 
 
 @contextlib.contextmanager
 def _locked(path, wait=2.0):
-    """Hold a kernel lock on <path>.lock, a file that stays: the OS frees the lock when its holder exits or dies."""
-    lock = path + ".lock"
+    """Hold a kernel lock on <path>.klock, a file that stays: the OS frees the lock when its holder exits or dies. Not
+    <path>.lock, which older builds create and delete: two builds on one home at once are not supported."""
+    lock = path + KLOCK
     fd = os.open(lock, os.O_CREAT | os.O_RDWR)
     try:
         deadline, locked = time.monotonic() + wait, True
@@ -445,9 +449,6 @@ def _locked(path, wait=2.0):
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"memory file locked: {lock}") from None
                 time.sleep(0.01)
-        if locked:
-            with contextlib.suppress(OSError):  # an older build takes a lock file untouched for 10 s as a dead one's
-                os.utime(lock)
         try:
             yield
         finally:

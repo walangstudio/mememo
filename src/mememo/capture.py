@@ -1046,6 +1046,7 @@ def _remove_card(path, cid):
             if os.path.basename(path).startswith("captured-") and not store.parse_frontmatter(f.read())[1].strip():
                 f.close()
                 os.remove(path)  # capture made this file and nothing else is in it; history keeps the text
+                # its lock file stays: removing one another writer may wait on lets two writers hold the lock
 
 
 def undo(con, iid):
