@@ -33,10 +33,17 @@ def connect(readonly=False):
     if readonly:
         uri = db_path().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
         con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.2)
-        con.execute("pragma query_only=1")
-        if "keys" in _columns(con, "chunks"):
-            return con
-        con.close()  # an index from before search keys: upgraded once, so search can read it
+        try:
+            if "keys" not in _columns(con, "chunks"):
+                try:
+                    connect().close()  # an index from before search keys: upgraded once, so search reads keys
+                except sqlite3.Error:  # a read-only volume: read it as it is, without keys
+                    con.execute("create temp view chunks as select *, null as keys from main.chunks")
+            con.execute("pragma query_only=1")
+        except sqlite3.Error:
+            con.close()  # Windows cannot delete a damaged file that is still open
+            raise
+        return con
     os.makedirs(store.home(), exist_ok=True)
     con = sqlite3.connect(db_path(), timeout=5, isolation_level=None)
     try:
@@ -91,14 +98,15 @@ def same_slot(con, lane, type_, keys):
     return [(*v, bare[cid]) for cid, v in out.items()]
 
 
-_SAID = re.compile(r'^(?:The user said|The agent reported) on [\d-]+: ".*"')
+_SAID = re.compile(r'^(?:The user said|The agent reported) on [\d-]+: "(.*?)"$', re.M)
 
 
 def _bare(claim, body):
-    """No word in the body that the claim lacks, once the quote capture wrote first is set aside: an empty body, the
-    quote, or the claim again. "The admin port is 9000" under "Zebra listens on port 5433" is not bare."""
+    """No word in the body that the claim lacks, once capture's "The user said on <date>:" around a quote is set
+    aside: an empty body, a quote of the claim, or the claim again. "The admin port is 9000" under "Zebra listens on
+    port 5433" is not bare, in a quote or not."""
     words = set(re.findall(r"\w+", claim.casefold()))
-    return set(re.findall(r"\w+", _SAID.sub("", body, count=1).casefold())) <= words
+    return set(re.findall(r"\w+", _SAID.sub(r"\1", body, count=1).casefold())) <= words
 
 
 def _snapshot(rel, text, sha, fold_appends=True):

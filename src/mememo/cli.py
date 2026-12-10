@@ -1,6 +1,7 @@
 """mememo command line."""
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -36,29 +37,37 @@ def _older_versions(con, cid, claim):
 
 def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
-    refs, same = store.refs(a.supersedes), []
+    refs = store.refs(a.supersedes)
     check = refs or (store.slot(a.keys) and not a.no_supersede)
+
+    def save(slot):
+        same = []
+        if refs or slot:
+            try:
+                con = index.connect()
+                index.sweep(con)
+                _check_refs(con, refs)
+                if slot:
+                    same = [x for x in index.same_slot(con, _lane(a.lane), a.type, a.keys) if x[0] not in refs]
+            except sqlite3.Error as e:  # saving the note matters more than checking the link
+                print(f"mememo: could not check older versions ({e})", file=sys.stderr)
+        # Only a card with nothing beyond its claim goes unasked, and never a rule: the rest is the agent's call.
+        auto = [x for x in same if x[3] and a.type not in search._RULES]
+        old = ", ".join(refs + [x[0] for x in auto])
+        return *store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, old, a.src, keys=a.keys), same, auto
+
     try:
         if check:  # the slow part, before the lock: the sweep under it only reads what changed since
             index.sweep()
     except sqlite3.Error:
         pass
     try:
-        # ponytail: one lock per home with a 2 s wait; a sweep under it slower than that fails a parallel add loudly
-        with store._locked(store.adding()):  # another add must see this card before its own check
-            if check:
-                try:
-                    con = index.connect()
-                    index.sweep(con)
-                    _check_refs(con, refs)
-                    if not a.no_supersede:
-                        same = [x for x in index.same_slot(con, _lane(a.lane), a.type, a.keys) if x[0] not in refs]
-                except sqlite3.Error as e:  # saving the note matters more than checking the link
-                    print(f"mememo: could not check older versions ({e})", file=sys.stderr)
-            # Only a card with nothing beyond its claim goes unasked, and never a rule: the rest is the agent's call.
-            auto = [x for x in same if x[3] and a.type not in search._RULES]
-            old = ", ".join(refs + [x[0] for x in auto])
-            cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, old, a.src, keys=a.keys)
+        try:
+            with store._locked(store.adding()) if check else contextlib.nullcontext():  # the next add sees this card
+                cid, path, same, auto = save(check and not a.no_supersede)
+        except TimeoutError as e:  # another add holds the lock: the note matters more than the same-slot check
+            print(f"mememo: not checked for a live card with the same keys, which may stay live ({e})", file=sys.stderr)
+            cid, path, same, auto = save(False)
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")

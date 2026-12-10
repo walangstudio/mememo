@@ -125,6 +125,8 @@ _KEYS = ("id", "path", "lane", "type", "card_id", "date", "claim", "body", "curr
 COS_MIN = 0.42  # a note is kept if its meaning is this close to the question ...
 COVER = 0.8  # ... or this share of the question's words is literally in it (an invented name never is)
 KW_WEIGHT = 0.06
+# ponytail: measured with mdbr-leaf-ir: notes that share only the name scored 0.46-0.53, real answers 0.58-0.59
+NAME_COS = 0.55  # a note naming the asked subject but no other asked word must mean this much; retune on drift
 
 
 def _boost(score, here, glob):
@@ -138,14 +140,14 @@ def _text(r):
 
 def _names(con, prompt, ts, hits):
     """Two-word names of query terms next to each other in the prompt ("Heron Analytics"), as {name: strict}. Strict:
-    the prompt writes it capitalized mid-sentence and memory has it. Else one of the hits must write it so, so neither
-    "product analytics" nor a "Release Notes" page in some unrelated note is one."""
+    the prompt writes both words capitalized (mid-sentence, or opening it) and memory has it. Else one of the hits must
+    write it so, so neither "product analytics" nor a "Release Notes" page in some unrelated note is one."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())
     out = {}
     for a, b in dict.fromkeys(zip(words, words[1:])):
         if a not in ts or b not in ts or not (a + b).isalpha():
             continue
-        cap = re.compile(rf"[A-Za-z0-9,;:)]\s+{a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
+        cap = re.compile(rf"(?:^\W*|[A-Za-z0-9,;:)]\s+){a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
         if (
             cap.search(prompt)
             and con.execute("select 1 from fts where fts match ? limit 1", (f'"{a} {b}"',)).fetchone()
@@ -163,19 +165,32 @@ def _about(h, names, rest):
     if not names or h["type"] in _RULES:
         return True
     # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
-    text = " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
+    text = _words(h)
     # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
     # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
-    near = not rest or _matched(rest, text) > 0 or (h.get("cos") or 0) >= COS_MIN
+    near = not rest or _matched(rest, text) > 0 or (h.get("cos") or 0) >= NAME_COS
     return any(n in text for n in names) and near
 
 
+def _words(h):
+    return " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
+
+
 def _by_name(con, prompt, ts, hits, state):
-    """Hits about the subject the prompt names. A name only a hit capitalizes is a guess: if no hit is about it, all stay."""
+    """Hits about the subject the prompt names. A name only a hit capitalizes may be a title ("Release Notes"): if no
+    note but a rule is about it, the notes that have both its words apart stay; the one naming it is a near miss, and
+    one with a single word of it ("Heron ERP" for "heron analytics") a sibling."""
     names = _names(con, prompt, ts, hits)
     rest = [] if state else [t for t in ts if not any(f" {t} " in n for n in names)]
     kept = [h for h in hits if _about(h, names, rest)]
-    return kept if kept or any(names.values()) else hits
+    if any(names.values()) or any(h["type"] not in _RULES for h in kept):
+        return kept
+
+    def apart(h):
+        text = _words(h)
+        return all(n not in text for n in names) and any(_matched(n.split(), text) == 2 for n in names)
+
+    return [h for h in hits if h["type"] in _RULES or apart(h)]
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where, named):
@@ -303,6 +318,9 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
     notes = [h for h in every if _matched(ts, f"{h['path']} {h['claim']} {h['keys'] or ''}")] or every
     rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)
     top = _take(notes, k - len(rules))
+    newest = max(notes, key=lambda h: (h["date"] or "", h["card_id"] or ""), default=None)
+    if newest and newest not in top and sum(h["path"] == newest["path"] for h in top) >= 2:  # its file's cap took it
+        top = (top[:1] + [newest] + top[1:])[: k - len(rules)]
     # Only the first three are shown in full: the newest, this project's own ("CI status" matches every project), a rule.
     here = next((h for h in notes + every if lane and h["lane"] == lane), None)
     if here and here not in top[:2]:

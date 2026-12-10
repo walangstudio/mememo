@@ -986,7 +986,7 @@ def apply(con, iid, replaces=None):
             )
             rel = os.path.relpath(path, store.mem_root()).replace(os.sep, "/")
         _finish(con, iid, cid, rel)
-        index.sweep(ix)
+    index.sweep(ix)  # the card is written and marked: indexing it needs neither lock
     return f"#{iid} saved as {cid}" + (f", hides {', '.join(targets)}" if targets else "")
 
 

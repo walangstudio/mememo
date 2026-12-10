@@ -239,7 +239,7 @@ def chunks(path, text):
                 "supersedes": fields.get("supersedes"),
                 "src": fields.get("src"),
                 "keys": clean_keys(fields.get("keys")),
-                "type": fields.get("type") if fields.get("type") in TYPES else None,
+                "type": next((t for t in TYPES if t == (fields.get("type") or "").casefold()), None),
             }
             for part in _pack(rest, 1400):
                 yield {"claim": heading, "body": part, **card}
@@ -313,7 +313,9 @@ def clean_keys(keys):
     out = ""
     for k in filter(None, (" ".join(k.replace("|", " ").split()).casefold() for k in (keys or "").split(","))):
         if len(out) + len(k) + 2 > KEYS_MAX:
-            break
+            if ", " not in out:  # skipping the subject or the attribute would shift the slot
+                break
+            continue
         out = f"{out}, {k}" if out else k
     return out or None
 
