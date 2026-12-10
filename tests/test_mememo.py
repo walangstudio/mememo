@@ -139,8 +139,10 @@ def test_prompt_with_nothing_in_memory_says_so_once_notes_were_shown_it_stays_qu
     store.add_card("global", "sl", "project", "The Egret Search team chats in the Slack channel #es-dev", "noted")
     swept()
     ask = {"cwd": str(home), "session_id": "s1"}
-    for prompt in ("What Slack channel does the Osprey Gateway team use?", "What VPN do we use?"):
-        assert hook._prompt({**ask, "prompt": prompt}) == (search.NOTHING, 0), prompt
+    assert hook._prompt({**ask, "prompt": "What VPN do we use?"}) == (search.NOTHING, 0)
+    q = "What Slack channel does the Osprey Gateway team use?"
+    hits = search.search(swept(), q, semantic=False)  # the Osprey near misses go, a note without the name stays
+    assert [h["claim"] for h in hits] == ["The Egret Search team chats in the Slack channel #es-dev"]
     assert hook._prompt({**ask, "prompt": "ok"}) == ("", 0)
     text, n = hook._prompt({**ask, "prompt": "What CI does Osprey Gateway run on?"})
     assert n == 1 and "Jenkins" in text and "UNKNOWN" not in text
@@ -365,13 +367,20 @@ def test_a_named_project_never_ties_with_its_sibling():
     card("global/a.md", "m-a5", "2026-01-05", "Heron ERP product analytics use Segment")
     card("global/r.md", "m-r1", "2026-01-06", "Heron rule: never change the ORM on a Friday", type_="feedback")
     con = swept()
-    for q in ("What ORM does Heron Analytics use?", "what orm does heron analytics use"):
-        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-r1"], q
+    assert [h["card_id"] for h in search.search(con, "What ORM does Heron Analytics use?", semantic=False)] == ["m-r1"]
+    # lowercase, the name is weak: only the near misses go, as main returns the rest
+    assert [h["card_id"] for h in search.search(con, "what orm does heron analytics use", semantic=False)] == [
+        "m-a2",
+        "m-r1",
+    ]
     assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
     team = search.search(con, "heron analytics team", semantic=False)
-    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == [
-        ("heron", "analytics")
-    ]
+    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == {
+        ("heron", "analytics"): 0
+    }
+    assert not search._phrase(" heron storage ", "heron", "store")
+    assert search._phrase(" heron stores ", "heron", "store") and search._phrase(" heron note ", "heron", "notes")
+    assert search._phrase(" heron processes ", "heron", "process")
 
 
 def test_a_name_only_an_unrelated_note_capitalizes_does_not_hide_the_answer(home):
@@ -409,10 +418,12 @@ def test_a_name_fallback_skips_rules_but_never_returns_a_sibling_or_a_near_miss(
     con = swept()
     hits = search.search(con, "where are the mememo release notes kept?", semantic=False)
     assert "m-a1" in [h["card_id"] for h in hits]
+    assert search.search(con, "What ORM does Heron Analytics use?", semantic=False) == []
     for q in ("what orm does heron analytics use?", "heron analytics orm?", "Heron Analytics uses which ORM?"):
-        assert search.search(con, q, semantic=False) == [], q
+        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-a3"], q  # weak name: as main
     card("global/c.md", "m-a4", "2026-11-03", "Heron uses Segment for product analytics")
-    assert search.search(swept(), "what orm does heron analytics use?", semantic=False) == []
+    hits = search.search(swept(), "what orm does heron analytics use?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-a3"]  # Segment names heron and analytics apart, but not the ORM
 
 
 def test_a_title_cased_common_phrase_still_finds_the_note():
@@ -441,11 +452,98 @@ def test_a_name_only_the_keys_carry_still_counts(capsys):
     assert [h["claim"] for h in hits] == ["Uses Prisma 5 as its ORM"]
 
 
-def test_a_note_naming_only_the_parent_project_is_not_an_answer_for_a_named_part():
-    # ponytail pin: "Heron" alone does not name "Heron API"; aliases would be the upgrade
+def test_a_note_without_the_name_is_never_dropped():
     card("global/a.md", "m-a1", "2026-11-01", "Heron uses Prisma as its ORM")
     card("global/b.md", "m-a2", "2026-11-02", "Heron API rate limit is 100 rps")
-    assert search.search(swept(), "Heron API uses which ORM?", semantic=False) == []
+    card("global/c.md", "m-z1", "2026-11-01", "Zebra listens on port 5433")
+    card("global/d.md", "m-z2", "2026-11-02", "zebra app icons live in assets/icons")
+    card("global/e.md", "m-z3", "2026-11-02", "The Zebra Service runbook lists every port forward")
+    con = swept()
+    for q, want in (
+        ("Heron API uses which ORM?", ["m-a1"]),
+        ("What ORM does the Heron API use?", ["m-a1"]),
+        ("What port does the Zebra App listen on?", ["m-z1"]),
+        ("what port does the zebra service listen on?", ["m-z1", "m-z3"]),
+    ):
+        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == want, q
+
+
+def test_an_unrelated_page_with_the_name_does_not_hide_the_answer():
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card("global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow Release Notes are kept on GitHub")
+    hits = search.search(swept(), "Where are the mememo release notes kept?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-a1", "m-a2"]  # a name only a hit writes reorders nothing
+
+
+@pytest.mark.parametrize(
+    "notes, prompts",
+    [
+        (
+            ["Zebra prod deploys need the VPN and run make ship-prod", "Deployed Zebra 2.1 to prod on 2026-11-01"],
+            ["Deploy Zebra to prod"],
+        ),
+        (
+            ["Zebra auth module uses JWT with a 15 minute expiry", "Refactor Zebra billing module after the Q4 freeze"],
+            ["Refactor Zebra auth module", "refactor zebra auth module"],
+        ),
+        (
+            ["Pelican database is Postgres 14 on RDS", "Do not migrate Pelican database schemas on Fridays"],
+            ["Migrate Pelican database to Postgres 16"],
+        ),
+        (
+            ["Zebra staging deploys go through make ship", "Deploy Zebra on Fridays only after staging smoke tests"],
+            ["how do i deploy zebra to staging?"],
+        ),
+        (
+            ["Zebra listens on port 5433", "Firewall: all database ports are closed to the internet"],
+            ["Database Port for zebra?", "What is the Database Port for zebra?"],
+        ),
+    ],
+)
+def test_a_prompt_opening_with_a_verb_and_a_name_keeps_the_answer(notes, prompts):
+    for i, claim in enumerate(notes):
+        card(f"global/n{i}.md", f"m-n{i}", "2026-11-0%d" % (i + 1), claim)
+    con = swept()
+    for q in prompts:
+        assert "m-n0" in [h["card_id"] for h in search.search(con, q, semantic=False)], q
+
+
+def test_a_state_question_puts_the_named_note_first():
+    card("global/a.md", "m-h1", "2026-10-01", "Heron Analytics status: migration to Postgres half done")
+    card("global/b.md", "m-x1", "2026-11-05", "Heron team moved product analytics to Segment")
+    hits = search.search(swept(), "What is the current status of Heron Analytics?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-h1", "m-x1"]
+
+
+def test_a_named_answer_is_taken_before_other_projects_notes():
+    for i, p in enumerate(
+        ("Egret Search", "Pelican CRM", "Heron ERP", "Heron Analytics", "Pelican Mobile", "Egret Portal")
+    ):
+        claim, keys = f"{p} static assets are served through Akamai", f" | keys: {p}, static assets cdn, serves"
+        card(f"global/s{i}.md", f"m-s{i}", "2026-07-01", claim, extra=keys)
+    card("global/o.md", "m-o1", "2026-11-04", "Osprey Gateway went back from Akamai to Cloudflare for the CDN")
+    for i in range(12):  # near misses that make the name common
+        card(f"global/g{i}.md", f"m-g{i}", "2026-07-01", f"Osprey Gateway fact number {i} about its gateway")
+    hits = search.search(swept(), "What CDN serves Osprey Gateway static assets?", semantic=False)
+    assert hits[0]["card_id"] == "m-o1"
+
+
+def test_a_state_question_finds_its_subject_among_the_named_notes():
+    card("global/a.md", "m-p1", "2026-07-25", "Pelican CRM moved the runtime from Node 20 to Python 3.13")
+    for i, what in enumerate(("on-call paging uses Splunk", "sprint length is three weeks", "backups run at 23:00")):
+        card(f"global/p{i}.md", f"m-p{i + 2}", f"2026-11-1{i}", f"Pelican CRM {what}")
+    card("global/m.md", "m-m1", "2026-11-20", "Pelican Mobile runs on the Python 3.12 runtime")
+    card("global/n.md", "m-m2", "2026-11-21", "Pelican Mobile ships every two weeks")
+    hits = search.search(swept(), "What runtime version does Pelican CRM run on?", semantic=False)
+    assert hits[0]["card_id"] == "m-p1"
+
+
+def test_a_name_found_only_in_a_superseded_note_is_not_a_name():
+    card("global/a.md", "m-a1", "2026-11-01", "Zebra rotates its SSH key monthly")
+    card("global/b.md", "m-a2", "2026-10-01", "Deploy Key rotation for zebra is manual")
+    card("global/b.md", "m-a3", "2026-10-02", "Zebra moved to GitHub Apps", supersedes="m-a2")
+    q = "What is the Deploy Key for zebra?"
+    assert search._names(swept(), q, search.terms(q), []) == {}
 
 
 def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
@@ -633,6 +731,9 @@ def test_a_fact_inside_a_captured_quote_is_not_bare():
     assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433; admin port is 9000"')
     assert not index._bare("X", 'The agent reported on 2026-12-01: "x" and then "b c d"')
     assert not index._bare("Zebra data directory is /srv/zebra-data", 'The user said on 2026-01-01: "/srv/zebra/data"')
+    assert not index._bare("Zebra data directory is /srv/zebra/data", 'The user said on 2026-01-01: "/srv/Zebra/data"')
+    assert index._bare("Don't deploy zebra on Fridays", 'The user said on 2026-01-01: "don\'t deploy zebra on Fridays"')
+    assert index._bare("Zebra data directory is /srv/zebra/data", 'The user said on 2026-01-01: "zebra data directory"')
     assert index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433."\r\n')
     assert not index._bare("Zebra does not listen on port 5433", "Zebra does listen on port 5433")
     assert not index._bare("Zebra listens on port 5433", "Zebra doesn't listen on port 5433")

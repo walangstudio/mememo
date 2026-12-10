@@ -113,9 +113,9 @@ def _subject(hits, ts):
 def _take(hits, k, floor=0.0):
     out, per_file = [], {}
     for h in hits:
-        if len(out) >= k or (out and h["score"] < floor * out[0]["score"]):
+        if len(out) >= k:
             break
-        if per_file.get(h["path"], 0) < 2:
+        if (not out or h["score"] >= floor * out[0]["score"]) and per_file.get(h["path"], 0) < 2:
             per_file[h["path"]] = per_file.get(h["path"], 0) + 1
             out.append(h)
     return out
@@ -139,27 +139,29 @@ def _text(r):
 
 
 def _names(con, prompt, ts, hits):
-    """Two-word names of query terms next to each other in the prompt ("Heron Analytics"): the prompt writes both words
-    capitalized (mid-sentence, or opening it) and some note has the phrase, or a hit writes it capitalized mid-sentence.
+    """Two-word names of query terms next to each other in the prompt ("Heron Analytics"), as {(a, b): strength}. 2,
+    strong: the prompt writes both words capitalized mid-sentence and a live note has the phrase. 1: the prompt opens
+    with them so written. 0: only a hit writes them so mid-sentence (never at its claim's start, never across a line
+    break).
     So "product analytics" is not one."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())
-    out = []
+    out = {}
     for a, b in dict.fromkeys(zip(words, words[1:])):
         if a not in ts or b not in ts or not (a + b).isalpha():
             continue
-        cap = re.compile(rf"(?:^\W*|[A-Za-z0-9,;:)]\s+){a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
-        if any(cap.search(f"{h['claim']} {h['body']}") for h in hits) or (
-            cap.search(prompt)
-            and any(
-                _phrase(_norm(" ".join(filter(None, row))), a, b)
-                for row in con.execute(
-                    "select c.path, c.claim, c.body, c.keys from fts join chunks c on c.id=fts.rowid where fts match ?"
-                    " limit 50",
-                    (f'"{a} {b}"',),
-                )
+        name = rf"{a[0].upper()}(?i:{a[1:]})[ \t-]+{b[0].upper()}(?i:{b[1:]})\b"
+        mid = re.compile(rf"[A-Za-z0-9,;:)][ \t]+{name}")
+        if (mid.search(prompt) or re.match(rf"\W*{name}", prompt)) and any(
+            _phrase(_norm(" ".join(filter(None, row))), a, b)
+            for row in con.execute(
+                "select c.path, c.claim, c.body, c.keys from fts join chunks c on c.id=fts.rowid where fts match ?"
+                " and c.current=1 and c.superseded=0 limit 50",
+                (f'"{a} {b}"',),
             )
         ):
-            out.append((a, b))
+            out[(a, b)] = 2 if mid.search(prompt) else 1
+        elif any(mid.search(h["claim"]) or mid.search(h["body"]) for h in hits):
+            out[(a, b)] = 0
     return out
 
 
@@ -167,42 +169,51 @@ def _norm(text):
     return " " + _NONWORD.sub(" ", text.lower()) + " "
 
 
-def _words(h):
-    return _norm(" ".join((h["path"], h["claim"], h["body"], h["keys"] or "")))
-
-
 def _phrase(text, a, b):
-    """The name in a normalized text, word next to word, matched on the stems _matched uses ("deploy keys")."""
-    return re.search(rf" {re.escape(_stem(a))}\w* {re.escape(_stem(b))}\w* ", text) is not None
+    """The name in a normalized text, word next to word: the first on the stem _matched uses ("deploy" in "deployed
+    zebra"), the second whole or plural, so "heron storage" is not "heron store"."""
+    return re.search(rf" {re.escape(_stem(a))}\w* {_whole(b)} ", text) is not None
 
 
-def _by_name(con, prompt, ts, hits, state):
-    """A prompt that names something ("Heron Analytics") wants notes about it, so a sibling ("Heron ERP") or another
-    project's note on the same topic cannot tie; rules hold everywhere. The notes that have the name are the candidates;
-    if none passes, the notes with both its words apart ("release" ... "notes" under a "Release Notes" page). A candidate
-    also needs one other asked word or a meaning close to the question: one that only names the subject is a near miss.
-    Nothing passing means nothing, never the unfiltered hits."""
+def _whole(word):
+    forms = {word, word + "s", word + "es"} | ({word[:-1]} if re.search(r"[^s]s$", word) and len(word) > 3 else set())
+    return "(?:" + "|".join(map(re.escape, sorted(forms))) + ")"
+
+
+def _by_name(con, prompt, ts, hits, state, take=list, each=list):
+    """A prompt that names something ("Heron Analytics") puts the notes about it first: the name and an answer word,
+    then both its words apart, then the rest; a name only a hit writes reorders nothing. Only two kinds of note go. A near miss: it names the subject (or has
+    both its words) but no other asked word and no close meaning. And, for a name the prompt writes capitalized
+    mid-sentence, a sibling ("Heron ERP") once some hit names the subject. A note without the name always stays.
+    each: orders one part; take: picks from the parts in order (limit, per-file cap)."""
     names = _names(con, prompt, ts, hits)
     if not names:
-        return hits
+        return take(each(hits))
     rest = [] if state else [t for t in ts if not any(t in n for n in names)]
-    # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
-    # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
-    # ponytail: a note that names its subject only by its lane path, a pronoun or one word of the name ("Heron" for
-    # "Heron API") is dropped, and a sibling's note with both words apart plus an asked word ("Heron ERP ... analytics
-    # ... ORM") passes when no note naming the subject does; add aliases if either bites.
-    texts = {id(h): _words(h) for h in hits}
+    # ponytail: one other asked word; half of them dropped real answers in the scale test ("X went back from A to
+    # B for the CDN" for "What CDN serves X static assets?"). A common word still slips through.
+    texts = {id(h): _norm(f"{h['claim']} {h['body']} {h['keys'] or ''}") for h in hits}
+    where = {id(h): _norm(h["path"]) + texts[id(h)] for h in hits}  # a lane or file path may name the subject
+    named = {id(h) for h in hits if any(_phrase(where[id(h)], a, b) for a, b in names)}
+    both = named | {id(h) for h in hits if any(_matched([a, b], where[id(h)]) == 2 for a, b in names)}
+    order = any(names.values())
+    siblings = [
+        re.compile(rf"\b(?i:{a})[ \t]+(?!(?i:{_whole(b)})\b)[A-Z]")
+        for (a, b), strength in names.items()
+        if strength == 2 and any(id(h) in named and h["type"] not in _RULES for h in hits)
+    ]
 
-    def passes(h):
-        return not rest or _matched(rest, texts[id(h)]) > 0 or (h.get("cos") or 0) >= NAME_COS
+    def rank(h):
+        answers = not rest or _matched(rest, texts[id(h)]) > 0 or (h.get("cos") or 0) >= NAME_COS
+        if h["type"] not in _RULES and (
+            (id(h) in both and not answers)
+            or (id(h) not in named and any(s.search(f"{h['claim']}\n{h['body']}") for s in siblings))
+        ):
+            return None
+        return 0 if not order or id(h) in named and answers else 1 if id(h) in both else 2
 
-    notes = [h for h in hits if h["type"] not in _RULES]
-    named = {id(h) for h in notes if any(_phrase(texts[id(h)], a, b) for a, b in names)}
-    apart = {id(h) for h in notes if any(_matched([a, b], texts[id(h)]) == 2 for a, b in names)} - named
-    kept = {id(h) for h in notes if id(h) in named and passes(h)} or {
-        id(h) for h in notes if id(h) in apart and passes(h)
-    }
-    return [h for h in hits if h["type"] in _RULES or id(h) in kept]
+    ranks = {id(h): rank(h) for h in hits}
+    return take([h for r in (0, 1, 2) for h in each([h for h in hits if ranks[id(h)] == r])])
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where, named):
@@ -247,9 +258,8 @@ def _blend(con, rows, ts, vec, lane, k, skip, where, named):
         score = (low if c is None else c) + KW_WEIGHT * r[11] / best
         score = _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)
         hits.append({**dict(zip(_KEYS, r)), "score": score, "cos": cos.get(r[0])})
-    hits = named(hits)
     hits.sort(key=lambda h: -h["score"])
-    return _take(hits, k)
+    return named(hits, lambda hs: _take(hs, k))
 
 
 def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None, semantic=True):
@@ -292,8 +302,8 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
     else:
         return []
 
-    def named(hits):
-        return _by_name(con, prompt, ts, hits, state)
+    def named(hits, take=list, each=list):
+        return _by_name(con, prompt, ts, hits, state, take, each)
 
     if vec is not None:
         return _blend(con, rows, ts, vec, lane, k, skip, where, named)
@@ -320,12 +330,11 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
                 "score": r[11] * mult,
             }
         )
-    hits = named(hits)
     hits.sort(key=lambda h: -h["score"])
     if not state:
-        return _take(hits, k, floor=0.5)
+        return named(hits, lambda hs: _take(hs, k, floor=0.5))
     # Rules do not go stale with age, so they keep their own places and cannot be crowded out by recent notes.
-    every = _subject(_newest_first([h for h in hits if h["type"] not in _RULES], ts), ts)
+    every = named([h for h in hits if h["type"] not in _RULES], each=lambda hs: _subject(_newest_first(hs, ts), ts))
     # a passing mention in some other project's note is not the subject
     notes = [h for h in every if _matched(ts, f"{h['path']} {h['claim']} {h['keys'] or ''}")] or every
     rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)

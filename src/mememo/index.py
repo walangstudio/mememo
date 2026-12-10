@@ -111,7 +111,8 @@ def _bare(claim, body):
 
 
 def _tokens(text):
-    return {w.strip(".,;:!?\"'()[]{}").casefold() for w in text.split()} - {""}
+    words = (w.strip(".,;:!?\"'()[]{}") for w in text.split())
+    return {w.lower() if w.replace("'", "").isalpha() else w for w in words} - {""}
 
 
 def _negated(words):
