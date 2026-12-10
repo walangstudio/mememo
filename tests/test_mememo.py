@@ -135,7 +135,7 @@ def test_prompt_with_nothing_in_memory_says_so_once_notes_were_shown_it_stays_qu
     from mememo import hook
 
     store.add_card("global", "ci", "project", "Osprey Gateway CI runs on Jenkins", "noted")
-    store.add_card("global", "qa", "project", "Osprey Gateway QA is done by the in-house QA team", "noted")
+    store.add_card("global", "qa", "project", "Osprey Gateway QA is done by TestNest", "noted")
     store.add_card("global", "sl", "project", "The Egret Search team chats in the Slack channel #es-dev", "noted")
     swept()
     ask = {"cwd": str(home), "session_id": "s1"}

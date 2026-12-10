@@ -155,14 +155,15 @@ def _names(con, prompt, ts):
 
 def _about(h, names, rest):
     """A prompt that names something ("Heron Analytics") wants notes that name it too, so a sibling ("Heron ERP") or
-    another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words, one of
-    which the note must have half of, so a note that only names the subject, or shares one word of several, is a
-    near miss, not an answer."""
+    another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words; the note
+    needs one of them, so one that only names the subject is a near miss, not an answer."""
     if not names or h["type"] in _RULES:
         return True
     # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
     text = " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
-    return any(n in text for n in names) and (not rest or _matched(rest, text) * 2 >= len(rest))
+    # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
+    # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
+    return any(n in text for n in names) and (not rest or _matched(rest, text) > 0)
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where, about):

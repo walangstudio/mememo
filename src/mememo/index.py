@@ -73,12 +73,14 @@ def same_slot(con, lane, type_, keys):
     """[(card id, date, claim)] of live cards of this lane and type whose keys start with the same subject and attribute:
     the fact a new card with these keys restates. Never across lanes, never on a guess from the wording."""
     want = store.slot(keys)
+    if not want:
+        return []
     rows = con.execute(
         "select card_id, date, claim, keys from chunks where current=1 and superseded=0 and card_id is not null"
         " and keys is not null and lane=? and type=? order by date, card_id",
         (lane, type_),
     )
-    out = {cid: (cid, date, claim) for cid, date, claim, k in rows if want and store.slot(k) == want}
+    out = {cid: (cid, date, claim) for cid, date, claim, k in rows if store.slot(k) == want}
     return list(out.values())
 
 
