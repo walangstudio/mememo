@@ -61,15 +61,21 @@ def cmd_add(a):
             index.sweep()
     except sqlite3.Error:
         pass
-    try:
+    with contextlib.ExitStack() as held:
+        slot = check and not a.no_supersede
+        if check:
+            try:
+                held.enter_context(store._locked(store.adding()))  # the next add sees this card before its own check
+            except TimeoutError as e:  # another add holds the lock: the note matters more than the same-slot check
+                print(
+                    f"mememo: not checked for a live card with the same keys, which may stay live ({e})",
+                    file=sys.stderr,
+                )
+                slot = False
         try:
-            with store._locked(store.adding()) if check else contextlib.nullcontext():  # the next add sees this card
-                cid, path, same, auto = save(check and not a.no_supersede)
-        except TimeoutError as e:  # another add holds the lock: the note matters more than the same-slot check
-            print(f"mememo: not checked for a live card with the same keys, which may stay live ({e})", file=sys.stderr)
-            cid, path, same, auto = save(False)
-    except (ValueError, TimeoutError) as e:
-        sys.exit(f"mememo: {e}")
+            cid, path, same, auto = save(slot)
+        except (ValueError, TimeoutError) as e:
+            sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
     for ref, date, claim, _ in auto:
         print(f"  supersedes {ref} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")

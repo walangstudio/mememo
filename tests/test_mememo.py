@@ -369,9 +369,9 @@ def test_a_named_project_never_ties_with_its_sibling():
         assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-r1"], q
     assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
     team = search.search(con, "heron analytics team", semantic=False)
-    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == {
-        " heron analytics ": False
-    }
+    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == [
+        ("heron", "analytics")
+    ]
 
 
 def test_a_name_only_an_unrelated_note_capitalizes_does_not_hide_the_answer(home):
@@ -411,6 +411,41 @@ def test_a_name_fallback_skips_rules_but_never_returns_a_sibling_or_a_near_miss(
     assert "m-a1" in [h["card_id"] for h in hits]
     for q in ("what orm does heron analytics use?", "heron analytics orm?", "Heron Analytics uses which ORM?"):
         assert search.search(con, q, semantic=False) == [], q
+    card("global/c.md", "m-a4", "2026-11-03", "Heron uses Segment for product analytics")
+    assert search.search(swept(), "what orm does heron analytics use?", semantic=False) == []
+
+
+def test_a_title_cased_common_phrase_still_finds_the_note():
+    card("global/k.md", "m-k1", "2026-11-01", "Deploy keys for zebra rotate monthly")
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card(
+        "global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow publishes its Release Notes page weekly"
+    )
+    card("global/z.md", "m-z1", "2026-11-01", "Zebra database listens on port 5433")
+    card("global/f.md", "m-f1", "2026-11-01", "Firewall: all database ports are closed to the internet")
+    con = swept()
+    for q, want in (
+        ("Deploy Key rotation for zebra?", "m-k1"),
+        ("How often does the Deploy Key for zebra rotate?", "m-k1"),
+        ("Release Notes for mememo are kept where?", "m-a1"),
+        ("Where are the Release Notes for mememo?", "m-a1"),
+        ("Database Port for zebra?", "m-z1"),
+    ):
+        assert want in [h["card_id"] for h in search.search(con, q, semantic=False)], q
+
+
+def test_a_name_only_the_keys_carry_still_counts(capsys):
+    cli.main(["add", "--claim", "Uses Prisma 5 as its ORM", "--keys", "heron analytics, orm"])
+    cli.main(["add", "--claim", "Heron ERP uses Django ORM", "--keys", "heron erp, orm"])
+    hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["claim"] for h in hits] == ["Uses Prisma 5 as its ORM"]
+
+
+def test_a_note_naming_only_the_parent_project_is_not_an_answer_for_a_named_part():
+    # ponytail pin: "Heron" alone does not name "Heron API"; aliases would be the upgrade
+    card("global/a.md", "m-a1", "2026-11-01", "Heron uses Prisma as its ORM")
+    card("global/b.md", "m-a2", "2026-11-02", "Heron API rate limit is 100 rps")
+    assert search.search(swept(), "Heron API uses which ORM?", semantic=False) == []
 
 
 def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
@@ -454,12 +489,22 @@ def test_add_lists_a_same_slot_card_with_more_than_its_claim_instead_of_hiding_i
 def test_add_saves_when_another_add_holds_the_lock_and_a_keyless_add_never_waits(capsys, home):
     open(store.adding() + ".lock", "w").close()
     cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
-    assert capsys.readouterr().out.startswith("saved ")
+    out, err = capsys.readouterr()
+    assert out.startswith("saved ") and "not checked" in err
     with pytest.raises(SystemExit, match="nothing to supersede"):  # a wrong link is still refused
         cli.main(["add", "--claim", "Kiwi deploys daily", "--keys", "kiwi, deploy day", "--supersedes", "m-nope"])
-    started = time.time()
-    cli.main(["add", "--claim", "Kiwi deploys from main"])
-    assert capsys.readouterr().out.startswith("saved ") and time.time() - started < 1
+    capsys.readouterr()
+    cli.main(["add", "--claim", "Kiwi deploys from main"])  # no keys: it never asks for the lock still held
+    out, err = capsys.readouterr()
+    assert out.startswith("saved ") and "not checked" not in err
+
+
+def test_a_locked_topic_file_fails_the_add_without_blaming_the_add_lock(capsys):
+    os.makedirs(os.path.join(store.mem_root(), "global"))
+    open(os.path.join(store.mem_root(), "global", "notes.md.lock"), "w").close()
+    with pytest.raises(SystemExit, match="notes.md.lock"):
+        cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
+    assert "not checked" not in capsys.readouterr().err
 
 
 def test_a_rule_and_a_fact_with_the_same_keys_never_hide_each_other(capsys):
@@ -587,6 +632,10 @@ def test_a_fact_inside_a_captured_quote_is_not_bare():
     assert index._bare(claim, 'The user said on 2026-01-01: "port 5433"')
     assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433; admin port is 9000"')
     assert not index._bare("X", 'The agent reported on 2026-12-01: "x" and then "b c d"')
+    assert not index._bare("Zebra data directory is /srv/zebra-data", 'The user said on 2026-01-01: "/srv/zebra/data"')
+    assert index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433."\r\n')
+    assert not index._bare("Zebra does not listen on port 5433", "Zebra does listen on port 5433")
+    assert not index._bare("Zebra listens on port 5433", "Zebra doesn't listen on port 5433")
 
 
 def test_slot_keeps_a_repeated_key_and_folds_case():

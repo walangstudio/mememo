@@ -139,58 +139,70 @@ def _text(r):
 
 
 def _names(con, prompt, ts, hits):
-    """Two-word names of query terms next to each other in the prompt ("Heron Analytics"), as {name: strict}. Strict:
-    the prompt writes both words capitalized (mid-sentence, or opening it) and memory has it. Else one of the hits must
-    write it so, so neither "product analytics" nor a "Release Notes" page in some unrelated note is one."""
+    """Two-word names of query terms next to each other in the prompt ("Heron Analytics"): the prompt writes both words
+    capitalized (mid-sentence, or opening it) and some note has the phrase, or a hit writes it capitalized mid-sentence.
+    So "product analytics" is not one."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())
-    out = {}
+    out = []
     for a, b in dict.fromkeys(zip(words, words[1:])):
         if a not in ts or b not in ts or not (a + b).isalpha():
             continue
         cap = re.compile(rf"(?:^\W*|[A-Za-z0-9,;:)]\s+){a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
-        if (
+        if any(cap.search(f"{h['claim']} {h['body']}") for h in hits) or (
             cap.search(prompt)
-            and con.execute("select 1 from fts where fts match ? limit 1", (f'"{a} {b}"',)).fetchone()
+            and any(
+                _phrase(_norm(" ".join(filter(None, row))), a, b)
+                for row in con.execute(
+                    "select c.path, c.claim, c.body, c.keys from fts join chunks c on c.id=fts.rowid where fts match ?"
+                    " limit 50",
+                    (f'"{a} {b}"',),
+                )
+            )
         ):
-            out[f" {a} {b} "] = True
-        elif any(cap.search(f"{h['claim']} {h['body']}") for h in hits):
-            out[f" {a} {b} "] = False
+            out.append((a, b))
     return out
 
 
-def _about(h, names, rest):
-    """A prompt that names something ("Heron Analytics") wants notes that name it too, so a sibling ("Heron ERP") or
-    another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words; the note
-    needs one of them, or a meaning close to the question, so one that only names the subject is a near miss."""
-    if not names or h["type"] in _RULES:
-        return True
-    # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
-    text = _words(h)
-    # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
-    # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
-    near = not rest or _matched(rest, text) > 0 or (h.get("cos") or 0) >= NAME_COS
-    return any(n in text for n in names) and near
+def _norm(text):
+    return " " + _NONWORD.sub(" ", text.lower()) + " "
 
 
 def _words(h):
-    return " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
+    return _norm(" ".join((h["path"], h["claim"], h["body"], h["keys"] or "")))
+
+
+def _phrase(text, a, b):
+    """The name in a normalized text, word next to word, matched on the stems _matched uses ("deploy keys")."""
+    return re.search(rf" {re.escape(_stem(a))}\w* {re.escape(_stem(b))}\w* ", text) is not None
 
 
 def _by_name(con, prompt, ts, hits, state):
-    """Hits about the subject the prompt names. A name only a hit capitalizes may be a title ("Release Notes"): if no
-    note but a rule is about it, the notes that have both its words apart stay; the one naming it is a near miss, and
-    one with a single word of it ("Heron ERP" for "heron analytics") a sibling."""
+    """A prompt that names something ("Heron Analytics") wants notes about it, so a sibling ("Heron ERP") or another
+    project's note on the same topic cannot tie; rules hold everywhere. The notes that have the name are the candidates;
+    if none passes, the notes with both its words apart ("release" ... "notes" under a "Release Notes" page). A candidate
+    also needs one other asked word or a meaning close to the question: one that only names the subject is a near miss.
+    Nothing passing means nothing, never the unfiltered hits."""
     names = _names(con, prompt, ts, hits)
-    rest = [] if state else [t for t in ts if not any(f" {t} " in n for n in names)]
-    kept = [h for h in hits if _about(h, names, rest)]
-    if any(names.values()) or any(h["type"] not in _RULES for h in kept):
-        return kept
+    if not names:
+        return hits
+    rest = [] if state else [t for t in ts if not any(t in n for n in names)]
+    # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
+    # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
+    # ponytail: a note that names its subject only by its lane path, a pronoun or one word of the name ("Heron" for
+    # "Heron API") is dropped, and a sibling's note with both words apart plus an asked word ("Heron ERP ... analytics
+    # ... ORM") passes when no note naming the subject does; add aliases if either bites.
+    texts = {id(h): _words(h) for h in hits}
 
-    def apart(h):
-        text = _words(h)
-        return all(n not in text for n in names) and any(_matched(n.split(), text) == 2 for n in names)
+    def passes(h):
+        return not rest or _matched(rest, texts[id(h)]) > 0 or (h.get("cos") or 0) >= NAME_COS
 
-    return [h for h in hits if h["type"] in _RULES or apart(h)]
+    notes = [h for h in hits if h["type"] not in _RULES]
+    named = {id(h) for h in notes if any(_phrase(texts[id(h)], a, b) for a, b in names)}
+    apart = {id(h) for h in notes if any(_matched([a, b], texts[id(h)]) == 2 for a, b in names)} - named
+    kept = {id(h) for h in notes if id(h) in named and passes(h)} or {
+        id(h) for h in notes if id(h) in apart and passes(h)
+    }
+    return [h for h in hits if h["type"] in _RULES or id(h) in kept]
 
 
 def _blend(con, rows, ts, vec, lane, k, skip, where, named):

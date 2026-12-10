@@ -103,10 +103,19 @@ _SAID = re.compile(r'^(?:The user said|The agent reported) on [\d-]+: "(.*?)"$',
 
 def _bare(claim, body):
     """No word in the body that the claim lacks, once capture's "The user said on <date>:" around a quote is set
-    aside: an empty body, a quote of the claim, or the claim again. "The admin port is 9000" under "Zebra listens on
-    port 5433" is not bare, in a quote or not."""
-    words = set(re.findall(r"\w+", claim.casefold()))
-    return set(re.findall(r"\w+", _SAID.sub(r"\1", body, count=1).casefold())) <= words
+    aside: an empty body, a quote of the claim, or the claim again. Words are split on whitespace and lose only the
+    punctuation around them, so "/srv/zebra/data" is not "/srv/zebra-data". "The admin port is 9000" under "Zebra
+    listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not"."""
+    words, said = _tokens(claim), _tokens(_SAID.sub(r"\1", body.replace("\r\n", "\n"), count=1))
+    return said <= words and (not said or _negated(said) == _negated(words))
+
+
+def _tokens(text):
+    return {w.strip(".,;:!?\"'()[]{}").casefold() for w in text.split()} - {""}
+
+
+def _negated(words):
+    return {"not" if w.endswith("n't") else w for w in words if w in ("not", "no", "never") or w.endswith("n't")}
 
 
 def _snapshot(rel, text, sha, fold_appends=True):
