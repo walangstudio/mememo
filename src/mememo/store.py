@@ -399,13 +399,18 @@ def adding():
 
 @contextlib.contextmanager
 def _locked(path, stale=10):
-    lock = path + ".lock"
+    """Hold path's lock file, written with a token of our own: released only while it still holds that token."""
+    lock, token = path + ".lock", f"{os.getpid()} {secrets.token_hex(8)}".encode()
     for _ in range(40):
         try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL)
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as e:
+            if isinstance(e, PermissionError) and (os.name != "nt" or not os.path.exists(lock)):
+                raise  # Windows denies a lock file while another deletes it; anywhere else it is a real denial
             try:
+                # ponytail: takeover and release each check, then act: a waiter or releaser in between can remove a lock
+                # just taken (needs a holder past `stale`); rename-and-verify if that bites
                 if time.time() - os.path.getmtime(lock) > stale:  # stale lock left by a killed writer
                     os.remove(lock)
                     continue
@@ -415,8 +420,17 @@ def _locked(path, stale=10):
     else:
         raise TimeoutError(f"memory file locked: {lock}")
     try:
+        os.write(fd, token)
+    except OSError:
+        os.close(fd)
+        os.remove(lock)
+        raise
+    try:
         yield
     finally:
         os.close(fd)
-        with contextlib.suppress(OSError):  # taken over as stale: the write itself is done
-            os.remove(lock)
+        with contextlib.suppress(OSError):  # taken over as stale: the lock is someone else's now
+            with open(lock, "rb") as f:
+                mine = f.read() == token
+            if mine:
+                os.remove(lock)

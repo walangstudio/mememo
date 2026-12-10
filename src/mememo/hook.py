@@ -20,15 +20,16 @@ def _seen_file(sid):
 
 def _marks(path):
     """The words of a session file: bare ids are what origin/main marks (and reads); "!id" HEAD showed whole, "~id"
-    HEAD showed as its claim alone. Unreadable is empty: recall matters more than not repeating a note."""
+    HEAD showed as its claim alone. Unreadable is empty, all of it: recall matters more than not repeating a note.
+    None: bytes that are not text, so the file is written over."""
     try:
         with open(path, "rb") as f:
-            return set(f.read().decode("utf-8", "ignore").split())
+            return set(f.read().decode("utf-8").split())
     except FileNotFoundError:
         return set()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         _warn(f"ERROR session read {e}")
-        return set()
+        return None if isinstance(e, UnicodeDecodeError) else set()
 
 
 def _warn(line):
@@ -55,10 +56,13 @@ def _prompt(data):
     with contextlib.ExitStack() as held:  # prompts of one session run one at a time: read, plan, write
         try:
             os.makedirs(os.path.dirname(seen_path), exist_ok=True)
-            held.enter_context(store._locked(seen_path, stale=1))  # held for milliseconds
-        except OSError as e:
+            held.enter_context(store._locked(seen_path))
+            locked = True
+        except OSError as e:  # recall still goes out; marks are only written under the lock
             _warn(f"ERROR session lock {e}")
+            locked = False
         marks = _marks(seen_path)
+        mode, marks = ("a", marks) if marks is not None else ("w", set())
         # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
         base = [h for h in plain if h["id"] not in marks]
         hits = [h for h in hits if "!" + h["id"] not in marks]
@@ -68,8 +72,9 @@ def _prompt(data):
         # main marks every hit it returns; HEAD marks only what the block holds, and how
         new = [h["id"] for h in base] + [("!" if not h["body"] or h["id"] in whole else "~") + h["id"] for h in shown]
         try:
-            with open(seen_path, "a") as f:
-                f.write("".join(f"{m}\n" for m in new))
+            if locked:
+                with open(seen_path, mode) as f:
+                    f.write("".join(f"{m}\n" for m in new))
         except OSError as e:
             _warn(f"ERROR session write {e}")
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
@@ -84,11 +89,23 @@ def _live(data, lane):
         return ""
 
 
+def _forget(seen_path):
+    """A clear forgets what the session was shown, locked or not; the memory index must still arrive."""
+    if not os.path.exists(seen_path):
+        return
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(store._locked(seen_path))
+        except OSError as e:
+            _warn(f"ERROR session lock {e}")
+        with contextlib.suppress(OSError):
+            os.remove(seen_path)
+
+
 def _session_start(data):
     sid = data.get("session_id") or ""
     if sid and data.get("source") in ("clear", "compact"):
-        with contextlib.suppress(OSError):  # the memory index must still arrive
-            os.remove(_seen_file(sid))
+        _forget(_seen_file(sid))
     try:
         live.remember(data.get("cwd") or os.getcwd())
     except Exception as e:  # the memory index must still arrive

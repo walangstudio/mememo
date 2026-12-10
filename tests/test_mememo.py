@@ -1046,6 +1046,75 @@ def test_unreadable_or_unwritable_session_state_still_gives_recall(home, capsys)
     assert "runtime detail 0" in hook._prompt(ask)[0]  # a missing file is an empty session
 
 
+def test_a_session_file_with_a_bad_byte_is_read_as_empty(home, capsys):
+    from mememo import hook
+
+    zebra_runtime()
+    (sha,) = swept().execute("select sha from chunks where claim like 'Zebra tuning runtime%'").fetchone()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"!" + sha[:9].encode() + b"\xff" + sha[9:].encode() + b"\n")  # dropping the byte gives a real mark
+    assert "PYTHONUTF8=1" in hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"})[0]
+    assert "session read" in capsys.readouterr().err
+
+
+def test_a_lock_waits_for_a_slow_holder_and_frees_only_its_own(home):
+    import threading
+
+    p, inside, done, entered = str(home / "f"), threading.Event(), threading.Event(), []
+
+    def slow():
+        with store._locked(p):
+            inside.set()
+            done.wait(10)
+
+    b = threading.Thread(target=slow)
+    b.start()
+    assert inside.wait(5)
+    with pytest.raises(TimeoutError):  # about 2 s: it waits, it does not walk in
+        with store._locked(p):
+            entered.append(1)
+    done.set()
+    b.join()
+    assert not entered and not os.path.exists(p + ".lock")
+    with store._locked(p):
+        with open(p + ".lock", "wb") as f:  # taken over as stale by another
+            f.write(b"theirs")
+    assert open(p + ".lock", "rb").read() == b"theirs"  # their lock stays
+
+
+def test_a_prompt_that_cannot_lock_its_session_gives_recall_and_marks_nothing(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path + ".lock", "wb") as f:
+        f.write(b"held by a live prompt")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert not os.path.exists(path)
+    os.remove(path + ".lock")
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+
+
+def test_a_bad_byte_is_written_over_and_clear_forgets_under_a_held_lock(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"\xff\n")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
+    with open(path + ".lock", "wb") as f:
+        f.write(b"held by a prompt that died")
+    hook._forget(path)
+    assert not os.path.exists(path)
+
+
 def test_clear_forgets_what_the_session_was_shown(home):
     from mememo import hook
 
@@ -1068,6 +1137,11 @@ def test_a_body_that_swaps_the_claims_words_is_not_bare():
     assert index._bare(claim, f"{claim}. Port 5433.")
     assert not index._bare("Zebra port is 9000 and Heron port is 5433", "Zebra port is 5433")
     assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra on port 5433"')  # each sentence one run
+    two = "Zebra port is 9000 and Heron port is 5433"
+    for body in ("Zebra port is: 5433", "Zebra port is\n5433", "Zebra: 5433. Heron: 9000."):
+        assert not index._bare(two, body)
+    assert not index._bare("Staging is eu-west-1; prod is us-east-1", "Staging: us-east-1\nProd: eu-west-1")
+    assert index._bare(claim, "Zebra listens\non port 5433")  # a wrapped line goes on with its run
 
 
 def test_a_near_miss_is_told_by_whole_word_forms_only(monkeypatch):

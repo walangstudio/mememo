@@ -134,21 +134,30 @@ def _bare(claim, body):
     aside: an empty body, a quote of the claim, or the claim again. Words are split on whitespace and lose only the
     punctuation around them, so "/srv/zebra/data" is not "/srv/zebra-data". "The admin port is 9000" under "Zebra
     listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not". Each
-    sentence or line of the body is one run of the claim's words, as the claim has them: "Heron Worker. Heron Worker calls
+    sentence of the body is one run of the claim's words, as the claim has them: "Heron Worker. Heron Worker calls
     Heron API." is bare under "Heron Worker calls Heron API", "Heron API calls Heron Worker" is not, and neither is
     "Zebra port is 5433" under "Zebra port is 9000 and Heron port is 5433"."""
     words, text = _tokens(claim), _SAID.sub(r"\1", body.replace("\r\n", "\n"), count=1)
     said = _tokens(text)
-    return all(_run(_tokens(s), words) for s in _SENTENCE.split(text)) and (
-        not said or _negated(said) == _negated(words)
-    )
+    return _runs(text, words) and (not said or _negated(said) == _negated(words))
 
 
-_SENTENCE = re.compile(r"[.;:!?]+[\"')\]]*(?:\s+|$)|\n")
+_SENTENCE = re.compile(r"([.;!?]+[\"')\]]*(?:\s+|$)|\n)")
 
 
-def _run(part, words):
-    return any(words[i : i + len(part)] == part for i in range(len(words) - len(part) + 1)) if part else True
+def _runs(text, words):
+    """Each sentence of text is one run of words; a line after a line break goes on with the run before it or starts
+    the claim over, so "Zebra port is\n5433" does not join two runs."""
+    pieces, ends, wrap = _SENTENCE.split(text), None, False
+    for piece, sep in zip(pieces[::2], pieces[1::2] + [""]):
+        part = _tokens(piece)
+        if part:
+            starts = {0} | ends if wrap else range(len(words) - len(part) + 1)
+            ends = {i + len(part) for i in starts if words[i : i + len(part)] == part}
+            if not ends:
+                return False
+        wrap = sep == "\n" and (bool(part) or wrap)
+    return True
 
 
 def _tokens(text):
