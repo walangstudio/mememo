@@ -1,5 +1,6 @@
 """Agent hook entrypoint. Run as: python -I -S <this file>. Stdlib only, always exits 0 (fail open)."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -17,15 +18,22 @@ def _seen_file(sid):
     return os.path.join(store.home(), "sessions", "".join(c for c in sid if c.isalnum() or c in "-_") + ".txt")
 
 
-def _mains_file(seen_path):
-    return seen_path[: -len(".txt")] + ".main.txt"
-
-
-def _read(path):
-    if not os.path.exists(path):
+def _marks(path):
+    """The words of a session file: bare ids are what origin/main marks (and reads); "!id" HEAD showed whole, "~id"
+    HEAD showed as its claim alone. Unreadable is empty: recall matters more than not repeating a note."""
+    try:
+        with open(path, "rb") as f:
+            return set(f.read().decode("utf-8", "ignore").split())
+    except FileNotFoundError:
         return set()
-    with open(path) as f:
-        return set(f.read().split())
+    except OSError as e:
+        _warn(f"ERROR session read {e}")
+        return set()
+
+
+def _warn(line):
+    print(f"mememo: {line}", file=sys.stderr)
+    _log(line)
 
 
 def _prompt(data):
@@ -39,27 +47,31 @@ def _prompt(data):
     sid = data.get("session_id") or ""
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
     remember = sid and (hits or plain) and not search.is_state(data.get("prompt") or "")
-    base = None
-    if remember:
-        seen_path = _seen_file(sid)
-        seen, mains = _read(seen_path), _read(_mains_file(seen_path))
-        # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
-        base = [h for h in plain if h["id"] not in mains]
-        once = {x[1:] for x in seen if x.startswith("~")}
-        # an extra shown without its body does not come back as an extra; main's own hits still do
-        hits = [h for h in hits if h["id"] not in seen and ("main" in h or h["id"] not in once)]
     shown, full = [], []
-    block = block or search.recall_block(hits, shown=shown, full=full, base=base)
-    # One left out of the block is not seen; nor is an extra shown without its body, so a later prompt can still show it
-    # whole. What main itself would mark is kept apart (_mains_file), so the layout of main's hits stays main's.
-    whole = {h["id"] for h in full}
-    if remember:
-        marks = [h["id"] if "main" in h or not h["body"] or h["id"] in whole else "~" + h["id"] for h in shown]
-        os.makedirs(os.path.dirname(seen_path), exist_ok=True)
-        with open(seen_path, "a") as f:
-            f.write("".join(f"{m}\n" for m in marks))
-        with open(_mains_file(seen_path), "a") as f:  # main marks every hit it returns as seen
-            f.write("".join(f"{h['id']}\n" for h in base))
+    if not remember:
+        block = block or search.recall_block(hits, shown=shown)
+        return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
+    seen_path = _seen_file(sid)
+    with contextlib.ExitStack() as held:  # prompts of one session run one at a time: read, plan, write
+        try:
+            os.makedirs(os.path.dirname(seen_path), exist_ok=True)
+            held.enter_context(store._locked(seen_path, stale=1))  # held for milliseconds
+        except OSError as e:
+            _warn(f"ERROR session lock {e}")
+        marks = _marks(seen_path)
+        # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
+        base = [h for h in plain if h["id"] not in marks]
+        hits = [h for h in hits if "!" + h["id"] not in marks]
+        again = {m[1:] for m in marks if m.startswith("~")}  # comes back only when it can now show its body
+        block = block or search.recall_block(hits, shown=shown, full=full, base=base, again=again)
+        whole = {h["id"] for h in full}
+        # main marks every hit it returns; HEAD marks only what the block holds, and how
+        new = [h["id"] for h in base] + [("!" if not h["body"] or h["id"] in whole else "~") + h["id"] for h in shown]
+        try:
+            with open(seen_path, "a") as f:
+                f.write("".join(f"{m}\n" for m in new))
+        except OSError as e:
+            _warn(f"ERROR session write {e}")
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
 
 
@@ -75,9 +87,8 @@ def _live(data, lane):
 def _session_start(data):
     sid = data.get("session_id") or ""
     if sid and data.get("source") in ("clear", "compact"):
-        for path in (_seen_file(sid), _mains_file(_seen_file(sid))):
-            if os.path.exists(path):
-                os.remove(path)
+        with contextlib.suppress(OSError):  # the memory index must still arrive
+            os.remove(_seen_file(sid))
     try:
         live.remember(data.get("cwd") or os.getcwd())
     except Exception as e:  # the memory index must still arrive

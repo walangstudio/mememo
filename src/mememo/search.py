@@ -390,11 +390,12 @@ def _label(h):
     return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
 
 
-def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None):
+def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, again=()):
     """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
     not the ones after it. What origin/main would show of the hits it returns (marked "main") is budgeted first, as
     main shows it; the rest gets what is left. shown: a list that gets the hits put in the block; full: those with a body.
     base: what main would show from, when that is not the main-marked hits (a session that hides notes shown before).
+    again: ids shown before as their claim alone; one of them main does not show here is left out unless its body fits.
     """
     if base is None:
         base = (
@@ -420,7 +421,7 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None):
             entry = f"{_label(h)} {h['claim']}"
             if i < 3 and h["body"] and used + len(entry) + len(h["body"]) <= budget:
                 entry += "\n" + h["body"]
-            if used + len(entry) > budget:
+            if used + len(entry) > budget or (h["id"] in again and "\n" not in entry):
                 continue
             used += len(entry)
         elif i < 3 and h["body"] and "\n" not in entry and used + 1 + len(h["body"]) <= budget:

@@ -398,7 +398,7 @@ def adding():
 
 
 @contextlib.contextmanager
-def _locked(path):
+def _locked(path, stale=10):
     lock = path + ".lock"
     for _ in range(40):
         try:
@@ -406,7 +406,7 @@ def _locked(path):
             break
         except FileExistsError:
             try:
-                if time.time() - os.path.getmtime(lock) > 10:  # stale lock left by a killed writer
+                if time.time() - os.path.getmtime(lock) > stale:  # stale lock left by a killed writer
                     os.remove(lock)
                     continue
             except OSError:

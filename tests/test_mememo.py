@@ -791,7 +791,7 @@ def test_a_long_entry_is_left_out_not_the_notes_after_it(home):
     text, n = hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"})
     assert n == 1 and "fast profile" in text and "padding" not in text
     with open(hook._seen_file("s1")) as f:
-        assert len(f.read().split()) == 1  # the one left out may be shown later
+        assert [m for m in f.read().split() if m[0] in "!~"] == ["!" + search.search(swept(), "fast profile")[0]["id"]]
 
 
 def test_an_index_whose_fts_has_keys_gets_mains_fts_back(home):
@@ -949,17 +949,113 @@ def test_an_extra_shown_without_its_body_comes_back_whole_later_in_the_session(h
     assert "PYTHONUTF8=1" in second  # as main shows it: the first prompt gave the runtime claim at most, no body
 
 
-def test_an_extra_shown_without_its_body_is_not_repeated_on_every_prompt(home, monkeypatch):
+def heron_ports_and_orm():
+    for i, what in enumerate(("listens on port 5433", "opens port 5433 in the firewall", "checks the listen port")):
+        store.add_card("global", f"p{i}", "project", f"Heron Analytics {what}", "noted")
+    body = "Schema lives in db/schema.prisma. Migrate with `make db-migrate`, never on staging."
+    store.add_card(
+        "global", "orm", "project", "Prisma 5 is the data access layer", body, keys="heron analytics, orm, port"
+    )
+    swept()
+
+
+def test_an_extra_shown_as_its_claim_comes_back_only_with_its_body(home):
     from mememo import hook
 
+    heron_ports_and_orm()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    first, _ = hook._prompt({**ask, "prompt": "What port does Heron Analytics listen on?"})
+    assert "Prisma 5" in first and "make db-migrate" not in first  # an extra, its claim alone
+    hook._prompt({**ask, "prompt": "Which firewall port does Heron Analytics open?"})
+    with open(hook._seen_file("s1")) as f:
+        assert f.read().split().count("~" + search.search(swept(), "Prisma 5")[0]["id"]) == 1  # not its claim again
+    second, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})  # only its keys say orm
+    assert "make db-migrate" in second
+    third, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})
+    assert "Prisma 5" not in third
+
+
+def zebra_runtime():
+    for i in range(3):
+        store.add_card("global", f"t{i}", "project", f"Zebra tuning padding {i}", f"detail {i}")
+    for i in range(2):
+        store.add_card("global", f"r{i}", "project", f"Zebra runtime {i}", f"runtime detail {i}")
+    store.add_card("global", "rt", "project", "Zebra tuning runtime uses Python 3.14", "Runtime flag is PYTHONUTF8=1.")
+    store.add_card("global", "su", "project", "Supplemental runtime setup", "see the runbook", keys="zebra, runtime")
     swept()
-    hits = [{"id": "x1", "body": "a long body", "claim": "Extra claim", "type": "project"}]
-    monkeypatch.setattr(search, "search", lambda *a, **k: [dict(h) for h in hits])
-    monkeypatch.setattr(search, "recall_block", lambda hs, shown, **k: shown.extend(hs) or "block")
-    ask = {"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"}
-    assert [hook._prompt(ask)[1] for _ in range(2)] == [1, 0]  # the claim alone once
-    hits[0]["main"] = 0
-    assert hook._prompt(ask)[1] == 1  # main returns it now: it comes back, with its body
+
+
+def test_prompts_of_one_session_take_turns_on_its_state(home, monkeypatch):
+    import threading
+
+    from mememo import hook
+
+    zebra_runtime()
+    real, inside, go, out, read = hook._marks, threading.Event(), threading.Event(), {}, {}
+
+    def paused(path):  # B stops right after reading the session state
+        marks = read[threading.current_thread().name] = real(path)
+        if threading.current_thread().name == "B":
+            inside.set()
+            go.wait(5)
+        return marks
+
+    monkeypatch.setattr(hook, "_marks", paused)
+    ask = {"cwd": str(home), "session_id": "s1"}
+    run = {
+        q: threading.Thread(target=lambda q=q, n=n: out.update({n: hook._prompt({**ask, "prompt": q})[0]}), name=n)
+        for n, q in (("B", "Zebra runtime"), ("A", "zebra tuning"))
+    }
+    run["Zebra runtime"].start()
+    assert inside.wait(5)
+    run["zebra tuning"].start()
+    run["zebra tuning"].join(0.5)
+    go.set()
+    for t in run.values():
+        t.join(10)
+    assert "PYTHONUTF8=1" in out["B"]  # as main shows it to B, which read the state before A
+    assert any(m[0] in "!~" for m in read["A"])  # A read the state after B wrote what it showed
+
+
+def test_unreadable_or_unwritable_session_state_still_gives_recall(home, capsys):
+    import stat
+
+    from mememo import hook
+
+    if os.name != "nt" and os.geteuid() == 0:
+        pytest.skip("root writes a read-only file")
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"\x81\x8d\x8f\x90\x9d\xff\xfe")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # bytes no codec reads
+    os.remove(path)
+    with open(path, "w"):
+        pass
+    os.chmod(path, stat.S_IREAD)
+    try:
+        assert "runtime detail 0" in hook._prompt(ask)[0]
+        assert "session write" in capsys.readouterr().err
+    finally:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # not marked when the write failed: it is not lost
+    assert hook._prompt(ask) == ("", 0)
+    os.remove(path)
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # a missing file is an empty session
+
+
+def test_clear_forgets_what_the_session_was_shown(home):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    hook._session_start({"cwd": str(home), "session_id": "s1", "source": "resume"})
+    assert hook._prompt(ask) == ("", 0)
+    hook._session_start({"cwd": str(home), "session_id": "s1", "source": "clear"})
+    assert not os.path.exists(hook._seen_file("s1")) and "runtime detail 0" in hook._prompt(ask)[0]
 
 
 def test_a_body_that_swaps_the_claims_words_is_not_bare():
@@ -968,6 +1064,10 @@ def test_a_body_that_swaps_the_claims_words_is_not_bare():
     assert index._bare("Heron Worker calls Heron API", 'The user said on 2026-01-01: "Worker calls Heron API"')
     claim = "Zebra listens on port 5433"
     assert index._bare(claim, f'The user said on 2026-01-01: "{claim}"\n{claim}.')  # a quote, then restated
+    assert index._bare("Heron Worker calls Heron API", "Heron Worker. Heron Worker calls Heron API.")
+    assert index._bare(claim, f"{claim}. Port 5433.")
+    assert not index._bare("Zebra port is 9000 and Heron port is 5433", "Zebra port is 5433")
+    assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra on port 5433"')  # each sentence one run
 
 
 def test_a_near_miss_is_told_by_whole_word_forms_only(monkeypatch):

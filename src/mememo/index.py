@@ -133,23 +133,22 @@ def _bare(claim, body):
     """No word in the body that the claim lacks, once capture's "The user said on <date>:" around a quote is set
     aside: an empty body, a quote of the claim, or the claim again. Words are split on whitespace and lose only the
     punctuation around them, so "/srv/zebra/data" is not "/srv/zebra-data". "The admin port is 9000" under "Zebra
-    listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not". The body's
-    words keep the claim's order: "Heron API calls Heron Worker" under "Heron Worker calls Heron API" is not bare."""
-    words, said = _tokens(claim), _tokens(_SAID.sub(r"\1", body.replace("\r\n", "\n"), count=1))
-    return _in_order(said, words) and (not said or _negated(said) == _negated(words))
+    listens on port 5433" is not bare, in a quote or not, and neither is a body that drops the claim's "not". Each
+    sentence or line of the body is one run of the claim's words, as the claim has them: "Heron Worker. Heron Worker calls
+    Heron API." is bare under "Heron Worker calls Heron API", "Heron API calls Heron Worker" is not, and neither is
+    "Zebra port is 5433" under "Zebra port is 9000 and Heron port is 5433"."""
+    words, text = _tokens(claim), _SAID.sub(r"\1", body.replace("\r\n", "\n"), count=1)
+    said = _tokens(text)
+    return all(_run(_tokens(s), words) for s in _SENTENCE.split(text)) and (
+        not said or _negated(said) == _negated(words)
+    )
 
 
-def _in_order(said, words):
-    """said follows words in their order; it may start over at the first word, a restatement of the claim."""
-    i = 0
-    for w in said:
-        if w in words[i:]:
-            i = words.index(w, i) + 1
-        elif words and w == words[0]:
-            i = 1
-        else:
-            return False
-    return True
+_SENTENCE = re.compile(r"[.;:!?]+[\"')\]]*(?:\s+|$)|\n")
+
+
+def _run(part, words):
+    return any(words[i : i + len(part)] == part for i in range(len(words) - len(part) + 1)) if part else True
 
 
 def _tokens(text):
