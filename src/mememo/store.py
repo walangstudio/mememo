@@ -2,10 +2,12 @@
 
 import binascii
 import contextlib
+import errno
 import hashlib
 import os
 import re
 import secrets
+import sys
 import time
 
 GLOBAL = "global"
@@ -397,40 +399,59 @@ def adding():
     return os.path.join(home(), "add")
 
 
+if os.name == "nt":
+    import msvcrt
+
+    def _grab(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _drop(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _grab(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _drop(fd):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+_BUSY = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}  # what each OS says while another holds it
+_NOLOCK = {errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}  # a filesystem without locks (some NFS, FUSE)
+
+
 @contextlib.contextmanager
-def _locked(path, stale=10):
-    """Hold path's lock file, written with a token of our own: released only while it still holds that token."""
-    lock, token = path + ".lock", f"{os.getpid()} {secrets.token_hex(8)}".encode()
-    for _ in range(40):
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except (FileExistsError, PermissionError) as e:
-            if isinstance(e, PermissionError) and (os.name != "nt" or not os.path.exists(lock)):
-                raise  # Windows denies a lock file while another deletes it; anywhere else it is a real denial
+def _locked(path, wait=2.0):
+    """Hold a kernel lock on <path>.lock, a file that stays: the OS frees the lock when its holder exits or dies."""
+    lock = path + ".lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    try:
+        deadline, locked = time.monotonic() + wait, True
+        while True:
             try:
-                # ponytail: takeover and release each check, then act: a waiter or releaser in between can remove a lock
-                # just taken (needs a holder past `stale`); rename-and-verify if that bites
-                if time.time() - os.path.getmtime(lock) > stale:  # stale lock left by a killed writer
-                    os.remove(lock)
-                    continue
-            except OSError:
-                pass
-            time.sleep(0.05)
-    else:
-        raise TimeoutError(f"memory file locked: {lock}")
-    try:
-        os.write(fd, token)
-    except OSError:
-        os.close(fd)
-        os.remove(lock)
-        raise
-    try:
-        yield
+                _grab(fd)
+                break
+            except OSError as e:
+                if e.errno in _NOLOCK:  # the note matters more than the lock
+                    print(f"mememo: no file locks on this filesystem ({e}); writing unlocked", file=sys.stderr)
+                    locked = False
+                    break
+                if e.errno not in _BUSY:
+                    raise
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"memory file locked: {lock}") from None
+                time.sleep(0.01)
+        if locked:
+            with contextlib.suppress(OSError):  # an older build takes a lock file untouched for 10 s as a dead one's
+                os.utime(lock)
+        try:
+            yield
+        finally:
+            if locked:
+                _drop(fd)
     finally:
         os.close(fd)
-        with contextlib.suppress(OSError):  # taken over as stale: the lock is someone else's now
-            with open(lock, "rb") as f:
-                mine = f.read() == token
-            if mine:
-                os.remove(lock)

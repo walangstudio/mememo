@@ -12,6 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 
 from mememo import binding, index, live, search, store, vectors  # noqa: E402
 
 DEFAULT_HOME = store.home()  # what a hook without --home uses, before any binding
+CLEAR_WAIT = 2  # a clear waits this long for a prompt holding the session, then leaves a .clear for the next one
 
 
 def _seen_file(sid):
@@ -56,13 +57,13 @@ def _prompt(data):
     with contextlib.ExitStack() as held:  # prompts of one session run one at a time: read, plan, write
         try:
             os.makedirs(os.path.dirname(seen_path), exist_ok=True)
-            held.enter_context(store._locked(seen_path))
+            held.enter_context(store._locked(seen_path))  # a dead holder's lock is freed by the OS: no stale wait
             locked = True
         except OSError as e:  # recall still goes out; marks are only written under the lock
             _warn(f"ERROR session lock {e}")
             locked = False
-        marks = _marks(seen_path)
-        mode, marks = ("a", marks) if marks is not None else ("w", set())
+        marks, cleared = _marks(seen_path), _read_bytes(seen_path + ".clear")
+        mode, marks = ("a", marks) if marks is not None and cleared is None else ("w", set())
         # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
         base = [h for h in plain if h["id"] not in marks]
         hits = [h for h in hits if "!" + h["id"] not in marks]
@@ -75,6 +76,8 @@ def _prompt(data):
             if locked:
                 with open(seen_path, mode) as f:
                     f.write("".join(f"{m}\n" for m in new))
+                if cleared is not None and _read_bytes(seen_path + ".clear") == cleared:  # not a newer clear
+                    os.remove(seen_path + ".clear")
         except OSError as e:
             _warn(f"ERROR session write {e}")
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
@@ -90,16 +93,28 @@ def _live(data, lane):
 
 
 def _forget(seen_path):
-    """A clear forgets what the session was shown, locked or not; the memory index must still arrive."""
-    if not os.path.exists(seen_path):
-        return
-    with contextlib.ExitStack() as held:
+    """A clear forgets what the session was shown: under the session lock, or, when a prompt holds it past CLEAR_WAIT,
+    by a <file>.clear that tells the next locked prompt to drop what it reads. The memory index must still arrive."""
+    try:
+        with store._locked(seen_path, wait=CLEAR_WAIT):
+            open(seen_path, "w").close()
+    except FileNotFoundError:  # no session state yet
+        pass
+    except OSError as e:
+        _warn(f"ERROR session clear {e}")
         try:
-            held.enter_context(store._locked(seen_path))
+            with open(seen_path + ".clear", "wb") as f:
+                f.write(f"{os.getpid()} {time.time_ns()}".encode())
         except OSError as e:
-            _warn(f"ERROR session lock {e}")
-        with contextlib.suppress(OSError):
-            os.remove(seen_path)
+            _warn(f"ERROR session clear {e}")
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 def _session_start(data):

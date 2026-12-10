@@ -189,8 +189,8 @@ def test_stale_lock_is_recovered():
     lock = path + ".lock"
     open(lock, "w").close()
     os.utime(lock, (0, 0))
-    store.add_card("global", "x", "project", "second fact", "")
-    assert not os.path.exists(lock)
+    store.add_card("global", "x", "project", "second fact", "")  # a lock file nobody holds is just a file
+    assert "second fact" in open(path, encoding="utf-8").read()
 
 
 def test_restore_keeps_unswept_live_edit():
@@ -688,7 +688,7 @@ def test_add_lists_a_same_slot_card_with_more_than_its_claim_instead_of_hiding_i
 
 
 def test_add_saves_when_another_add_holds_the_lock_and_a_keyless_add_never_waits(capsys, home):
-    open(store.adding() + ".lock", "w").close()
+    done = held(store.adding())
     cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
     out, err = capsys.readouterr()
     assert out.startswith("saved ") and "not checked" in err
@@ -698,14 +698,16 @@ def test_add_saves_when_another_add_holds_the_lock_and_a_keyless_add_never_waits
     cli.main(["add", "--claim", "Kiwi deploys from main"])  # no keys: it never asks for the lock still held
     out, err = capsys.readouterr()
     assert out.startswith("saved ") and "not checked" not in err
+    done.set()
 
 
 def test_a_locked_topic_file_fails_the_add_without_blaming_the_add_lock(capsys):
     os.makedirs(os.path.join(store.mem_root(), "global"))
-    open(os.path.join(store.mem_root(), "global", "notes.md.lock"), "w").close()
+    done = held(os.path.join(store.mem_root(), "global", "notes.md"))
     with pytest.raises(SystemExit, match="notes.md.lock"):
         cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
     assert "not checked" not in capsys.readouterr().err
+    done.set()
 
 
 def test_a_rule_and_a_fact_with_the_same_keys_never_hide_each_other(capsys):
@@ -1059,29 +1061,62 @@ def test_a_session_file_with_a_bad_byte_is_read_as_empty(home, capsys):
     assert "session read" in capsys.readouterr().err
 
 
-def test_a_lock_waits_for_a_slow_holder_and_frees_only_its_own(home):
+def held(path):
+    """A thread that holds path's lock until the returned event is set."""
     import threading
 
-    p, inside, done, entered = str(home / "f"), threading.Event(), threading.Event(), []
+    inside, done = threading.Event(), threading.Event()
 
-    def slow():
-        with store._locked(p):
+    def hold():
+        with store._locked(path):
             inside.set()
-            done.wait(10)
+            done.wait(20)
 
-    b = threading.Thread(target=slow)
-    b.start()
+    threading.Thread(target=hold, daemon=True).start()
     assert inside.wait(5)
+    return done
+
+
+def test_a_lock_waits_for_a_live_holder_and_is_freed_when_one_dies(home):
+    import subprocess
+
+    p = str(home / "f")
+    done = held(p)
     with pytest.raises(TimeoutError):  # about 2 s: it waits, it does not walk in
         with store._locked(p):
-            entered.append(1)
+            pass
     done.set()
-    b.join()
-    assert not entered and not os.path.exists(p + ".lock")
-    with store._locked(p):
-        with open(p + ".lock", "wb") as f:  # taken over as stale by another
-            f.write(b"theirs")
-    assert open(p + ".lock", "rb").read() == b"theirs"  # their lock stays
+    with store._locked(p, wait=5):
+        pass
+    code = (
+        f"import os, sys; sys.path.insert(0, {SRC!r}); from mememo import store; store._locked({p!r}).__enter__();"
+        " print('held', flush=True); os._exit(1)"
+    )
+    assert "held" in subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout
+    with store._locked(p, wait=0):  # the OS freed the dead holder's lock: no stale wait
+        pass
+    with open(p + ".lock", "wb") as f:
+        f.write(b"999999 a token an older build left")
+    with store._locked(p, wait=0):
+        pass
+
+
+def test_a_busy_answer_from_the_os_lock_is_waited_out(home, monkeypatch):
+    import errno
+
+    mod, name = (store.msvcrt, "locking") if os.name == "nt" else (store.fcntl, "flock")
+    real, calls = getattr(mod, name), []
+
+    def once(*a):
+        calls.append(a)
+        if len(calls) == 1:
+            raise PermissionError(errno.EACCES, "held by another")
+        return real(*a)
+
+    monkeypatch.setattr(mod, name, once)
+    with store._locked(str(home / "f")):
+        pass
+    assert len(calls) >= 2
 
 
 def test_a_prompt_that_cannot_lock_its_session_gives_recall_and_marks_nothing(home):
@@ -1090,16 +1125,90 @@ def test_a_prompt_that_cannot_lock_its_session_gives_recall_and_marks_nothing(ho
     zebra_runtime()
     path = hook._seen_file("s1")
     os.makedirs(os.path.dirname(path))
-    with open(path + ".lock", "wb") as f:
-        f.write(b"held by a live prompt")
+    done = held(path)
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
     assert not os.path.exists(path)
-    os.remove(path + ".lock")
+    done.set()
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
 
 
-def test_a_bad_byte_is_written_over_and_clear_forgets_under_a_held_lock(home):
+def test_a_clear_waits_for_a_prompt_that_holds_the_session(home, monkeypatch):
+    import threading
+
+    from mememo import hook
+
+    zebra_runtime()
+    real, inside, go = hook._marks, threading.Event(), threading.Event()
+
+    def paused(path):  # B stops right after reading the session state
+        marks = real(path)
+        if threading.current_thread().name == "B":
+            inside.set()
+            go.wait(10)
+        return marks
+
+    monkeypatch.setattr(hook, "_marks", paused)
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    b = threading.Thread(target=hook._prompt, args=(ask,), name="B")
+    b.start()
+    assert inside.wait(5)
+    clear = threading.Thread(target=hook._forget, args=(hook._seen_file("s1"),))
+    clear.start()
+    clear.join(0.5)
+    assert clear.is_alive()  # it waits for B
+    go.set()
+    b.join(10)
+    clear.join(10)
+    assert not os.path.exists(hook._seen_file("s1") + ".clear")  # it cleared under the lock
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]  # B's marks went before the clear
+
+
+def test_a_filesystem_without_locks_still_takes_the_write(home, monkeypatch, capsys):
+    import errno
+
+    def none(fd):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(store, "_grab", none)
+    _, path = store.add_card("global", "x", "project", "Kiwi deploys on Fridays", "")
+    assert "Kiwi deploys" in open(path, encoding="utf-8").read() and "no file locks" in capsys.readouterr().err
+
+
+def test_a_clear_that_cannot_lock_leaves_a_mark_a_newer_clear_is_not_undone(home, monkeypatch):
+    import contextlib
+
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    assert hook._prompt(ask)[1]
+
+    @contextlib.contextmanager
+    def denied(*a, **k):
+        raise PermissionError(13, "denied")
+        yield
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "_locked", denied)
+        hook._forget(path)
+    assert os.path.exists(path + ".clear")
+    real = search.recall_block
+
+    def again(*a, **k):  # a second clear lands while this prompt runs
+        with open(path + ".clear", "wb") as f:
+            f.write(b"a newer clear")
+        return real(*a, **k)
+
+    monkeypatch.setattr(search, "recall_block", again)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert open(path + ".clear", "rb").read() == b"a newer clear"  # kept for the next prompt
+    monkeypatch.setattr(search, "recall_block", real)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and not os.path.exists(path + ".clear")
+
+
+def test_a_bad_byte_is_written_over_and_a_clear_past_a_holder_is_honoured(home, monkeypatch):
     from mememo import hook
 
     zebra_runtime()
@@ -1109,10 +1218,12 @@ def test_a_bad_byte_is_written_over_and_clear_forgets_under_a_held_lock(home):
         f.write(b"\xff\n")
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
-    with open(path + ".lock", "wb") as f:
-        f.write(b"held by a prompt that died")
+    monkeypatch.setattr(hook, "CLEAR_WAIT", 0.2)
+    done = held(path)
     hook._forget(path)
-    assert not os.path.exists(path)
+    done.set()
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and not os.path.exists(path + ".clear")
+    assert hook._prompt(ask) == ("", 0)
 
 
 def test_clear_forgets_what_the_session_was_shown(home):
@@ -1124,17 +1235,17 @@ def test_clear_forgets_what_the_session_was_shown(home):
     hook._session_start({"cwd": str(home), "session_id": "s1", "source": "resume"})
     assert hook._prompt(ask) == ("", 0)
     hook._session_start({"cwd": str(home), "session_id": "s1", "source": "clear"})
-    assert not os.path.exists(hook._seen_file("s1")) and "runtime detail 0" in hook._prompt(ask)[0]
+    assert os.path.getsize(hook._seen_file("s1")) == 0 and "runtime detail 0" in hook._prompt(ask)[0]
 
 
 def test_a_body_that_swaps_the_claims_words_is_not_bare():
     assert not index._bare("Heron Worker calls Heron API", "Heron API calls Heron Worker.")
     assert index._bare("Heron Worker calls Heron API", "Heron Worker calls Heron API.")
-    assert index._bare("Heron Worker calls Heron API", 'The user said on 2026-01-01: "Worker calls Heron API"')
+    assert not index._bare("Heron Worker calls Heron API", 'The user said on 2026-01-01: "Worker calls Heron API"')
     claim = "Zebra listens on port 5433"
     assert index._bare(claim, f'The user said on 2026-01-01: "{claim}"\n{claim}.')  # a quote, then restated
     assert index._bare("Heron Worker calls Heron API", "Heron Worker. Heron Worker calls Heron API.")
-    assert index._bare(claim, f"{claim}. Port 5433.")
+    assert not index._bare(claim, f"{claim}. Port 5433.")  # a piece is the claim or its start
     assert not index._bare("Zebra port is 9000 and Heron port is 5433", "Zebra port is 5433")
     assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra on port 5433"')  # each sentence one run
     two = "Zebra port is 9000 and Heron port is 5433"
@@ -1142,6 +1253,12 @@ def test_a_body_that_swaps_the_claims_words_is_not_bare():
         assert not index._bare(two, body)
     assert not index._bare("Staging is eu-west-1; prod is us-east-1", "Staging: us-east-1\nProd: eu-west-1")
     assert index._bare(claim, "Zebra listens\non port 5433")  # a wrapped line goes on with its run
+    for body in ("Zebra port? 5433. Heron port? 9000.", "Zebra port is... 5433", "Zebra port is.\n5433"):
+        assert not index._bare(two, body)
+    assert not index._bare("Staging is eu-west-1; prod is us-east-1", "Staging? us-east-1. Prod? eu-west-1.")
+    assert not index._bare("Owner is Dana. Backup owner is Lee", "Owner is Lee")
+    for multi in ("Staging is eu-west-1; prod is us-east-1", "Owner is Dana. Backup owner is Lee"):
+        assert index._bare(multi, multi) and index._bare(multi, f'The user said on 2026-01-01: "{multi}"')
 
 
 def test_a_near_miss_is_told_by_whole_word_forms_only(monkeypatch):
@@ -1234,7 +1351,7 @@ def test_the_newest_state_answer_keeps_a_slot_beside_older_subject_notes_of_its_
 def test_a_fact_inside_a_captured_quote_is_not_bare():
     claim = "Zebra listens on port 5433"
     assert index._bare(claim, "") and index._bare(claim, f"{claim}.")
-    assert index._bare(claim, 'The user said on 2026-01-01: "port 5433"')
+    assert not index._bare(claim, 'The user said on 2026-01-01: "port 5433"')  # the claim or its start only
     assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433; admin port is 9000"')
     assert not index._bare("X", 'The agent reported on 2026-12-01: "x" and then "b c d"')
     assert not index._bare("Zebra data directory is /srv/zebra-data", 'The user said on 2026-01-01: "/srv/zebra/data"')
