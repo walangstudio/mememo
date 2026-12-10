@@ -649,9 +649,10 @@ def _candidates(ix, text, lane, limit=10):
     words = list(dict.fromkeys(w for w in _WORD.findall(text.lower()) if w not in search.STOP and len(w) > 1))[:40]
     if not words:
         return []
+    fts = index.fts(ix)
     ranked = ix.execute(
-        f"select {search._COLS} from fts join chunks c on c.id=fts.rowid where fts match ? and {_LIVE}"
-        " order by bm25(fts, 4.0, 1.0) limit 60",
+        f"select {search._COLS} from {fts} join chunks c on c.id={fts}.rowid where {fts} match ? and {_LIVE}"
+        f" order by bm25({fts}, 4.0, 1.0) limit 60",
         (" OR ".join(f'"{w}"' for w in words),),
     ).fetchall()
     best = []
@@ -660,7 +661,7 @@ def _candidates(ix, text, lane, limit=10):
             best.append(_cand(r))
     df = {
         w: ix.execute(
-            f"select count(*) from fts join chunks c on c.id=fts.rowid where fts match ? and {_LIVE}", (f'"{w}"',)
+            f"select count(*) from {fts} join chunks c on c.id={fts}.rowid where {fts} match ? and {_LIVE}", (f'"{w}"',)
         ).fetchone()[0]
         for w in words
     }
@@ -674,7 +675,7 @@ def _candidates(ix, text, lane, limit=10):
     for name in dict.fromkeys(n for n in names if len(n) >= 3):
         rows = ix.execute(
             f"select {search._COLS} from chunks c where {_LIVE} and c.type='project' and c.card_id is not null"
-            " and (c.id in (select rowid from fts where fts match ?) or lower(c.path) like ?)"
+            f" and (c.id in (select rowid from {fts} where {fts} match ?) or lower(c.path) like ?)"
             " order by c.date desc, c.card_id desc limit 12",
             (f'"{name}"', f"%{name}%"),
         ).fetchall()

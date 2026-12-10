@@ -20,7 +20,7 @@ def _seen_file(sid):
 def _prompt(data):
     lane = store.lane_for(data.get("cwd"))
     con = index.connect(readonly=True)
-    hits = search.search(con, data.get("prompt") or "", lane)
+    hits = search.search(con, data.get("prompt") or "", lane, unknown=True)
     con.close()
     # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
     block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING

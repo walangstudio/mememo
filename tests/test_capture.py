@@ -688,6 +688,11 @@ def test_candidates_find_the_note_by_a_rare_name_without_a_relevance_gate():
     assert old in cand_ids(claim + " zebra done")  # one rare word among many generic ones: search.search drops it
 
 
+def test_candidates_find_a_card_by_its_keys():
+    old = store.add_card("global", "o", "project", "Uses Prisma 5 as its ORM", "b", keys="heron analytics, orm")[0]
+    assert old in cand_ids("Heron Analytics moved to Drizzle")
+
+
 def test_candidates_include_newest_cards_of_the_same_project_by_name_or_path():
     lane = "repos/acme/zebra"
     a = store.add_card(lane, "state", "project", "Build is green on abc1234", "b")[0]  # the name is only in the path

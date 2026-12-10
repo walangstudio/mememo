@@ -349,7 +349,7 @@ def test_keys_find_a_card_whose_claim_lacks_the_asked_word(capsys):
         ["add", "--claim", "Heron Analytics will ship a React Native app", "--keys", "Heron Analytics, Mobile Plan|x"]
     )
     con = swept()
-    assert not search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    assert not search.search(con, "What ORM does Heron Analytics use?", semantic=False, unknown=True)  # near misses
     cli.main(
         ["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm"]
     )
@@ -367,17 +367,14 @@ def test_a_named_project_never_ties_with_its_sibling():
     card("global/a.md", "m-a5", "2026-01-05", "Heron ERP product analytics use Segment")
     card("global/r.md", "m-r1", "2026-01-06", "Heron rule: never change the ORM on a Friday", type_="feedback")
     con = swept()
-    assert [h["card_id"] for h in search.search(con, "What ORM does Heron Analytics use?", semantic=False)] == ["m-r1"]
-    # lowercase, the name is weak: only the near misses go, as main returns the rest
-    assert [h["card_id"] for h in search.search(con, "what orm does heron analytics use", semantic=False)] == [
-        "m-a2",
-        "m-r1",
-    ]
+    # the sibling's note stays, as main returns it, but below everything else
+    hits = search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-r1", "m-a2"]
     assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
-    team = search.search(con, "heron analytics team", semantic=False)
-    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == {
-        ("heron", "analytics"): 0
-    }
+    ts = ["product", "analytics", "heron"]
+    assert search._names(con, "the product analytics of Heron Analytics", ts) == {("heron", "analytics"): True}
+    assert search._names(con, "Heron Analytics product analytics", ts) == {("heron", "analytics"): False}
+    assert search._names(con, "the product analytics of heron analytics", ts) == {}
     assert not search._phrase(" heron storage ", "heron", "store")
     assert search._phrase(" heron stores ", "heron", "store") and search._phrase(" heron note ", "heron", "notes")
     assert search._phrase(" heron processes ", "heron", "process")
@@ -407,10 +404,10 @@ def test_a_named_subject_close_in_meaning_answers_without_an_asked_word(monkeypa
     q = "What programming language does Heron Analytics use?"
     # cosines measured with mdbr-leaf-ir: the near miss shares only the name, yet clears COS_MIN
     monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha["m-a1"], 0.579), (sha["m-a2"], 0.511)])
-    assert [h["card_id"] for h in search.search(con, q)] == ["m-a1"]
+    assert [h["card_id"] for h in search.search(con, q)] == ["m-a1", "m-a2"]  # the near miss only after it
 
 
-def test_a_name_fallback_skips_rules_but_never_returns_a_sibling_or_a_near_miss():
+def test_a_name_ranks_a_sibling_last_and_drops_nothing_beside_an_answer():
     card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
     card("global/r.md", "m-r1", "2026-11-02", "Always read Release Notes before changing mememo", type_="feedback")
     card("global/a.md", "m-a2", "2026-11-01", "The team of Heron Analytics sits in Berlin")
@@ -418,12 +415,14 @@ def test_a_name_fallback_skips_rules_but_never_returns_a_sibling_or_a_near_miss(
     con = swept()
     hits = search.search(con, "where are the mememo release notes kept?", semantic=False)
     assert "m-a1" in [h["card_id"] for h in hits]
-    assert search.search(con, "What ORM does Heron Analytics use?", semantic=False) == []
+    hits = search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-a2", "m-a3"]  # the sibling ("Heron ERP") last
     for q in ("what orm does heron analytics use?", "heron analytics orm?", "Heron Analytics uses which ORM?"):
-        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-a3"], q  # weak name: as main
+        assert "m-a3" in [h["card_id"] for h in search.search(con, q, semantic=False)], q  # as main
     card("global/c.md", "m-a4", "2026-11-03", "Heron uses Segment for product analytics")
-    hits = search.search(swept(), "what orm does heron analytics use?", semantic=False)
-    assert [h["card_id"] for h in hits] == ["m-a3"]  # Segment names heron and analytics apart, but not the ORM
+    assert "m-a3" in [
+        h["card_id"] for h in search.search(swept(), "what orm does heron analytics use?", semantic=False)
+    ]
 
 
 def test_a_title_cased_common_phrase_still_finds_the_note():
@@ -449,7 +448,7 @@ def test_a_name_only_the_keys_carry_still_counts(capsys):
     cli.main(["add", "--claim", "Uses Prisma 5 as its ORM", "--keys", "heron analytics, orm"])
     cli.main(["add", "--claim", "Heron ERP uses Django ORM", "--keys", "heron erp, orm"])
     hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
-    assert [h["claim"] for h in hits] == ["Uses Prisma 5 as its ORM"]
+    assert [h["claim"] for h in hits] == ["Uses Prisma 5 as its ORM", "Heron ERP uses Django ORM"]
 
 
 def test_a_note_without_the_name_is_never_dropped():
@@ -461,7 +460,7 @@ def test_a_note_without_the_name_is_never_dropped():
     con = swept()
     for q, want in (
         ("Heron API uses which ORM?", ["m-a1"]),
-        ("What ORM does the Heron API use?", ["m-a1"]),
+        ("What ORM does the Heron API use?", ["m-a1", "m-a2"]),
         ("What port does the Zebra App listen on?", ["m-z1"]),
         ("what port does the zebra service listen on?", ["m-z1", "m-z3"]),
     ):
@@ -538,12 +537,109 @@ def test_a_state_question_finds_its_subject_among_the_named_notes():
     assert hits[0]["card_id"] == "m-p1"
 
 
+ZEBRA_DEPLOYS = [
+    ("global/a.md", "m-a1", "2026-11-01", "Zebra prod deploys need the VPN and run make ship-prod"),
+    ("global/b.md", "m-a2", "2026-11-02", "Deployed Zebra 2.1 to prod on 2026-11-01"),
+]
+PELICAN_STAGING = [
+    ("global/p.md", "m-a1", "2025-03-01", "Pelican CRM staging database moved to port 7000"),
+    ("global/p.md", "m-a2", "2025-04-01", "Pelican CRM staging cache moved to Redis 7"),
+    ("global/p.md", "m-a3", "2026-11-01", "Pelican CRM v3.2 released"),
+]
+
+
+@pytest.mark.parametrize(
+    "cards, prompt, lane, k, want",
+    [
+        (ZEBRA_DEPLOYS, "Deploy Zebra safely", None, 6, ["m-a1", "m-a2"]),
+        (ZEBRA_DEPLOYS, "Deploy Zebra to production", None, 6, ["m-a1", "m-a2"]),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Zebra database listens on port 5433"),
+                ("global/b.md", "m-a2", "2026-11-01", "Pelican database port is 6000"),
+            ],
+            "Database Port number?",
+            None,
+            6,
+            ["m-a1", "m-a2"],
+        ),
+        (
+            [("zebra/db.md", "m-a1", "2026-11-01", "Database port is 5433")],
+            "Database Port for zebra?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [("zebra/db.md", "m-a1", "2026-11-01", "Database port is 5433")],
+            "What is the Database Port for zebra?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [
+                ("zebra/db.md", "m-a1", "2026-11-01", "Deploy key is ed25519 and lives in 1Password"),
+                ("global/x.md", "m-a2", "2026-11-01", "Pelican rotates its Deploy Key monthly"),
+            ],
+            "What Deploy Key does zebra use?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron Analytics team sits in Berlin"),
+                ("global/b.md", "m-a2", "2026-11-01", "Heron ORM is Prisma across all services"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a2"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron Analytics ORM migrations run nightly"),
+                ("global/b.md", "m-a2", "2026-11-01", "Heron ORM is Prisma across all services"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a2"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron uses Prisma ORM for analytics"),
+                ("global/a.md", "m-a2", "2026-11-01", "Heron Analytics ORM migration planning for the next quarter"),
+                ("global/a.md", "m-a3", "2026-11-01", "Heron Analytics ORM training session scheduled for next month"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a1"],
+        ),
+        (
+            PELICAN_STAGING + [("global/ops.md", "m-a4", "2026-11-02", "Pelican CRM backup schedule changed")],
+            "What is the current Pelican CRM version on staging?",
+            None,
+            20,
+            ["m-a3"],
+        ),
+    ],
+)
+def test_a_note_main_returns_is_never_dropped(cards, prompt, lane, k, want):
+    for c in cards:
+        card(*c)
+    got = [h["card_id"] for h in search.search(swept(), prompt, lane=lane, k=k, semantic=False)]
+    assert set(want) <= set(got), got
+
+
 def test_a_name_found_only_in_a_superseded_note_is_not_a_name():
     card("global/a.md", "m-a1", "2026-11-01", "Zebra rotates its SSH key monthly")
     card("global/b.md", "m-a2", "2026-10-01", "Deploy Key rotation for zebra is manual")
     card("global/b.md", "m-a3", "2026-10-02", "Zebra moved to GitHub Apps", supersedes="m-a2")
     q = "What is the Deploy Key for zebra?"
-    assert search._names(swept(), q, search.terms(q), []) == {}
+    assert search._names(swept(), q, search.terms(q)) == {}
 
 
 def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
@@ -689,6 +785,58 @@ def test_a_long_entry_is_left_out_not_the_notes_after_it(home):
     assert n == 1 and "fast profile" in text and "padding" not in text
     with open(hook._seen_file("s1")) as f:
         assert len(f.read().split()) == 1  # the one left out may be shown later
+
+
+def test_an_index_whose_fts_has_keys_gets_mains_fts_back(home):
+    card("global/a.md", "m-a1", "2026-01-01", "zebra deploy key rotates monthly")
+    con = swept()
+    con.executescript(
+        "drop table fts; create virtual table fts using fts5(claim, body, keys, content='chunks', content_rowid='id');"
+        "insert into fts(fts) values('rebuild');"
+    )
+    con.close()
+    con = swept()
+    assert index._columns(con, "fts") == {"claim", "body"} and "keys" in index._columns(con, "fts_k")
+    assert [h["card_id"] for h in search.search(con, "zebra deploy key", semantic=False)] == ["m-a1"]
+
+
+def test_a_capitalized_verb_before_a_name_does_not_hide_the_name():
+    card("global/a.md", "m-a1", "2026-11-01", "Deployed Heron Analytics to fly.io")
+    q = "Why did Deploy Heron Analytics fail?"
+    assert ("heron", "analytics") in search._names(swept(), q, search.terms(q))
+
+
+def test_a_note_only_main_returns_keeps_its_place():
+    picked = [{"id": i, "type": "project"} for i in "abc"]
+    con = swept()
+    runs = iter([picked, [picked[1], picked[2]]])  # own left out main's first
+    orig = search._take
+    try:
+        search._take = lambda hits, k, floor=0: next(runs)
+        card("global/a.md", "m-a1", "2026-11-01", "zebra port")
+        out = search.search(con, "zebra port", semantic=False)
+    finally:
+        search._take = orig
+    assert [h["id"] for h in out] == ["a", "b", "c"]
+
+
+def test_keys_stay_indexed_when_another_build_rewrites_the_chunks():
+    card("global/a.md", "m-a1", "2026-01-01", "Uses Prisma 5 as its ORM", extra=" | keys: heron analytics, orm")
+    con = swept()
+    con.executescript(  # what origin/main's rebuild does: fts by hand, chunks emptied and refilled
+        "insert into fts(fts) values('delete-all'); delete from chunks;"
+        "insert into chunks(sha, path, lane, type, card_id, date, claim, body) values('x', 'global/b.md', 'global',"
+        " 'project', 'm-b1', '2026-01-02', 'Zebra listens on port 5433', 'noted');"
+        "insert into fts(rowid, claim, body) select id, claim, body from chunks;"
+    )
+    assert con.execute("select count(*) from fts_k where fts_k match 'prisma'").fetchone()[0] == 0
+    assert con.execute("select count(*) from fts_k where fts_k match 'zebra'").fetchone()[0] == 1
+
+
+def test_add_lists_an_older_version_whose_claim_capitalizes_the_subject(capsys):
+    cli.main(["add", "--claim", "Heron Analytics ORM is Prisma", "--topic", "ha"])
+    cli.main(["add", "--claim", "The Heron Analytics ORM is Drizzle", "--topic", "ha2"])
+    assert "Heron Analytics ORM is Prisma" in capsys.readouterr().out.split("possible older")[-1]
 
 
 def test_a_read_only_index_from_before_keys_still_recalls(home):

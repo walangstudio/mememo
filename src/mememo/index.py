@@ -21,8 +21,19 @@ create table if not exists chunks(id integer primary key, sha text unique, path 
 create index if not exists chunks_path on chunks(path);
 create index if not exists chunks_card on chunks(card_id);
 """
-FTS = """create virtual table if not exists fts using fts5(claim, body, keys, content='chunks', content_rowid='id',
+# fts is origin/main's index, so search can return what main returns; fts_k also has the keys. Triggers keep fts_k in
+# step with chunks, whichever build writes them (main writes fts by hand and knows nothing of fts_k).
+FTS = """create virtual table if not exists fts using fts5(claim, body, content='chunks', content_rowid='id',
   tokenize='porter unicode61')"""
+_ADD = "insert into fts_k(rowid, claim, body, keys) values(new.id, new.claim, new.body, new.keys);"
+_DROP = "insert into fts_k(fts_k, rowid, claim, body, keys) values('delete', old.id, old.claim, old.body, old.keys);"
+FTS_K = (
+    "create virtual table fts_k using fts5(claim, body, keys, content='chunks', content_rowid='id',"
+    " tokenize='porter unicode61')",
+    f"create trigger fts_k_add after insert on chunks begin {_ADD} end",
+    f"create trigger fts_k_drop after delete on chunks begin {_DROP} end",
+    f"create trigger fts_k_edit after update of claim, body, keys on chunks begin {_DROP} {_ADD} end",
+)
 
 
 def db_path():
@@ -34,11 +45,12 @@ def connect(readonly=False):
         uri = db_path().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
         con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.2)
         try:
-            if "keys" not in _columns(con, "chunks"):
+            if "keys" not in _columns(con, "chunks") or not _columns(con, "fts_k"):
                 try:
                     connect().close()  # an index from before search keys: upgraded once, so search reads keys
                 except sqlite3.Error:  # a read-only volume: read it as it is, without keys
-                    con.execute("create temp view chunks as select *, null as keys from main.chunks")
+                    if "keys" not in _columns(con, "chunks"):
+                        con.execute("create temp view chunks as select *, null as keys from main.chunks")
             con.execute("pragma query_only=1")
         except sqlite3.Error:
             con.close()  # Windows cannot delete a damaged file that is still open
@@ -49,7 +61,7 @@ def connect(readonly=False):
     try:
         con.execute("pragma journal_mode=wal")
         con.executescript(SCHEMA)
-        if "keys" not in _columns(con, "chunks"):
+        if "keys" not in _columns(con, "chunks") or "keys" in _columns(con, "fts") or not _triggered(con):
             _add_keys(con)
         con.execute(FTS)
     except sqlite3.Error:
@@ -62,16 +74,32 @@ def _columns(con, table):
     return {r[1] for r in con.execute(f"pragma table_info({table})")}
 
 
+def _triggered(con):
+    return con.execute("select 1 from sqlite_master where name='fts_k_edit'").fetchone() is not None
+
+
+def fts(con):
+    """The full-text table that also has the keys: fts_k, or fts in a read-only index from before keys."""
+    return "fts_k" if _columns(con, "fts_k") else "fts"
+
+
 def _add_keys(con):
     """An index from before search keys: the next sweep rereads every file and fills them in."""
     con.execute("begin immediate")
     try:
         if "keys" not in _columns(con, "chunks"):  # another process may have done it while this one waited
             con.execute("alter table chunks add column keys text")
-            con.execute("drop table if exists fts")
-            con.execute(FTS)
-            con.execute("insert into fts(fts) values('rebuild')")
             con.execute("pragma user_version=0")
+        if "keys" in _columns(con, "fts") or not _triggered(con):  # or an fts with keys from a dev build
+            for trigger in ("fts_k_add", "fts_k_drop", "fts_k_edit"):
+                con.execute(f"drop trigger if exists {trigger}")
+            con.execute("drop table if exists fts")
+            con.execute("drop table if exists fts_k")
+            con.execute(FTS)
+            for statement in FTS_K:
+                con.execute(statement)
+            con.execute("insert into fts(fts) values('rebuild')")
+            con.execute("insert into fts_k(fts_k) values('rebuild')")
         con.execute("commit")
     except BaseException:
         con.execute("rollback")
@@ -207,7 +235,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 keys,
             ),
         )
-        con.execute("insert into fts(rowid, claim, body, keys) values(?,?,?,?)", (cur.lastrowid, claim, body, keys))
+        con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, claim, body))
     for cid, csha in con.execute("select id, sha from chunks where path=? and current=1", (rel,)).fetchall():
         if csha not in live:
             con.execute("update chunks set current=0, last_seen=? where id=?", (now, cid))
@@ -286,7 +314,7 @@ def _sweep(con, root, now):
     if stale:
         for row in con.execute("select id, claim, body, keys from chunks where current=0").fetchall():
             if any(x and store.redact(x) != x for x in row[1:]):  # indexed before its secret was known; history/ has it
-                con.execute("insert into fts(fts, rowid, claim, body, keys) values('delete',?,?,?,?)", row)
+                con.execute("insert into fts(fts, rowid, claim, body) values('delete',?,?,?)", row[:3])
                 con.execute("delete from chunks where id=?", row[:1])
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         gone = con.execute("select id, claim, body from chunks where current=0 and card_id is null").fetchall()
