@@ -212,8 +212,8 @@ def _index_file(con, rel, text, now, mtime, redate=False):
             if not redate:  # unchanged text cannot become newer
                 written = min(written, row[1]) if written and row[1] else row[1]
             con.execute(
-                "update chunks set current=1, last_seen=?, type=?, date=? where id=?",
-                (now, kind, written, row[0]),
+                "update chunks set current=1, last_seen=?, type=?, date=?, keys=? where id=?",
+                (now, kind, written, keys or "", row[0]),
             )
             continue
         cur = con.execute(
@@ -232,7 +232,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 body,
                 now,
                 now,
-                keys,
+                keys or "",  # never null here: null is a row another build (origin/main) wrote without reading keys
             ),
         )
         con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, claim, body))
@@ -281,6 +281,8 @@ def _sweep(con, root, now):
     seen, changed = set(), 0
     stale = con.execute("pragma user_version").fetchone()[0] < VERSION
     known = {r[0]: r[1:] for r in con.execute("select path, mtime, size, sha from files")}
+    # written by a build that does not read keys (origin/main): read again
+    reread = {r[0] for r in con.execute("select distinct path from chunks where current=1 and keys is null")}
     for dirpath, _, names in os.walk(root):
         for n in names:
             if not n.endswith(".md"):
@@ -289,7 +291,7 @@ def _sweep(con, root, now):
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             seen.add(rel)
             st = os.stat(full)
-            old = known.get(rel)
+            old = None if rel in reread else known.get(rel)
             if not stale and old and old[0] == st.st_mtime and old[1] == st.st_size:
                 continue
             with open(full, encoding="utf-8", errors="replace") as f:

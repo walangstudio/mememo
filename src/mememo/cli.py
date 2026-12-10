@@ -157,6 +157,8 @@ def cmd_search(a):
         print("no matching memory")
     for h in hits:
         print(f"{search._label(h)} {h['claim']}")
+        if h["keys"]:  # for a card that restates it: same keys replace it
+            print(f"    keys: {h['keys'][: store.KEYS_MAX]}")
         if a.full and h["body"]:
             print("    " + h["body"].replace("\n", "\n    "))
 

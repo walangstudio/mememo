@@ -249,17 +249,22 @@ def _blend(con, rows, ts, vec, lane, skip, where, keys):
     return hits
 
 
-def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None, semantic=True, unknown=False):
+def search(
+    con, prompt, lane=None, k=6, include_old=False, state=None, skip=None, semantic=True, unknown=False, _main=None
+):
     """state: newest first instead of best match (default: decided from the prompt). skip: card id to leave out.
     semantic: also ask the vector process (if `mememo vectors on`); a state question only when its own path found nothing.
-    unknown: a prompt, not a lookup: a name it writes mid-sentence whose every note only names it gets the rules alone.
+    unknown: a prompt, not a lookup: a name it writes mid-sentence whose every note only names it, each by meaning too
+    far off, gets the rules alone. _main: a list that gets what origin/main's pipeline alone returns.
+    Each hit main returns carries "main", its place there, so recall_block can show it as main does.
     """
     state = is_state(prompt) if state is None else state
-    vec, fallback = None, False
+    vec, fallback, kept = None, False, []
     if state and semantic and not include_old:  # the newest-note path stays; only an empty answer may ask by meaning
-        kept = search(con, prompt, lane, k, include_old, True, skip, semantic=False, unknown=unknown)
-        vec = None if kept else vectors.lookup(prompt)
-        if kept or vec is None:
+        main = []  # main asks by meaning when its own newest-note answer is empty, so this one does too
+        kept = search(con, prompt, lane, k, include_old, True, skip, semantic=False, unknown=unknown, _main=main)
+        vec = None if main else vectors.lookup(prompt)
+        if main or vec is None:
             return kept
         state, fallback = False, True
     ts = terms(prompt, _STATE_WORDS if state or fallback else frozenset())
@@ -286,7 +291,8 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
     def order(picked):
         if not naming:
             return picked
-        return sorted(picked, key=lambda h: naming[1](h)[0])
+        # asked by meaning for the current state: main's order stands, a sibling ("Heron ERP") still goes last
+        return sorted(picked, key=lambda h: naming[1](h)[0] == 3 if fallback else naming[1](h)[0])
 
     def run(own):
         """own=False is origin/main's pipeline exactly: claim and body only, nothing added or reordered. own=True also
@@ -326,7 +332,9 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         # Rules do not go stale with age, so they keep their own places and cannot be crowded out by recent notes.
         every = _newest_first([h for h in hits if h["type"] not in _RULES], ts)
         # a passing mention in some other project's note is not the subject
-        notes = [h for h in every if _matched(ts, f"{h['path']} {h['claim']} {h['keys'] if own else ''}")] or every
+        notes = [
+            h for h in every if _matched(ts, f"{h['path']} {h['claim']} {(h['keys'] or '') if own else ''}")
+        ] or every
         rules = _take([h for h in hits if h["type"] in _RULES], min(max(1, k // 3), k - bool(notes)), floor=0.5)
         top = _take(notes, k - len(rules))
         # Only the first three are shown in full: the newest, this project's own ("CI status" matches every project), a rule.
@@ -348,8 +356,18 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         if h["id"] not in {h["id"] for h in out}:
             out.insert(i, h)
     out = order(out)
+    for i, h in enumerate(plain):
+        next(x for x in out if x["id"] == h["id"])["main"] = i
+    if _main is not None:
+        _main += plain
+    if kept:  # main asked by meaning; the newest answer this pipeline found by words leads, within the two extras
+        lead = [h for h in kept if h["id"] not in have][:2]
+        rest = [h for h in out if h["id"] not in {x["id"] for x in lead}]
+        late = {h["id"] for h in [h for h in rest if h["id"] not in have][2 - len(lead) :]}
+        out = lead + [h for h in rest if h["id"] not in late]
     notes = [h for h in out if h["type"] not in _RULES]
-    if unknown and naming and naming[0] and notes and all(naming[1](h)[1] for h in notes):  # only near misses
+    # only near misses, each measured by meaning: without a vector a note may still be the answer, so nothing goes
+    if unknown and naming and naming[0] and notes and all(naming[1](h)[1] and h.get("cos") is not None for h in notes):
         return [h for h in out if h["type"] in _RULES]
     return out
 
@@ -361,35 +379,48 @@ def _label(h):
         tags.append("SUPERSEDED")
     elif not h.get("current", 1):
         tags.append("DELETED")
-    keys = f" | keys: {h['keys'][: store.KEYS_MAX]}" if h.get("keys") else ""
-    return f"[{' '.join(t for t in tags if t)} | {h['path']}{keys}]"
+    return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
 
 
 def recall_block(hits, budget=BUDGET_CHARS, shown=None):
     """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
-    not the ones after it. shown: a list that gets the hits put in the block."""
-    lines, used = ["<mememo-recall>", HEADER], 0
-    for i, h in enumerate(hits):
+    not the ones after it. What origin/main would show of the hits it returns (marked "main") is budgeted first, as
+    main shows it; the rest gets what is left. shown: a list that gets the hits put in the block."""
+    base = sorted((h for h in hits if "main" in h), key=lambda h: h["main"]) if any("main" in h for h in hits) else hits
+    planned, used = {}, 0
+    for i, h in enumerate(base):
         entry = f"{_label(h)} {h['claim']}"
         if i < 3 and h["body"] and used + len(entry) + len(h["body"]) <= budget:
             entry += "\n" + h["body"]
         if used + len(entry) > budget:
-            continue
-        lines.append(entry)
+            break
+        planned[h["id"]] = entry
         used += len(entry)
+    lines = ["<mememo-recall>", HEADER]
+    for i, h in enumerate(hits):
+        entry = planned.get(h["id"])
+        if entry is None:
+            entry = f"{_label(h)} {h['claim']}"
+            if i < 3 and h["body"] and used + len(entry) + len(h["body"]) <= budget:
+                entry += "\n" + h["body"]
+            if used + len(entry) > budget:
+                continue
+            used += len(entry)
+        elif i < 3 and h["body"] and "\n" not in entry and used + 1 + len(h["body"]) <= budget:
+            entry += "\n" + h["body"]
+            used += 1 + len(h["body"])
+        lines.append(entry)
         if shown is not None:
             shown.append(h)
     return "\n".join([*lines, "</mememo-recall>"]) if len(lines) > 2 else ""
 
 
 PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
-Relevant memories are injected automatically per prompt inside <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`. Without a shell tool, never write a command or tool call as text: answer from the injected notes, or say UNKNOWN.
-Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) with Bash (in PowerShell prefix the command with `& `):
-  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a later question may use>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
---keys: the subject (project, tool, person) first, then the attribute the claim sets, then other words someone would ask with that the claim lacks, e.g. "heron analytics, orm, database layer, data access".
-The body records only what was actually said or observed (quote the user; exact values); never add steps, rules or details nobody stated.
-A live card of the same type in this lane whose first two keys match, not a rule and with nothing in its body beyond its claim, is replaced automatically (add prints it; one with more is listed as a possible older version): reuse the keys search shows on the card yours replaces, and give a rejected idea or side note its own attribute ("database proposal"). --no-supersede keeps both.
-Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id, or its file path for notes without an id; comma-separate several> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). If add lists possible older versions that your card replaces, run `{cmd} supersede <new id> <old id or path>`. Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
+Notes arrive per prompt in <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`. No shell tool: never write a command or tool call as text; answer from the notes or say UNKNOWN.
+Save durable knowledge (user corrections, preferences, decisions, non-obvious outcomes, project state) via Bash (PowerShell: `& `):
+  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <more words>" [--lane global (user-wide)|here (project)] [--supersedes <card id or path>] [--src <file or commit>]
+Body: only what was said or observed (quote the user, exact values), nothing nobody stated.
+Search first; for a card stating an older version pass --supersedes <its id, else path; comma-separated> and copy its still-true facts (superseded cards leave recall). Reusing the first two keys `search` shows on a bare non-rule card of your type and lane replaces it (--no-supersede keeps both); a side note gets its own attribute. If add lists one yours replaces, run `{cmd} supersede <new id> <old id or path>`. Never delete memory files or store secrets."""
 
 
 def base_python(windowed=False):

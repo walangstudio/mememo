@@ -10,7 +10,7 @@ import pytest
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from mememo import cli, index, search, store  # noqa: E402
+from mememo import cli, index, search, store, vectors  # noqa: E402
 
 LONG = "\n\n".join(f"Paragraph {i} about routine release notes and build chores." * 3 for i in range(60))
 
@@ -343,18 +343,25 @@ def test_subject_filter_keeps_the_rule_slot():
     assert "postgres upgraded" in hits[0]["claim"] and any(h["type"] == "feedback" for h in hits)
 
 
-def test_keys_find_a_card_whose_claim_lacks_the_asked_word(capsys):
+def test_keys_find_a_card_whose_claim_lacks_the_asked_word(capsys, monkeypatch):
     cli.main(["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--topic", "ha"])
     cli.main(
         ["add", "--claim", "Heron Analytics will ship a React Native app", "--keys", "Heron Analytics, Mobile Plan|x"]
     )
     con = swept()
-    assert not search.search(con, "What ORM does Heron Analytics use?", semantic=False, unknown=True)  # near misses
+    q = "What ORM does Heron Analytics use?"
+    assert len(search.search(con, q, semantic=False, unknown=True)) == 2  # near misses, but no meaning measured
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(s, 0.5) for (s,) in con.execute("select sha from chunks")])
+    assert not search.search(con, q, unknown=True)  # near misses, each too far off in meaning
+    monkeypatch.setattr(vectors, "lookup", lambda _q: None)
     cli.main(
         ["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm"]
     )
     hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
-    assert hits and "Prisma 5" in hits[0]["claim"] and "keys: heron analytics, orm" in search.recall_block(hits)
+    assert hits and "Prisma 5" in hits[0]["claim"] and "keys:" not in search.recall_block(hits)  # search only
+    capsys.readouterr()
+    cli.main(["search", "heron analytics orm"])
+    assert "keys: heron analytics, orm" in capsys.readouterr().out
     assert "React Native" in search.search(swept(), "heron analytics mobile plan", semantic=False)[0]["claim"]
     assert "keys: heron analytics, mobile plan x\n" in open(os.path.join(store.mem_root(), "global", "notes.md")).read()
 
@@ -818,6 +825,120 @@ def test_a_note_only_main_returns_keeps_its_place():
     finally:
         search._take = orig
     assert [h["id"] for h in out] == ["a", "b", "c"]
+
+
+def test_a_state_question_main_answers_by_meaning_is_answered_by_meaning(monkeypatch):
+    card("global/orm.md", "m-a1", "2026-03-01", "Uses Prisma 5 for data access", extra=" | keys: heron analytics, orm")
+    card(
+        "global/dl.md",
+        "m-a2",
+        "2026-11-20",
+        "HA switched its data layer to Drizzle",
+        "Prisma is gone, Drizzle everywhere.",
+    )
+    con = swept()
+    sha = {c: s for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha["m-a2"], 0.61), (sha["m-a1"], 0.50)])
+    hits = search.search(con, "What is the current Heron Analytics ORM?")
+    assert [h["card_id"] for h in hits] == ["m-a2", "m-a1"]  # main finds no newest note by words, so asks by meaning
+
+
+def test_a_state_answer_found_by_keys_leads_what_main_finds_by_meaning(monkeypatch):
+    for i in range(4):
+        card(
+            f"global/k{i}.md",
+            f"m-k{i}",
+            f"2026-0{i + 1}-01",
+            f"Release 4.{i} shipped to customers",
+            extra=" | keys: pelican crm, version",
+        )
+    for i in range(6):
+        card(f"global/z{i}.md", f"m-z{i}", "2026-05-01", f"Unrelated note {i} about the office plants")
+    con = swept()
+    cos = {s: 0.3 if c.startswith("m-k") else 0.6 for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: list(cos.items()))
+    got = [h["card_id"] for h in search.search(con, "What is the current Pelican CRM version?")]
+    assert got[0] == "m-k3" and {f"m-z{i}" for i in range(6)} <= set(got) and len(got) <= 8
+
+
+def test_asked_by_meaning_a_sibling_still_goes_last(monkeypatch):
+    card("global/a.md", "m-a1", "2026-05-01", "Uses Drizzle for data access", extra=" | keys: heron analytics, orm")
+    card("global/e.md", "m-e1", "2026-06-01", "Heron ERP moved to Django 5")
+    card("global/f.md", "m-f1", "2026-04-01", "The data layer was rewritten in spring")
+    con = swept()
+    cos = {s: {"m-e1": 0.7, "m-f1": 0.6, "m-a1": 0.5}[c] for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: list(cos.items()))
+    got = [h["card_id"] for h in search.search(con, "What is the current Heron Analytics ORM?")]
+    assert got[-1] == "m-e1" and "m-f1" in got
+
+
+def test_the_block_shows_all_main_shows_before_anything_else():
+    card("global/ports.md", "m-a1", "2026-11-01", "Heron listens on port 5433 behind the load balancer", "From 5432.")
+    for i, what in enumerate(
+        [
+            "firewall rule for the listen port is open",
+            "port forward goes through the bastion",
+            "health check hits the listen port",
+            "listen port is HERON_PORT in compose",
+        ]
+    ):
+        card(f"global/n{i}.md", f"m-b{i}", "2026-10-01", f"Heron {what}", "noted")
+    for i in (1, 2):
+        card(
+            f"global/run{i}.md",
+            f"m-x{i}",
+            "2026-09-01",
+            f"Operations runbook part {i}",
+            "Step by step runbook text without the asked words. " * 28,
+            extra=" | keys: heron analytics, port, listen",
+        )
+    con = swept()
+    # what origin/main shows for this prompt, written down from a run of main: three claims with their bodies, a fourth
+    main_shows = [
+        "[m-b3 project 2026-10-01 ",
+        "] Heron listen port is HERON_PORT in compose\nnoted\n",
+        "[m-b2 project 2026-10-01 ",
+        "] Heron health check hits the listen port\nnoted\n",
+        "[m-b0 project 2026-10-01 ",
+        "] Heron firewall rule for the listen port is open\nnoted\n",
+        "[m-a1 project 2026-11-01 ",
+        "] Heron listens on port 5433 behind the load balancer",
+    ]
+    block = search.recall_block(search.search(con, "What port does Heron Analytics listen on?", semantic=False))
+    assert [x for x in main_shows if x not in block] == [] and "keys:" not in block
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "What database does Heron Analytics use?",
+        "Who owns Heron Analytics?",
+        "Describe Heron Analytics",
+        "Can you summarize Heron Analytics for me?",
+        "Remind me what Heron Analytics is",
+    ],
+)
+def test_without_meaning_a_note_naming_the_subject_is_never_hidden(home, q):
+    from mememo import hook
+
+    card("global/heron.md", "m-a1", "2026-11-01", "Heron Analytics runs on PostgreSQL 15", "Primary in eu-west-1.")
+    card("global/heron.md", "m-a2", "2026-11-02", "Heron Analytics is the reporting product, owned by Dana", "Repo x")
+    swept()
+    text, n = hook._prompt({"cwd": str(home), "prompt": q})
+    assert "m-a1" in text and "m-a2" in text and "UNKNOWN" not in text
+
+
+def test_the_session_protocol_is_no_longer_than_mains():
+    assert len(search.PROTOCOL) <= 1329 and search.PROTOCOL.count("{cmd}") <= 4  # main lists no fewer notes
+
+
+def test_keys_come_back_when_another_build_indexed_the_file_without_them():
+    card("global/a.md", "m-a1", "2026-01-01", "Uses Prisma 5 as its ORM", extra=" | keys: heron analytics, orm")
+    con = swept()
+    con.execute("update chunks set keys=null")  # what origin/main's sweep of the file leaves
+    index.sweep(con)
+    assert con.execute("select keys from chunks where current=1").fetchone()[0] == "heron analytics, orm"
+    assert con.execute("select count(*) from fts_k where fts_k match 'keys:analytics'").fetchone()[0] == 1
 
 
 def test_keys_stay_indexed_when_another_build_rewrites_the_chunks():
