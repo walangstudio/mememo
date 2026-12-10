@@ -34,7 +34,9 @@ def connect(readonly=False):
         uri = db_path().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
         con = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.2)
         con.execute("pragma query_only=1")
-        return con
+        if "keys" in _columns(con, "chunks"):
+            return con
+        con.close()  # an index from before search keys: upgraded once, so search can read it
     os.makedirs(store.home(), exist_ok=True)
     con = sqlite3.connect(db_path(), timeout=5, isolation_level=None)
     try:
@@ -70,18 +72,33 @@ def _add_keys(con):
 
 
 def same_slot(con, lane, type_, keys):
-    """[(card id, date, claim)] of live cards of this lane and type whose keys start with the same subject and attribute:
-    the fact a new card with these keys restates. Never across lanes, never on a guess from the wording."""
+    """[(card id, date, claim, bare)] of live cards of this lane and type whose keys start with the same subject and
+    attribute: the fact a new card with these keys restates. Never across lanes, never on a guess from the wording.
+    bare: the card holds nothing beyond its claim, so hiding it loses nothing (see _bare)."""
     want = store.slot(keys)
     if not want:
         return []
     rows = con.execute(
-        "select card_id, date, claim, keys from chunks where current=1 and superseded=0 and card_id is not null"
+        "select card_id, date, claim, keys, body from chunks where current=1 and superseded=0 and card_id is not null"
         " and keys is not null and lane=? and type=? order by date, card_id",
         (lane, type_),
     )
-    out = {cid: (cid, date, claim) for cid, date, claim, k in rows if store.slot(k) == want}
-    return list(out.values())
+    out, bare = {}, {}
+    for cid, date, claim, k, body in rows:
+        if store.slot(k) == want:
+            out[cid] = (cid, date, claim)
+            bare[cid] = bare.get(cid, True) and _bare(claim, body)
+    return [(*v, bare[cid]) for cid, v in out.items()]
+
+
+_SAID = re.compile(r'^(?:The user said|The agent reported) on [\d-]+: ".*"')
+
+
+def _bare(claim, body):
+    """No word in the body that the claim lacks, once the quote capture wrote first is set aside: an empty body, the
+    quote, or the claim again. "The admin port is 9000" under "Zebra listens on port 5433" is not bare."""
+    words = set(re.findall(r"\w+", claim.casefold()))
+    return set(re.findall(r"\w+", _SAID.sub("", body, count=1).casefold())) <= words
 
 
 def _snapshot(rel, text, sha, fold_appends=True):
@@ -133,6 +150,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
     live = set()
     for c in store.chunks(rel, text):
         claim, body, keys = store.redact(c["claim"]), store.redact(c["body"]), c["keys"] and store.redact(c["keys"])
+        kind = c.get("type") or type_
         key = "\0".join(str(c[k]) for k in ("card_id", "supersedes", "date", "src"))
         key += f"\0{keys}" if keys else ""  # the hash of a card without keys stays what it was
         csha = hashlib.sha256(f"{rel}\0{key}\0{claim}\0{body}".encode()).hexdigest()
@@ -149,7 +167,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 written = min(written, row[1]) if written and row[1] else row[1]
             con.execute(
                 "update chunks set current=1, last_seen=?, type=?, date=? where id=?",
-                (now, type_, written, row[0]),
+                (now, kind, written, row[0]),
             )
             continue
         cur = con.execute(
@@ -159,7 +177,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 csha,
                 rel,
                 lane,
-                type_,
+                kind,
                 c["card_id"],
                 c["supersedes"],
                 written,

@@ -26,17 +26,21 @@ def _prompt(data):
     block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING
     sid = data.get("session_id") or ""
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
-    if sid and hits and not search.is_state(data.get("prompt") or ""):
+    remember = sid and hits and not search.is_state(data.get("prompt") or "")
+    if remember:
         seen_path = _seen_file(sid)
         seen = set()
         if os.path.exists(seen_path):
             with open(seen_path) as f:
                 seen = set(f.read().split())
         hits = [h for h in hits if h["id"] not in seen]
+    shown = []
+    block = block or search.recall_block(hits, shown=shown)
+    if remember and shown:  # one left out of the block is not seen
         os.makedirs(os.path.dirname(seen_path), exist_ok=True)
         with open(seen_path, "a") as f:
-            f.write("".join(f"{h['id']}\n" for h in hits))
-    return "\n".join(filter(None, (_live(data, lane), block or search.recall_block(hits)))), len(hits)
+            f.write("".join(f"{h['id']}\n" for h in shown))
+    return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
 
 
 def _live(data, lane):

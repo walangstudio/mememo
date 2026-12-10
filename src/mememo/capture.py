@@ -617,7 +617,7 @@ def _make_item(con, turn, it):
             key,
             secrets.token_hex(6),
             int(it.get("unclear") is True),
-            store.clean_keys(store.redact(plain(it.get("keys") or ""))[:200]),
+            store.clean_keys(store.redact(plain(it.get("keys") or ""))),
         ),
     )
 
@@ -850,6 +850,7 @@ def _stated(con, r):
 
 def _auto_ok(con, ix, r):
     targets = json.loads(r["targets"])
+    hide, stay = _slot(ix, r, _said_at(con, r))  # a same-slot card left live beside it is for the user to judge
     kinds = {t: ix.execute("select type from chunks where card_id=? and current=1", (t,)).fetchone() for t in targets}
     return (
         r["type"] == "project"
@@ -857,7 +858,8 @@ def _auto_ok(con, ix, r):
         and r["op"] in ("add", "supersede")
         and not r["hold"]
         and all(t.startswith("m-") for t in targets)  # prose files are for the user to decide
-        and len(targets) <= 1
+        and len(set(targets) | set(hide)) <= 1
+        and not stay
         and _stated(con, r)
         and all(k and k[0] not in ("user", "feedback") for k in kinds.values())
     )
@@ -923,7 +925,7 @@ def run(runner=None, force=False):
 
 def apply(con, iid, replaces=None):
     """Write the card for a waiting item. Safe to repeat or race: the lock, the status and the card's src token agree."""
-    with store._locked(_path("capture.apply")):
+    with store._locked(_path("capture.apply")), store._locked(store.adding()):
         r = con.execute("select * from items where id=?", (iid,)).fetchone()
         known = bool(r) and r["status"] == "dropped" and r["op"] == "duplicate"  # the user disagrees: not known yet
         if not r or not (known or r["status"] == "waiting"):
@@ -946,10 +948,6 @@ def apply(con, iid, replaces=None):
         if found:  # a crash after the write, before the status update
             cid, rel = found
         else:
-            same = [x[0] for x in index.same_slot(ix, r["lane"], r["type"], r["keys"]) if x[0] not in targets]
-            if same:  # the same subject and attribute: a later version, whatever the model decided
-                targets += same
-                con.execute("update items set targets=? where id=?", (json.dumps(targets), iid))
             seen = {}
             for t in targets:
                 what = "card_id=?" if t.startswith("m-") else "path=? and card_id is null"
@@ -961,15 +959,17 @@ def apply(con, iid, replaces=None):
                 con.execute(f"{_REMATCH} where id=?", (iid,))
                 return f"#{iid}: {', '.join(gone)} changed since it was matched; it is matched again by the next `{search.cli_command()} capture run`"
             # a note newer than what was said must not be hidden by it (prose is handled by the index's date rule)
-            turn = con.execute("select ts from turns where id=?", (r["turn"],)).fetchone()
-            day_end = time.mktime(time.strptime(r["date"], "%Y-%m-%d")) + 86399
-            said = turn[0] if turn else min(r["ts"], day_end)
+            said = _said_at(con, r)
             newer = [
                 t for t, d in seen.items() if t.startswith("m-") and (d[0], store.made_at(t) or 0) > (r["date"], said)
             ]
             if newer:
                 con.execute("update items set status='stale' where id=?", (iid,))
                 return f"#{iid} not saved: {', '.join(newer)} is newer than what was said on {r['date']}"
+            same = [t for t in _slot(ix, r, said)[0] if t not in targets]
+            if same:  # the same subject and attribute: a later version, whatever the model decided
+                targets += same
+                con.execute("update items set targets=? where id=?", (json.dumps(targets), iid))
             who = "The user said" if r["who"] == "user" else "The agent reported"
             kept = [f"> {norm(plain(k))}" for k in json.loads(r["keep"])]
             body = "\n".join([f'{who} on {r["date"]}: "{norm(plain(r["quote"]))}"', *kept])
@@ -988,6 +988,24 @@ def apply(con, iid, replaces=None):
         _finish(con, iid, cid, rel)
         index.sweep(ix)
     return f"#{iid} saved as {cid}" + (f", hides {', '.join(targets)}" if targets else "")
+
+
+def _said_at(con, r):
+    turn = con.execute("select ts from turns where id=?", (r["turn"],)).fetchone()
+    day_end = time.mktime(time.strptime(r["date"], "%Y-%m-%d")) + 86399
+    return turn[0] if turn else min(r["ts"], day_end)
+
+
+def _slot(ix, r, said):
+    """Live cards with the item's subject and attribute keys: (those it hides on its own, the rest). It hides one only
+    if that holds nothing beyond its claim, is not a rule and is not newer than what was said; the rest stay live."""
+    same = index.same_slot(ix, r["lane"], r["type"], r["keys"])
+    hide = [
+        cid
+        for cid, date, _, bare in same
+        if bare and r["type"] not in search._RULES and (date or "", store.made_at(cid) or 0) <= (r["date"], said)
+    ]
+    return hide, [x[0] for x in same if x[0] not in hide]
 
 
 def _finish(con, iid, cid, rel):
@@ -1080,6 +1098,9 @@ def listing(con):
         )
         for t in json.loads(r["targets"]):
             out.append(_old_line(ix, "hides", t))
+        hide, stay = _slot(ix, r, _said_at(con, r))
+        out += [_old_line(ix, "hides (same keys)", t) for t in hide if t not in json.loads(r["targets"])]
+        out += [_old_line(ix, "same keys, stays live", t) for t in stay if t not in json.loads(r["targets"])]
         out += [f"  keeps: {k}" for k in json.loads(r["keep"])]
         if r["op"] == "unsure":
             out.append("  unsure whether this replaces a note: accepting only adds it")

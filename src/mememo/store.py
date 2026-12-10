@@ -10,6 +10,7 @@ import time
 
 GLOBAL = "global"
 TYPES = ("user", "feedback", "project", "reference")
+KEYS_MAX = 200
 
 _HEAD = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 _META = re.compile(r"^id:\s*(m-[0-9a-z]+)\s*(.*)$")
@@ -238,6 +239,7 @@ def chunks(path, text):
                 "supersedes": fields.get("supersedes"),
                 "src": fields.get("src"),
                 "keys": clean_keys(fields.get("keys")),
+                "type": fields.get("type") if fields.get("type") in TYPES else None,
             }
             for part in _pack(rest, 1400):
                 yield {"claim": heading, "body": part, **card}
@@ -306,9 +308,14 @@ def made_at(card_id):
 
 
 def clean_keys(keys):
-    """Search keys as one line: lower case, comma-separated, no "|" (it ends the field)."""
-    out = (" ".join(k.replace("|", " ").split()).lower() for k in (keys or "").split(","))
-    return ", ".join(dict.fromkeys(k for k in out if k)) or None
+    """Search keys as one line: case-folded, comma-separated, no "|" (it ends the field), at most KEYS_MAX characters
+    of whole keys. Repeats stay: dropping one would shift the attribute ("a, a, b")."""
+    out = ""
+    for k in filter(None, (" ".join(k.replace("|", " ").split()).casefold() for k in (keys or "").split(","))):
+        if len(out) + len(k) + 2 > KEYS_MAX:
+            break
+        out = f"{out}, {k}" if out else k
+    return out or None
 
 
 def slot(keys):
@@ -341,9 +348,13 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     meta += f" | keys: {keys}" if keys else ""
-    card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
     with _locked(path):
         new = not os.path.exists(path)
+        if not new:  # a card of another type than its file says so, or the index takes the file's type for it
+            with open(path, encoding="utf-8") as f:
+                have = parse_frontmatter(f.read())[0].get("type")
+            meta += f" | type: {type_}" if type_ != (have if have in TYPES else "project") else ""
+        card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
         with open(path, "a", encoding="utf-8", newline="\n") as f:
             if new:
                 f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
@@ -376,6 +387,12 @@ def link_supersedes(path, card_id, old, undo=False):
             os.replace(tmp, path)
             return
     raise ValueError(f"no card {card_id} in {path}")
+
+
+def adding():
+    """The lock path that keeps a same-slot check and the card it decides on together, for add and capture alike."""
+    os.makedirs(home(), exist_ok=True)
+    return os.path.join(home(), "add")
 
 
 @contextlib.contextmanager

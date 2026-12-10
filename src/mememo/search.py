@@ -97,16 +97,17 @@ def _newest_first(hits, ts):
 
 def _subject(hits, ts):
     """Newest-first would put any note naming the project above the one about the subject ("What PostgreSQL version
-    does Pelican use?"). Words found in fewer notes than the most common word name the subject: keep the notes that
-    have one. A word no note has ("cities" against "city") decides nothing; if no note has a subject word, keep all."""
+    does Pelican use?"). Words found in fewer notes than the most common word name the subject: the notes that have one
+    go first, the rest keep their order behind them (an incidental word must not drop the answer). A word no note has
+    ("cities" against "city") decides nothing."""
     texts = [
         " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) for h in hits
     ]
     df = {t: sum(" " + _stem(t) in x for x in texts) for t in ts}
     top = max(df.values(), default=0)
     rare = [_stem(t) for t in ts if 0 < df[t] < top]
-    kept = [h for h, x in zip(hits, texts) if any(" " + t in x for t in rare)]
-    return kept or hits
+    has = [any(" " + t in x for t in rare) for x in texts]
+    return [h for h, y in zip(hits, has) if y] + [h for h, y in zip(hits, has) if not y]
 
 
 def _take(hits, k, floor=0.0):
@@ -135,38 +136,49 @@ def _text(r):
     return f"{r[6]} {r[7]} {r[10] or ''}"
 
 
-def _names(con, prompt, ts):
-    """Two-word names of query terms next to each other in the prompt that memory knows ("Heron Analytics"): the prompt
-    or some note writes it capitalized mid-sentence, so "product analytics" is not one."""
+def _names(con, prompt, ts, hits):
+    """Two-word names of query terms next to each other in the prompt ("Heron Analytics"), as {name: strict}. Strict:
+    the prompt writes it capitalized mid-sentence and memory has it. Else one of the hits must write it so, so neither
+    "product analytics" nor a "Release Notes" page in some unrelated note is one."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())
-    out = []
+    out = {}
     for a, b in dict.fromkeys(zip(words, words[1:])):
         if a not in ts or b not in ts or not (a + b).isalpha():
             continue
-        cap = re.compile(rf"[a-z0-9,;:)]\s+{a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
-        rows = con.execute(
-            "select c.claim, c.body from fts join chunks c on c.id=fts.rowid where fts match ? limit 50",
-            (f'"{a} {b}"',),
-        ).fetchall()
-        if rows and (cap.search(prompt) or any(cap.search(f"{c} {d}") for c, d in rows)):
-            out.append(f" {a} {b} ")
+        cap = re.compile(rf"[A-Za-z0-9,;:)]\s+{a[0].upper()}(?i:{a[1:]})[\s-]+{b[0].upper()}(?i:{b[1:]})\b")
+        if (
+            cap.search(prompt)
+            and con.execute("select 1 from fts where fts match ? limit 1", (f'"{a} {b}"',)).fetchone()
+        ):
+            out[f" {a} {b} "] = True
+        elif any(cap.search(f"{h['claim']} {h['body']}") for h in hits):
+            out[f" {a} {b} "] = False
     return out
 
 
 def _about(h, names, rest):
     """A prompt that names something ("Heron Analytics") wants notes that name it too, so a sibling ("Heron ERP") or
     another project's note on the same topic cannot tie; rules hold everywhere. rest: the prompt's other words; the note
-    needs one of them, so one that only names the subject is a near miss, not an answer."""
+    needs one of them, or a meaning close to the question, so one that only names the subject is a near miss."""
     if not names or h["type"] in _RULES:
         return True
     # ponytail: a note that names its subject only by its lane path or a pronoun is dropped; add aliases if that bites
     text = " " + _NONWORD.sub(" ", " ".join((h["path"], h["claim"], h["body"], h["keys"] or "")).lower()) + " "
     # ponytail: one other word; half of them (or the rarest) dropped real answers in the scale test, such as
     # "X went back from A to B for the CDN" for "What CDN serves X static assets?". A common word still slips through.
-    return any(n in text for n in names) and (not rest or _matched(rest, text) > 0)
+    near = not rest or _matched(rest, text) > 0 or (h.get("cos") or 0) >= COS_MIN
+    return any(n in text for n in names) and near
 
 
-def _blend(con, rows, ts, vec, lane, k, skip, where, about):
+def _by_name(con, prompt, ts, hits, state):
+    """Hits about the subject the prompt names. A name only a hit capitalizes is a guess: if no hit is about it, all stay."""
+    names = _names(con, prompt, ts, hits)
+    rest = [] if state else [t for t in ts if not any(f" {t} " in n for n in names)]
+    kept = [h for h in hits if _about(h, names, rest)]
+    return kept if kept or any(names.values()) else hits
+
+
+def _blend(con, rows, ts, vec, lane, k, skip, where, named):
     """Meaning (cosine) plus a small keyword term; rows are the keyword hits, vec is [(sha, cosine)] from vectors.ask.
     No subject word (ts empty, a bare "what is the status?"): only real cosine matches of this lane and global."""
     cos = dict(vec)
@@ -206,8 +218,9 @@ def _blend(con, rows, ts, vec, lane, k, skip, where, about):
         elif (c is None or c < COS_MIN) and _matched(ts, _text(r)) < COVER * len(ts):
             continue
         score = (low if c is None else c) + KW_WEIGHT * r[11] / best
-        hits.append({**dict(zip(_KEYS, r)), "score": _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)})
-    hits = [h for h in hits if about(h)]
+        score = _boost(score, bool(lane) and r[2] == lane, r[2] == store.GLOBAL)
+        hits.append({**dict(zip(_KEYS, r)), "score": score, "cos": cos.get(r[0])})
+    hits = named(hits)
     hits.sort(key=lambda h: -h["score"])
     return _take(hits, k)
 
@@ -251,14 +264,12 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
         rows = []
     else:
         return []
-    names = _names(con, prompt, ts)
-    rest = [] if state else [t for t in ts if not any(f" {t} " in n for n in names)]
 
-    def about(h):
-        return _about(h, names, rest)
+    def named(hits):
+        return _by_name(con, prompt, ts, hits, state)
 
     if vec is not None:
-        return _blend(con, rows, ts, vec, lane, k, skip, where, about)
+        return _blend(con, rows, ts, vec, lane, k, skip, where, named)
     hits = []
     for r in rows:
         if r[4] and r[4] == skip:
@@ -282,7 +293,7 @@ def search(con, prompt, lane=None, k=6, include_old=False, state=None, skip=None
                 "score": r[11] * mult,
             }
         )
-    hits = [h for h in hits if about(h)]
+    hits = named(hits)
     hits.sort(key=lambda h: -h["score"])
     if not state:
         return _take(hits, k, floor=0.5)
@@ -307,25 +318,25 @@ def _label(h):
         tags.append("SUPERSEDED")
     elif not h.get("current", 1):
         tags.append("DELETED")
-    keys = f" | keys: {h['keys']}" if h.get("keys") else ""
+    keys = f" | keys: {h['keys'][: store.KEYS_MAX]}" if h.get("keys") else ""
     return f"[{' '.join(t for t in tags if t)} | {h['path']}{keys}]"
 
 
-def recall_block(hits, budget=BUDGET_CHARS):
-    """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way."""
-    if not hits:
-        return ""
+def recall_block(hits, budget=BUDGET_CHARS, shown=None):
+    """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
+    not the ones after it. shown: a list that gets the hits put in the block."""
     lines, used = ["<mememo-recall>", HEADER], 0
     for i, h in enumerate(hits):
         entry = f"{_label(h)} {h['claim']}"
         if i < 3 and h["body"] and used + len(entry) + len(h["body"]) <= budget:
             entry += "\n" + h["body"]
         if used + len(entry) > budget:
-            break
+            continue
         lines.append(entry)
         used += len(entry)
-    lines.append("</mememo-recall>")
-    return "\n".join(lines)
+        if shown is not None:
+            shown.append(h)
+    return "\n".join([*lines, "</mememo-recall>"]) if len(lines) > 2 else ""
 
 
 PROTOCOL = """Persistent memory is mememo (it replaces auto memory; MEMORY.md is not used). Current lane: {lane}.
@@ -334,7 +345,7 @@ Save durable knowledge (user corrections, preferences, decisions, non-obvious ou
   {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim details: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a later question may use>" [--lane global|here] [--supersedes <card id or path>] [--src <file or commit>]
 --keys: the subject (project, tool, person) first, then the attribute the claim sets, then other words someone would ask with that the claim lacks, e.g. "heron analytics, orm, database layer, data access".
 The body records only what was actually said or observed (quote the user; exact values); never add steps, rules or details nobody stated.
-A live card of the same type in this lane whose first two keys match is replaced automatically (add prints it): reuse the keys search shows on the card yours replaces, and give a rejected idea or side note its own attribute ("database proposal"). --no-supersede keeps both.
+A live card of the same type in this lane whose first two keys match, not a rule and with nothing in its body beyond its claim, is replaced automatically (add prints it; one with more is listed as a possible older version): reuse the keys search shows on the card yours replaces, and give a rejected idea or side note its own attribute ("database proposal"). --no-supersede keeps both.
 Before adding, run search for it; if an existing card states an older version of the fact, pass --supersedes <its id, or its file path for notes without an id; comma-separate several> and copy every still-true fact from the old card into the new body (a superseded card is hidden from recall). If add lists possible older versions that your card replaces, run `{cmd} supersede <new id> <old id or path>`. Use --lane global for user-wide rules, here for this project. Never delete memory files. Never store secrets."""
 
 
@@ -365,11 +376,12 @@ def digest(con, lane, budget=8000):
         " when f.type in ('feedback','user') then 3 else 2 end, newest desc, f.mtime desc",
         (lane, lane),
     ).fetchall()
-    lines, used = [], len(head)
+    lines, used, cut = [], len(head), False
     for path, _, type_, desc, _ in rows:
         line = f"- [{type_}] {path}: {desc}"
         if used + len(line) > budget:
             lines.append(f"(+{len(rows) - len(lines)} more files; surfaced per prompt or via mememo search)")
+            cut = True
             break
         lines.append(line)
         used += len(line) + 1
@@ -382,6 +394,6 @@ def digest(con, lane, budget=8000):
     shown = {(r[0], r[3]) for r in rows}
     whole = list(dict.fromkeys(f"- [{t} {d or 'undated'}] {c}" for p, t, d, c in notes if (p, c) not in shown))
     title = "All other live notes (newest first):"
-    if whole and len(lines) == len(rows) and used + len(title) + 1 + sum(len(x) + 1 for x in whole) <= budget:
+    if whole and not cut and used + len(title) + 1 + sum(len(x) + 1 for x in whole) <= budget:
         lines += [title, *whole]
     return "\n".join([head, *lines, "</mememo>"])

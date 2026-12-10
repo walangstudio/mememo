@@ -187,7 +187,7 @@ def test_review_mode_only_queues_then_accept_supersedes_and_undo_restores(home):
 def test_apply_replaces_a_live_card_with_the_same_subject_and_attribute_keys():
     lane = store.lane_for(os.getcwd())
     old, _ = store.add_card(
-        lane, "zebra", "project", "The zebra service listens on port 5433", "b", keys="zebra service, port"
+        lane, "zebra", "project", "The zebra service listens on port 5433", "", keys="zebra service, port"
     )
     host, _ = store.add_card(
         lane, "zebra", "project", "The zebra service runs on acme-1", "b", keys="zebra service, host"
@@ -206,11 +206,73 @@ def test_apply_replaces_a_live_card_with_the_same_subject_and_attribute_keys():
     assert it["keys"] == "zebra service, port x"
     con = capture._db()
     con.execute("update items set keys='zebra service, port' where id=?", (it["id"],))
+    assert f"hides (same keys): {old}" in capture.listing(con) and host not in capture.listing(con)
     assert capture.apply(con, it["id"]).endswith(f"hides {old}")
     ix = index.connect()
     index.sweep(ix)
     live = {r[0] for r in ix.execute("select card_id from chunks where current=1 and superseded=0")}
     assert old not in live and host in live and len(live) == 2
+
+
+def port_item(keys="zebra service, port"):
+    fake = Fake(
+        haiku=lambda b: [
+            {
+                "n": x["n"],
+                "kind": "new_fact",
+                "claim": "The zebra service listens on port 6543",
+                "quote": "port 6543",
+                "keys": keys,
+            }
+            for x in b
+        ],
+        sonnet=lambda b: [{"n": x["n"], "op": "add", "targets": [], "keep": []} for x in b],
+    )
+    capture.run(fake)
+    (it,) = items("waiting")
+    return it
+
+
+def test_apply_keeps_a_same_slot_card_that_holds_more_than_its_claim():
+    lane = store.lane_for(os.getcwd())
+    body = "The admin port is 9000"
+    old, _ = store.add_card(
+        lane, "zebra", "project", "The zebra service listens on port 5433", body, keys="zebra service, port"
+    )
+    turn("The zebra service listens on port 6543 now")
+    it = port_item()
+    con = capture._db()
+    assert f"same keys, stays live: {old}" in capture.listing(con)
+    assert capture.apply(con, it["id"]).endswith("saved as " + items("applied")[0]["card"])
+    ix = index.connect()
+    index.sweep(ix)
+    assert not ix.execute("select 1 from chunks where superseded=1").fetchone()
+
+
+@pytest.mark.parametrize("bodies", [("The admin port is 9000",), ("", "")])
+def test_auto_leaves_same_slot_cards_kept_live_or_more_than_one_hidden_to_review(bodies):
+    capture.set_mode("auto")
+    lane = store.lane_for(os.getcwd())
+    for i, body in enumerate(bodies):
+        claim = f"The zebra service listens on port {5433 + i}"
+        store.add_card(lane, "zebra", "project", claim, body, keys="zebra service, port")
+    turn("The zebra service listens on port 6543 now")
+    assert port_item() and not items("applied")
+
+
+def test_a_newer_same_slot_card_neither_hides_nor_loses_the_captured_fact():
+    lane = store.lane_for(os.getcwd())
+    turn("The zebra service listens on port 6543 now")
+    it = port_item()
+    newer, _ = store.add_card(
+        lane, "zebra", "project", "The zebra service listens on port 7000", "", keys="zebra service, port"
+    )
+    con = capture._db()
+    assert f"same keys, stays live: {newer}" in capture.listing(con)
+    assert "saved as" in capture.apply(con, it["id"])
+    ix = index.connect()
+    index.sweep(ix)
+    assert len(ix.execute("select 1 from chunks where current=1 and superseded=0").fetchall()) == 2
 
 
 def test_model_answers_the_code_cannot_check_become_unsure():

@@ -37,26 +37,35 @@ def _older_versions(con, cid, claim):
 def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
     refs, same = store.refs(a.supersedes), []
-    if refs or (store.slot(a.keys) and not a.no_supersede):
-        try:
-            con = index.connect()
-            index.sweep(con)
-            _check_refs(con, refs)
-            if not a.no_supersede:
-                same = [x for x in index.same_slot(con, _lane(a.lane), a.type, a.keys) if x[0] not in refs]
-        except sqlite3.Error as e:  # saving the note matters more than checking the link
-            print(f"mememo: could not check older versions ({e})", file=sys.stderr)
+    check = refs or (store.slot(a.keys) and not a.no_supersede)
     try:
-        cid, path = store.add_card(
-            _lane(a.lane), a.topic, a.type, a.claim, body, ", ".join(refs + [x[0] for x in same]), a.src, keys=a.keys
-        )
+        if check:  # the slow part, before the lock: the sweep under it only reads what changed since
+            index.sweep()
+    except sqlite3.Error:
+        pass
+    try:
+        # ponytail: one lock per home with a 2 s wait; a sweep under it slower than that fails a parallel add loudly
+        with store._locked(store.adding()):  # another add must see this card before its own check
+            if check:
+                try:
+                    con = index.connect()
+                    index.sweep(con)
+                    _check_refs(con, refs)
+                    if not a.no_supersede:
+                        same = [x for x in index.same_slot(con, _lane(a.lane), a.type, a.keys) if x[0] not in refs]
+                except sqlite3.Error as e:  # saving the note matters more than checking the link
+                    print(f"mememo: could not check older versions ({e})", file=sys.stderr)
+            # Only a card with nothing beyond its claim goes unasked, and never a rule: the rest is the agent's call.
+            auto = [x for x in same if x[3] and a.type not in search._RULES]
+            old = ", ".join(refs + [x[0] for x in auto])
+            cid, path = store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, old, a.src, keys=a.keys)
     except (ValueError, TimeoutError) as e:
         sys.exit(f"mememo: {e}")
     print(f"saved {cid} -> {path}")
-    for old, date, claim in same:
-        print(f"  supersedes {old} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")
-    if same:
-        print(f"  not the same fact? undo with: supersede --undo {cid} {' '.join(x[0] for x in same)}")
+    for ref, date, claim, _ in auto:
+        print(f"  supersedes {ref} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")
+    if auto:
+        print(f"  not the same fact? undo with: supersede --undo {cid} {' '.join(x[0] for x in auto)}")
     try:
         con = index.connect()
         index.sweep(con)
@@ -64,11 +73,18 @@ def cmd_add(a):
     except sqlite3.Error as e:  # the card is on disk; the next sweep indexes it
         print(f"mememo: saved but not indexed yet ({e})", file=sys.stderr)
         return
+    kept = [(x[0], {"card_id": x[0], "date": x[1], "claim": x[2]}) for x in same if x not in auto]
+    older = kept + [o for o in older if o[0] not in {k for k, _ in kept}]
     if older:
         print(f"possible older versions, still live. If this replaces one: supersede {cid} <id or path>")
         for ref, h in older:
             scope = "" if h["card_id"] else " (replaces all prose in this file)"
             print(f"  {ref}{scope} {h['date'] or 'undated'} {h['claim'][:160]}")
+    if kept:
+        print(
+            "  same subject and attribute keys, but more than its claim: if yours replaces it, add yours again with"
+            f" its still-true facts in the body and --supersedes {cid}, <its id>"
+        )
 
 
 def _replaces(con, start, target):

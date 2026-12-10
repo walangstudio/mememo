@@ -368,9 +368,36 @@ def test_a_named_project_never_ties_with_its_sibling():
     for q in ("What ORM does Heron Analytics use?", "what orm does heron analytics use"):
         assert [h["card_id"] for h in search.search(con, q, semantic=False)] == ["m-r1"], q
     assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
-    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"]) == [
-        " heron analytics "
-    ]
+    team = search.search(con, "heron analytics team", semantic=False)
+    assert search._names(con, "the product analytics of heron analytics", ["product", "analytics", "heron"], team) == {
+        " heron analytics ": False
+    }
+
+
+def test_a_name_only_an_unrelated_note_capitalizes_does_not_hide_the_answer(home):
+    from mememo import hook
+
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card(
+        "global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow publishes its Release Notes page weekly"
+    )
+    con = swept()
+    q = "where are the mememo release notes kept?"
+    assert "CHANGELOG" in search.search(con, q, semantic=False)[0]["claim"]
+    text, n = hook._prompt({"cwd": str(home), "prompt": q})
+    assert n and "CHANGELOG" in text and "UNKNOWN" not in text
+
+
+def test_a_named_subject_close_in_meaning_answers_without_an_asked_word(monkeypatch):
+    from mememo import vectors
+
+    card("global/a.md", "m-a1", "2026-01-01", "Heron Analytics runs on Java 21")
+    card("global/a.md", "m-a2", "2026-01-02", "The Heron Analytics team chats in the Slack channel #ha-dev")
+    con = swept()
+    sha = {c: s for s, c in con.execute("select sha, card_id from chunks")}
+    q = "What programming language does Heron Analytics use?"
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha["m-a1"], 0.6), (sha["m-a2"], 0.3)])
+    assert [h["card_id"] for h in search.search(con, q)] == ["m-a1"]
 
 
 def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
@@ -398,6 +425,45 @@ def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(cap
     assert hidden == {a, b, c} and not {erp, rule, other, side} & hidden
 
 
+def test_add_lists_a_same_slot_card_with_more_than_its_claim_instead_of_hiding_it(capsys):
+    cli.main(
+        ["add", "--claim", "Zebra listens on port 5433", "--body", "The admin port is 9000", "--keys", "zebra, port"]
+    )
+    old = capsys.readouterr().out.split()[1]
+    cli.main(["add", "--claim", "Zebra listens on port 6543", "--keys", "zebra, port"])
+    out = capsys.readouterr().out
+    assert (
+        "possible older versions" in out and old in out and "still-true facts" in out and f"supersedes {old}" not in out
+    )
+    assert not swept().execute("select 1 from chunks where superseded=1").fetchone()
+
+
+def test_a_rule_and_a_fact_with_the_same_keys_never_hide_each_other(capsys):
+    def add(*args):
+        cli.main(["add", *args])
+        return capsys.readouterr().out.split()[1]
+
+    fact = add(
+        "--claim", "Heron Analytics talks to its database through ActiveRecord", "--keys", "heron analytics, orm"
+    )
+    rule = add(
+        "--claim",
+        "Always ask before changing the Heron Analytics ORM",
+        "--keys",
+        "heron analytics, orm",
+        "--type",
+        "feedback",
+    )
+    add("--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm")
+    rows = dict(swept().execute("select card_id, superseded from chunks"))
+    assert rows[fact] == 1 and rows[rule] == 0
+    assert dict(swept().execute("select card_id, type from chunks"))[rule] == "feedback"
+    store.add_card("global", "r", "feedback", "Always ask before changing the Heron ERP ORM", "", keys="heron erp, orm")
+    erp = add("--claim", "Heron ERP uses Django ORM", "--keys", "heron erp, orm", "--topic", "r")
+    rows = dict(swept().execute("select card_id, superseded from chunks"))
+    assert not any(v for k, v in rows.items() if k != fact) and erp in rows
+
+
 def test_an_index_from_before_keys_is_upgraded(home):
     con = sqlite3.connect(os.path.join(home, "index.db"))
     con.executescript(
@@ -412,6 +478,63 @@ def test_an_index_from_before_keys_is_upgraded(home):
     with open(os.path.join(store.mem_root(), "global", "a.md"), "a", encoding="utf-8") as f:
         f.write("\n## Heron ERP ships no app\nid: m-a2 | date: 2026-01-02 | keys: heron erp, mobile plan\nnoted\n")
     assert "Heron ERP" in search.search(swept(), "heron mobile plan", semantic=False)[0]["claim"]
+
+
+def test_a_prompt_on_an_index_from_before_keys_still_recalls(home):
+    from mememo import hook
+
+    card("global/a.md", "m-a1", "2026-01-01", "zebra deploy key rotates monthly")
+    con = sqlite3.connect(os.path.join(home, "index.db"))
+    con.executescript(
+        "create table chunks(id integer primary key, sha text unique, path text, lane text, type text, card_id text,"
+        " supersedes text, date text, src text, claim text, body text, current int default 1,"
+        " superseded int default 0, first_seen real, last_seen real);"
+        "create virtual table fts using fts5(claim, body, content='chunks', content_rowid='id');"
+        "insert into chunks(id, sha, path, lane, type, card_id, date, claim, body) values(1, 's', 'global/a.md',"
+        " 'global', 'project', 'm-a1', '2026-01-01', 'zebra deploy key rotates monthly', 'noted');"
+        "insert into fts(rowid, claim, body) values(1, 'zebra deploy key rotates monthly', 'noted');"
+        "pragma user_version=5;"
+    )
+    con.close()
+    text, n = hook._prompt({"cwd": str(home), "prompt": "zebra deploy key rotates"})
+    assert n == 1 and "rotates monthly" in text
+
+
+def test_an_incidental_subject_word_reorders_but_never_drops_the_newest_version():
+    card("global/a.md", "m-a1", "2025-03-01", "Pelican CRM staging database moved to port 7000")
+    card("global/b.md", "m-a2", "2026-11-01", "Pelican CRM v3.2 released")
+    card("global/c.md", "m-a3", "2026-10-01", "Pelican CRM v3.1 released")
+    hits = search.search(swept(), "What is the current Pelican CRM version on staging?", semantic=False)
+    assert [h["card_id"] for h in hits[:2]] == ["m-a1", "m-a2"]
+
+
+def test_a_long_entry_is_left_out_not_the_notes_after_it(home):
+    from mememo import hook
+
+    keys = store.clean_keys(", ".join(f"word{i}" for i in range(100)))
+    assert len(keys) <= store.KEYS_MAX and keys.endswith(f"word{keys.count(',')}")
+    store.add_card("global", "a", "project", "Zebra tuning " + "padding " * 500, "", keys="zebra, tuning")
+    store.add_card("global", "b", "project", "Zebra tuning uses the fast profile", "")
+    swept()
+    text, n = hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"})
+    assert n == 1 and "fast profile" in text and "padding" not in text
+    with open(hook._seen_file("s1")) as f:
+        assert len(f.read().split()) == 1  # the one left out may be shown later
+
+
+def test_slot_keeps_a_repeated_key_and_folds_case():
+    assert store.slot("a, a, b") == ("a", "a")
+    assert store.slot("CAFÉ GRÖSSE, Port") == store.slot("café größe, port") == ("café grösse", "port")
+
+
+def test_the_digest_lists_all_notes_only_when_no_file_was_cut():
+    card("global/a.md", "m-a1", "2026-01-01", "short older note")
+    card("global/a.md", "m-a2", "2026-01-02", "second note in a")
+    card("global/z.md", "m-a3", "2025-01-01", "L" * 300)
+    con = swept()
+    for budget in range(2000, 4000, 7):
+        text = search.digest(con, "global", budget=budget)
+        assert not ("more files" in text and "All other live notes" in text), budget
 
 
 def test_state_question_without_a_subject_uses_the_lane():
