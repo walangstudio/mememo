@@ -45,7 +45,7 @@ mememo install                                       # hooks into ~/.claude/sett
 
 `install` backs up the settings file and wires hooks to the base interpreter directly (`pythonw.exe -I -S .../hook.py`). The injected save protocol gives the agent the same fast path for CLI calls (`python.exe -I -S .../hook.py add ...`); the `mememo` launcher works for humans but can take seconds per call on Windows.
 
-After upgrading, restart running agent sessions and let a running capture finish (`capture.lock` gone). One memory home belongs to one mememo build: don't share it between builds, or between Windows and WSL.
+After upgrading, restart running agent sessions and let a running capture finish (`capture.lock` gone). One memory home belongs to one mememo build: don't share it between builds, or between Windows and WSL. Going back to an older build repeats notes already shown once.
 
 ## Search by meaning
 

@@ -1168,26 +1168,105 @@ def test_a_clear_while_a_prompt_holds_the_session_voids_what_it_writes(home, mon
     zebra_runtime()
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     path = hook._seen_file("s1")
-    delayed_prompt(monkeypatch, ask, lambda: hook._forget(path))  # no lock: it does not wait for the prompt
-    assert hook._generation(path) == 1 and "0:!" in open(path).read()  # B wrote, under the old generation
+    gens = []
+    delayed_prompt(monkeypatch, ask, lambda: gens.append(hook._forget(path)))  # no lock: it does not wait
+    assert hook._generation(path) == gens[-1] and "0:!" in open(path).read()  # B wrote, under the old generation
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
     assert hook._prompt(ask) == ("", 0)
     assert hook._prompt(ask)[1] == 0
-    delayed_prompt(monkeypatch, ask, lambda: (hook._forget(path), hook._forget(path)))  # two clears
-    assert hook._generation(path) == 3
+    delayed_prompt(monkeypatch, ask, lambda: gens.extend((hook._forget(path), hook._forget(path))))  # two clears
+    assert hook._generation(path) == gens[-1] > gens[-2] > gens[-3]
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and hook._prompt(ask) == ("", 0)
-    assert "1:" not in open(path).read()  # older generations are written over
+    assert all(m.startswith(f"{gens[-1]}:") for m in open(path).read().split())  # older generations written over
+    assert os.listdir(path + ".clears") == [str(gens[-1])]  # pruned to the newest
     hook._forget(path)
     assert "PYTHONUTF8=1" in hook._prompt(ask)[0]  # clears in a row each count
+
+
+def test_a_clear_id_is_never_used_again(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    hook._forget(path), hook._forget(path)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and hook._prompt(ask) == ("", 0)
+    newest = hook._generation(path)
+    os.remove(os.path.join(path + ".clears", str(newest)))  # by hand: what is left is no generation marks were in
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    hook._forget(path)
+    assert hook._generation(path) > newest and "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 5)  # a clock that stands still or steps back
+    assert hook._forget(path) == hook._generation(path) > newest
+
+
+def test_a_clear_that_picked_its_id_first_but_made_it_last_comes_after(home, monkeypatch):
+    from mememo import hook
+
+    path = hook._seen_file("s1")
+    os.makedirs(path + ".clears")
+    real = os.open
+
+    def late(p, *a):  # another clear makes a larger id between this one picking its id and making it
+        if p.endswith(os.sep + "100"):
+            os.close(real(os.path.join(path + ".clears", "200"), *a))
+        return real(p, *a)
+
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 100)
+    monkeypatch.setattr(os, "open", late)
+    assert hook._forget(path) == 201 and hook._generation(path) == 201
+    monkeypatch.setattr(os, "open", real)
+    os.close(real(os.path.join(path + ".clears", "202"), os.O_CREAT | os.O_WRONLY))
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 202)
+    assert hook._forget(path) == 203  # a taken id moves on
+
+
+def test_pruning_never_drops_the_newest_clear(home):
+    import threading
+
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    gens = []
+    clears = threading.Thread(target=lambda: [gens.append(hook._forget(path)) for _ in range(40)])
+    clears.start()
+    while clears.is_alive():
+        hook._prompt(ask)
+    clears.join()
+    assert None not in gens and gens == sorted(set(gens)) and hook._generation(path) == gens[-1]
+    hook._prompt(ask)
+    assert os.listdir(path + ".clears") == [str(gens[-1])]
+
+
+def test_a_generation_that_cannot_be_read_still_gives_recall_and_writes_nothing(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    assert hook._prompt(ask)[1]
+    hook._forget(path)
+    before = open(path, "rb").read()
+    real = os.listdir
+
+    def denied(d):
+        if str(d).endswith(".clears"):
+            raise PermissionError(13, "denied", d)
+        return real(d)
+
+    monkeypatch.setattr(os, "listdir", denied)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert open(path, "rb").read() == before and hook._forget(path) is None
 
 
 def test_a_clear_on_a_session_that_never_recalled_makes_one_file(home):
     from mememo import hook
 
     hook._session_start({"cwd": str(home), "session_id": "s9", "source": "clear"})
-    assert [f for f in os.listdir(os.path.dirname(hook._seen_file("s9"))) if f.startswith("s9")] == [
-        f for f in os.listdir(os.path.dirname(hook._seen_file("s9"))) if f.startswith("s9.txt.clear.")
-    ] and len(os.listdir(os.path.dirname(hook._seen_file("s9")))) == 1
+    path = hook._seen_file("s9")
+    assert os.listdir(os.path.dirname(path)) == ["s9.txt.clears"] and len(os.listdir(path + ".clears")) == 1
 
 
 def test_a_note_file_that_is_gone_gets_no_lock_file(home):
@@ -1218,6 +1297,32 @@ def test_a_bad_byte_is_written_over(home):
         f.write(b"\xff\n")
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
+
+
+def test_a_session_file_with_text_beyond_the_ansi_code_page_is_written_over_as_utf8(home):
+    from mememo import hook  # fails only where the default encoding is not UTF-8, as on Windows
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    gen = hook._forget(path)
+    with open(path, "wb") as f:
+        f.write(f"{gen}:\U0001f600\n0:old\n".encode())
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    assert f"{gen}:\U0001f600" in open(path, encoding="utf-8").read()
+
+
+def test_a_torn_last_mark_is_written_over(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"0:!abc")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    assert "abc" not in open(path, encoding="utf-8").read()
 
 
 def test_clear_forgets_what_the_session_was_shown(home):
