@@ -1299,6 +1299,19 @@ def test_a_bad_byte_is_written_over(home):
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
 
 
+def test_a_clear_whose_file_is_removed_by_hand_still_forgets_what_was_shown(home):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    hook._forget(path)
+    for name in os.listdir(path + ".clears"):
+        os.remove(os.path.join(path + ".clears", name))  # generation 0 again: its marks must be gone too
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+
+
 def test_a_session_file_with_text_beyond_the_ansi_code_page_is_written_over_as_utf8(home):
     from mememo import hook  # fails only where the default encoding is not UTF-8, as on Windows
 

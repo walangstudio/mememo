@@ -136,6 +136,9 @@ def _forget(seen_path):
                 continue
             newest = _generation(seen_path)
             if newest is None or newest <= n:
+                if os.path.exists(seen_path):  # so a clear file removed by hand revives no marks
+                    with contextlib.suppress(OSError), store._locked(seen_path, wait=0):  # busy: generations void them
+                        open(seen_path, "w").close()
                 return n
             n = newest + 1  # a clear that picked its id later made it first: this one must come after it
     except OSError as e:

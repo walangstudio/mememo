@@ -4,11 +4,11 @@
 
 Recall finds the right note more often and never shows less than 2.3.0 did.
 
-- Every note 2.3.0 would inject still arrives, laid out as before. Search adds at most two more, only in room that is left.
+- Every note 2.3.0 would inject still arrives, laid out as before, except notes that only share a name the question asks about (see below). Search adds at most two more, only in room that is left.
 - `add --keys "subject, attribute, more words"` gives a card words to be found by. Keys are searched like the claim and shown by `search`, not in the injected notes.
 - A new card whose first two keys match a live card of the same type in the same lane replaces it on its own when that card is not a rule and its body adds nothing to its claim. `add` prints what it linked and lists other matches; `--no-supersede` keeps both. Capture does the same and never hides a card newer than what was said.
 - A question that names a two-word name ("Heron Analytics") gets the notes that name it first and its sibling ("Heron ERP") last.
-- When no note matches, one line says memory has nothing, so a remembered fact is unknown.
+- When no note matches, one line says memory has nothing, so a remembered fact is unknown. With vectors on, a question naming something whose every match only shares the name gets that line (or the matching rules) instead of those notes.
 - A note shown only as its claim comes back with its body when a later question needs it. Prompts of one session take turns on what the session was shown, and a clear or compact makes everything new again, also while a prompt is running.
 - Memory files are locked by the operating system: a crashed writer no longer holds them.
 - Upgrading: restart running agent sessions and let a running capture finish. One memory home belongs to one build: two builds, or Windows and WSL, on one home are not supported. The first prompts after upgrading, or after going back to an older build, may repeat a note once.
