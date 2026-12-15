@@ -11,6 +11,7 @@ Recall finds the right note more often and never shows less than 2.3.0 did.
 - When no note matches, one line says memory has nothing, so a remembered fact is unknown. With vectors on, a question naming something whose every match only shares the name gets that line (or the matching rules) instead of those notes.
 - A note shown only as its claim comes back with its body when a later question needs it. Prompts of one session take turns on what the session was shown, and a clear or compact makes everything new again, also while a prompt is running.
 - Memory files are locked by the operating system: a crashed writer no longer holds them.
+- Capture hooks write each turn to `spool/` and never wait on `capture.db`. Before, a writer holding it for over 5 seconds (a purge, many agents at once) lost every turn in that time and held each prompt for 5 seconds.
 - Upgrading: restart running agent sessions and let a running capture finish. One memory home belongs to one build: two builds, or Windows and WSL, on one home are not supported. The first prompts after upgrading, or after going back to an older build, may repeat a note once.
 
 ## 2.3.0 - 2026-12-08

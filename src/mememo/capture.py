@@ -204,13 +204,13 @@ def _upgrade(con):
 _REMATCH = "update items set status='new', tries=0, op=null, targets='[]', keep='[]', near='[]'"
 
 
-def _db():
+def _db(timeout=5):
     os.makedirs(store.home(), exist_ok=True)
     if os.name != "nt" and not os.path.exists(
         _path("capture.db")
     ):  # your messages: the owner only (-wal and -shm follow)
         os.close(os.open(_path("capture.db"), os.O_CREAT | os.O_WRONLY, 0o600))
-    con = sqlite3.connect(_path("capture.db"), timeout=5, isolation_level=None)
+    con = sqlite3.connect(_path("capture.db"), timeout=timeout, isolation_level=None)
     con.row_factory = sqlite3.Row
     if con.execute("pragma user_version").fetchone()[0] < SCHEMA_VERSION:  # the hook path skips all of this
         con.execute("pragma journal_mode=wal")
@@ -220,7 +220,47 @@ def _db():
                 con.execute(ddl)
         _upgrade(con)
     con.execute("pragma synchronous=off")  # a lost last turn after a power cut is fine
+    _drain(con)
     return con
+
+
+def _spool(event):
+    """Hooks never wait on capture.db: each event is one file, renamed into place whole, applied by the next _db()."""
+    d = _path("spool")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    name = os.path.join(d, f"{time.time_ns():020d}-{os.getpid()}")
+    with open(os.open(name + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+        json.dump(event, f)  # the owner only, like capture.db
+    os.replace(name + ".tmp", name + ".json")
+
+
+def _drain(con):
+    """Apply spooled events oldest first, each once; a busy database leaves the rest for the next _db()."""
+    d = _path("spool")
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
+    except FileNotFoundError:
+        return
+    off = get_mode() == "off"
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if not off:
+                with open(p, encoding="utf-8") as f:
+                    event = json.load(f)
+                (_add_turn if event["kind"] == "prompt" else _add_reply)(con, event)
+        except FileNotFoundError:  # another _db() applied it
+            continue
+        except sqlite3.OperationalError as e:  # busy: an event applied after a later one of its session would be lost
+            _log(f"spool waits: {e}")
+            return
+        except (OSError, ValueError, KeyError, TypeError) as e:  # unreadable for good: kept aside, not retried forever
+            _log(f"spool {name} set aside: {type(e).__name__}: {e}")
+            with contextlib.suppress(OSError):
+                os.replace(p, p + ".bad")
+            continue
+        with contextlib.suppress(OSError):
+            os.remove(p)
 
 
 def plain(s):
@@ -260,32 +300,64 @@ def record_prompt(data):
     long = (
         len(text) > MAX_PLAIN or sum(1 for x in typed.splitlines() if x.strip()) > MAX_LINES or bool(_URL.search(typed))
     )
-    con = _db()
-    con.execute(
-        "insert into turns(session, lane, ts, user, status, suspect) values(?,?,?,?,?,?)",
-        (
-            data.get("session_id") or "",
-            store.lane_for(data.get("cwd")),
-            time.time(),
-            text,
-            "new" if text else "skip",
-            long,
-        ),
+    session, ts = data.get("session_id") or "", time.time()
+    _spool(
+        {
+            "kind": "prompt",
+            "session": session,
+            "lane": store.lane_for(data.get("cwd")),
+            "ts": ts,
+            "user": text,
+            "status": "new" if text else "skip",
+            "suspect": long,
+        }
     )
-    con.close()
+    with contextlib.suppress(sqlite3.OperationalError):  # busy: the turn waits in the spool, the prompt does not
+        _db(timeout=0).close()
+
+
+def _add_turn(con, e):
+    con.execute(  # applied twice when two _db() race: the same session and time is the same turn
+        "insert into turns(session, lane, ts, user, status, suspect) select ?,?,?,?,?,?"
+        " where not exists (select 1 from turns where session=? and ts=?)",
+        (e["session"], e["lane"], e["ts"], e["user"], e["status"], e["suspect"], e["session"], e["ts"]),
+    )
 
 
 def on_stop(data):
     if os.environ.get(GUARD) or get_mode() == "off":
         return
-    con = _db()
+    reply = store.redact(plain(data.get("last_assistant_message") or ""))[-3000:]
     # the Stop hook is async: a prompt that arrived after it started belongs to the next Stop (hook.py passes the start)
+    _spool(
+        {
+            "kind": "stop",
+            "session": data.get("session_id") or "",
+            "started": data.get("hook_started") or time.time(),
+            "reply": reply,
+        }
+    )
+    try:
+        con = _db()
+        try:
+            purge_daily(con)
+            go = _due(con)
+        finally:
+            con.close()
+    except sqlite3.OperationalError as e:  # busy: the reply waits in the spool, the next Stop or run applies it
+        _log(f"stop waits: {e}")
+        return
+    if go:
+        spawn()
+
+
+def _add_reply(con, e):
     row = con.execute(
         "select id, status, reply from turns where session=? and ts<=? order by id desc limit 1",
-        (data.get("session_id") or "", data.get("hook_started") or time.time()),
+        (e["session"], e["started"]),
     ).fetchone()
-    if row:
-        reply = store.redact(plain(data.get("last_assistant_message") or ""))[-3000:]
+    if row:  # applied twice, it changes nothing: the reply is the same
+        reply = e["reply"]
         status, finished = row["status"], bool(DONE.search(reply))
         # a skipped message with finished work in the reply stays, so only state_change can come from it
         if status == "skip" and finished:
@@ -297,11 +369,6 @@ def on_stop(data):
             " where id=?",
             (reply, "new" if reopen else status, int(reopen), int(reopen), row["id"]),
         )
-    purge_daily(con)
-    go = _due(con)
-    con.close()
-    if go:
-        spawn()
 
 
 def purge(con, everything=False):
@@ -316,6 +383,11 @@ def purge(con, everything=False):
         "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
     ).rowcount
     n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
+    with contextlib.suppress(OSError):  # a hook that died mid-write, or an event set aside: the same 7 days
+        for name in os.listdir(_path("spool")):
+            p = os.path.join(_path("spool"), name)
+            if not name.endswith(".json") and os.path.getmtime(p) < cut:
+                os.remove(p)
     _set_meta(con, purged_at=time.time())
     if n:
         _set_meta(con, compact=1)

@@ -1417,3 +1417,87 @@ def test_an_older_queue_is_cleaned_and_its_replacements_are_matched_again(home):
     index.sweep(ix)
     (body,) = ix.execute("select group_concat(body) from chunks where card_id=?", (items("applied")[0]["card"],))
     assert "Keep the firewall closed." in body[0]
+
+
+def held_db(seconds):
+    """Another process holds capture.db, as a VACUUM or a long run does."""
+    import sqlite3
+
+    capture._db().close()
+    ready = threading.Event()
+
+    def hold():
+        con = sqlite3.connect(capture._path("capture.db"), isolation_level=None)
+        con.execute("begin exclusive")
+        ready.set()
+        capture.time.sleep(seconds)
+        con.execute("commit")
+        con.close()
+
+    t = threading.Thread(target=hold)
+    t.start()
+    assert ready.wait(5)
+    return t
+
+
+def test_a_held_database_loses_no_turn_and_keeps_the_prompt_fast(monkeypatch):
+    monkeypatch.setattr(capture.sqlite3, "connect", lambda *a, timeout=5, **k: REAL_CONNECT(*a, timeout=0, **k))
+    t = held_db(1.5)
+    started = capture.time.perf_counter()
+    for i in range(20):
+        turn(f"remember swarm fact {i} uses port {9000 + i}", reply=f"Done. Committed fix {i}.", sid=f"s{i}")
+    assert capture.time.perf_counter() - started < 1.5  # nothing waited on the lock
+    assert len([n for n in os.listdir(capture._path("spool")) if n.endswith(".json")]) == 40
+    t.join()
+    rows = capture._db().execute("select session, user, reply from turns order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        (f"s{i}", f"remember swarm fact {i} uses port {9000 + i}", f"Done. Committed fix {i}.") for i in range(20)
+    ]
+    assert os.listdir(capture._path("spool")) == []
+
+
+REAL_CONNECT = capture.sqlite3.connect
+
+
+def test_an_event_applied_twice_is_one_turn_with_one_reply():
+    capture._spool(
+        {
+            "kind": "prompt",
+            "session": "d",
+            "lane": "global",
+            "ts": 5.0,
+            "user": "zebra uses port 9",
+            "status": "new",
+            "suspect": False,
+        }
+    )
+    capture._spool({"kind": "stop", "session": "d", "started": 6.0, "reply": "Done. Pushed zebra."})
+    events = [
+        json.load(open(os.path.join(capture._path("spool"), n))) for n in sorted(os.listdir(capture._path("spool")))
+    ]
+    con = capture._db()
+    for e in events:  # a second _db() that read the files before the first removed them
+        (capture._add_turn if e["kind"] == "prompt" else capture._add_reply)(con, e)
+    rows = con.execute("select user, reply, status from turns").fetchall()
+    assert [tuple(r) for r in rows] == [("zebra uses port 9", "Done. Pushed zebra.", "new")]
+
+
+def test_a_broken_spool_file_is_set_aside_and_the_rest_applied():
+    turn("first zebra fact on port 1", reply=None)
+    with open(os.path.join(capture._path("spool"), "00000000000000000001-1.json"), "w") as f:
+        f.write("{not json")
+    turn("second zebra fact on port 2", reply=None)
+    users = [r[0] for r in capture._db().execute("select user from turns order by id")]
+    assert users == ["first zebra fact on port 1", "second zebra fact on port 2"]
+    assert os.listdir(capture._path("spool")) == ["00000000000000000001-1.json.bad"]
+
+
+def test_turning_capture_off_drops_what_waits_in_the_spool(monkeypatch):
+    monkeypatch.setattr(capture.sqlite3, "connect", lambda *a, timeout=5, **k: REAL_CONNECT(*a, timeout=0, **k))
+    t = held_db(0.5)
+    turn("zebra secret plan on port 3", reply=None)
+    t.join()
+    monkeypatch.setattr(capture.sqlite3, "connect", REAL_CONNECT)
+    cli.main(["capture", "off"])
+    assert os.listdir(capture._path("spool")) == []
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
