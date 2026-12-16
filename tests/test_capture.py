@@ -1602,18 +1602,18 @@ def test_a_spool_file_that_cannot_be_opened_yet_holds_back_the_ones_after_it(mon
 
 def test_a_prompt_drains_a_bounded_backlog():
     for i in range(60):
-        capture._spool(prompt_event(float(i), f"zebra fact {i}", session=f"b{i}"))
+        capture._spool(prompt_event(T0 + i, f"zebra fact {i}", session=f"b{i}"))
     capture.record_prompt({"session_id": "x", "cwd": os.getcwd(), "prompt": "one more zebra fact on port 5"})
     assert capture._db(timeout=0, limit=0).execute("select count(*) from turns").fetchone()[0] == 50
     assert capture._db().execute("select count(*) from turns").fetchone()[0] == 61
 
 
 def test_old_spool_files_go_after_seven_days():
-    capture._spool(prompt_event(1.0, "zebra secret from long ago"))
+    capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra secret from long ago"))
     p = os.path.join(capture._path("spool"), spooled()[0]["src"])
     old = capture.time.time() - 8 * 86400
     os.utime(p, (old, old))
-    capture.purge(capture._db(limit=0))  # the purge applies it first, then blanks it with the rest
+    capture.purge(capture._db(limit=0))  # the purge's drain stores it as a blank turn and removes the file
     assert os.listdir(capture._path("spool")) == []
     assert b"zebra secret from long ago" not in raw_bytes()
 
@@ -1729,7 +1729,7 @@ def test_an_old_file_that_fails_to_open_once_is_retried_not_set_aside(monkeypatc
 
 def test_capture_off_while_a_drain_reads_an_event_keeps_it_out(monkeypatch):
     capture._db().close()
-    capture._spool(prompt_event(10.0, "zebra private prompt"))
+    capture._spool(prompt_event(T0 + 10, "zebra private prompt"))
     real = json.load
 
     def slow(f):  # capture is turned off while this drain holds the event
@@ -1772,7 +1772,7 @@ def test_a_prompt_with_a_backlog_in_a_long_session_stays_fast():
     con.execute("begin")
     for i in range(2000):
         capture._add_turn(con, {**prompt_event(T0 + float(2 * i), f"zebra fact {i}"), "src": f"p{i:05d}"})
-        capture._add_reply(con, stop_event(float(2 * i + 1), f"answer {i}", f"s{i:05d}"))
+        capture._add_reply(con, stop_event(T0 + 2 * i + 1, f"answer {i}", f"s{i:05d}"))
     capture._attach(con, "d")
     con.execute("commit")
     for i in range(25):
@@ -1785,7 +1785,7 @@ def test_a_prompt_with_a_backlog_in_a_long_session_stays_fast():
 
 
 def test_a_run_waits_while_an_older_event_cannot_be_applied(monkeypatch):
-    capture._spool(prompt_event(10.0, "first zebra prompt"))
+    capture._spool(prompt_event(T0 + 10, "first zebra prompt"))
     name = spooled()[0]["src"]
     real = open
     monkeypatch.setattr(
@@ -1858,7 +1858,7 @@ def test_a_failed_batch_keeps_its_files_for_the_next_drain(monkeypatch):
 
 def test_capture_on_again_drops_what_a_hook_spooled_while_it_was_turning_off():
     cli.main(["capture", "off"])
-    capture._spool(prompt_event(10.0, "zebra private prompt"))  # a hook that read the mode just before off
+    capture._spool(prompt_event(T0 + 10, "zebra private prompt"))  # a hook that read the mode just before off
     cli.main(["capture", "on"])
     assert capture._db().execute("select count(*) from turns where status!='gone'").fetchone()[0] == 0
 
@@ -1963,7 +1963,7 @@ def test_a_hook_that_saw_capture_on_before_an_off_and_on_adds_nothing():
     made = capture.time.time_ns()  # the hook read the mode here, then paused
     cli.main(["capture", "off"])
     cli.main(["capture", "on"])
-    capture._spool(prompt_event(10.0, "zebra private prompt"), made)
+    capture._spool(prompt_event(T0 + 10, "zebra private prompt"), made)
     assert capture._db().execute("select count(*) from turns where status!='gone'").fetchone()[0] == 0
     assert os.listdir(capture._path("spool")) == []
     turn("zebra listens on port 5433", reply=None)  # made after: kept
@@ -2535,6 +2535,17 @@ def test_a_purge_that_cannot_list_the_spool_once_deletes_no_pending_file(monkeyp
     assert len(os.listdir(d)) == 1
 
 
+def test_a_run_does_not_wait_for_an_old_file_windows_will_not_remove(monkeypatch):
+    with open(capture._path("capture.mode"), "w") as f:
+        f.write("review 1")  # on for weeks: the file is no leftover of an earlier generation
+    made = capture.time.time_ns() - 8 * 86400 * 10**9
+    capture._spool({"kind": "stop", "session": "d", "started": made / 1e9, "reply": "zebra old reply"}, made)
+    monkeypatch.setattr(capture, "_remove", lambda p: None)  # Windows refused both remove and emptying
+    capture._db().close()
+    assert len(os.listdir(capture._path("spool"))) == 1
+    assert capture.run(runner=Fake()) != "spool"
+
+
 def test_a_drain_stores_no_text_from_past_the_seven_days_however_late_it_comes():
     now = capture.time.time()
     capture._spool(prompt_event(now - 8 * 86400, "zebra old secret prompt"))
@@ -2566,7 +2577,7 @@ def test_capture_off_empties_the_spool_even_when_listing_it_fails_once(monkeypat
 
 def test_no_other_drain_applies_events_while_a_purge_decides_what_is_pending(monkeypatch):
     now = capture.time.time()
-    capture._spool({"kind": "stop", "session": "d", "started": now - 8 * 86400, "reply": "zebra private reply"})
+    capture._spool({"kind": "stop", "session": "d", "started": now - 60, "reply": "zebra private reply"})
     d = capture._path("spool")
     os.utime(os.path.join(d, os.listdir(d)[0]), (1, 1))
     con = capture._db(limit=0)

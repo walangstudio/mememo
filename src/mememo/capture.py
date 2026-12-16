@@ -347,7 +347,9 @@ def _drain(con, limit=None):
         if mode in MODES and mode != "off":  # read under the write lock: capture off, which purges after it, sticks
             touched = set()
             since = int(since) if since.isascii() and since.isdigit() else 0
-            old = time.time() - 7 * 86400  # past the 7 days no text is written, however late or often it comes
+            # past the 7 days no text is written, however late or often it comes. ponytail: wall clock, so one set over
+            # 7 days ahead drops that drain's replies and blanks its prompts; a monotonic source if that ever matters
+            old = time.time() - 7 * 86400
             for name, e in list(events):
                 if e["kind"] == "stop" and e["started"] < old:
                     continue  # it would only be purged
@@ -416,7 +418,8 @@ def _event(e):
 def _waiting(con, since_ns):
     """An event made before since_ns is not in capture.db yet, so its turn's reply may still move: a published file
     not applied (one applied but not removable is in), or one a live hook is still writing."""
-    on = f"{_on_since():020d}"  # made before capture was last turned on: dropped, never applied
+    # made before capture was last turned on, or past the 7 days: dropped or stored blank, never waited for
+    on = f"{max(_on_since(), time.time_ns() - 7 * 86400 * 10**9):020d}"
     try:
         names = [n for n in os.listdir(_path("spool")) if on <= n < f"{since_ns:020d}"]
     except OSError:
