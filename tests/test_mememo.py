@@ -1335,7 +1335,7 @@ def test_a_torn_last_mark_is_written_over(home):
         f.write(b"0:!abc")
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
-    assert "abc" not in open(path, encoding="utf-8").read()
+    assert not any(m.endswith(":!abc") for m in open(path, encoding="utf-8").read().split())  # a hash may hold "abc"
 
 
 def test_clear_forgets_what_the_session_was_shown(home):
