@@ -1751,3 +1751,127 @@ def test_a_run_waits_while_an_older_event_cannot_be_applied(monkeypatch):
         ),
     )
     assert capture.run(runner=Fake()) == "spool"
+
+
+def test_half_an_emoji_neither_stops_capture_nor_is_lost():
+    turn("zebra listens on port 5433", reply="Done. Noted \ud83d")
+    with open(os.path.join(spool_dir(), "00000000000000000003-1.json"), "w", encoding="utf-8") as f:
+        f.write('{"kind": "stop", "session": "z", "started": 2.0, "reply": "bad \\ud83d"}')  # from an older build
+    turn("heron listens on port 9000", reply=None)
+    rows = capture._db().execute("select user, reply from turns order by ts").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("zebra listens on port 5433", "Done. Noted ?"),
+        ("heron listens on port 9000", None),
+    ]
+    assert os.listdir(capture._path("spool")) == ["00000000000000000003-1.json.bad"]
+
+
+def test_an_event_the_database_refuses_is_set_aside_and_the_rest_stored(monkeypatch):
+    capture._db().close()
+    capture._spool(prompt_event(10.0, "zebra refused prompt"))
+    capture._spool(prompt_event(20.0, "heron stored prompt"))
+    real = capture._add_turn
+
+    def refuse(con, e):
+        if "refused" in e["user"]:
+            raise capture.sqlite3.IntegrityError("refused")
+        return real(con, e)
+
+    monkeypatch.setattr(capture, "_add_turn", refuse)
+    assert [r[0] for r in capture._db().execute("select user from turns")] == ["heron stored prompt"]
+    assert [n.endswith(".json.bad") for n in os.listdir(capture._path("spool"))] == [True]
+
+
+def test_purging_a_skipped_turn_takes_its_reply_with_it(monkeypatch):
+    con, now = capture._db(), capture.time.time()
+    t = now - 2 * 86400
+    apply_all(con, [{**prompt_event(t, "remember zebra uses port 9"), "src": "a"}, stop_event(t + 1, "Noted.", "b")])
+    apply_all(
+        con, [{**prompt_event(t + 10, ""), "status": "skip", "src": "c"}, stop_event(t + 11, "Looked, nothing.", "d")]
+    )
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 10, "zebra again"), "src": "e"}])
+    assert rows == [("remember zebra uses port 9", "Noted."), ("zebra again", None)]
+
+
+def test_a_failed_batch_keeps_its_files_for_the_next_drain(monkeypatch):
+    capture._db().close()
+    capture._spool(prompt_event(10.0, "zebra listens on port 5433"))
+    capture._spool({"kind": "stop", "session": "d", "started": 11.0, "reply": "Done."})
+    real = capture._attach
+    monkeypatch.setattr(capture, "_attach", lambda *a: (_ for _ in ()).throw(RuntimeError("crash")))
+    with pytest.raises(RuntimeError):
+        capture._db()
+    assert len(os.listdir(capture._path("spool"))) == 2
+    monkeypatch.setattr(capture, "_attach", real)
+    assert [tuple(r) for r in capture._db().execute("select user, reply from turns")] == [
+        ("zebra listens on port 5433", "Done.")
+    ]
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_capture_on_again_drops_what_a_hook_spooled_while_it_was_turning_off():
+    cli.main(["capture", "off"])
+    capture._spool(prompt_event(10.0, "zebra private prompt"))  # a hook that read the mode just before off
+    cli.main(["capture", "on"])
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_no_hook_waits_on_a_held_database():
+    t = held_db(3)
+    started = capture.time.perf_counter()
+    turn("zebra listens on port 5433", reply="Done. Noted.")
+    assert capture.time.perf_counter() - started < 1
+    t.join()
+    assert [tuple(r) for r in capture._db().execute("select user, reply from turns")] == [
+        ("zebra listens on port 5433", "Done. Noted.")
+    ]
+
+
+@pytest.mark.parametrize(
+    "text", ['{"kind": []}', '{"kind": "stop", "session": "d", "started": 1' + "0" * 400 + ', "reply": "x"}']
+)
+def test_an_event_sqlite_cannot_take_is_set_aside(text):
+    with open(os.path.join(spool_dir(), "00000000000000000001-1.json"), "w") as f:
+        f.write(text)
+    turn("zebra listens on port 5433", reply=None)
+    assert [r[0] for r in capture._db().execute("select user from turns")] == ["zebra listens on port 5433"]
+    assert os.listdir(capture._path("spool")) == ["00000000000000000001-1.json.bad"]
+
+
+def test_a_run_waits_for_a_prompt_a_hook_is_still_writing_but_not_for_a_dead_one():
+    capture._db().close()
+    p = os.path.join(spool_dir(), "00000000000000000001-1.tmp")
+    open(p, "w").close()
+    assert capture.run(runner=Fake()) == "spool"
+    old = capture.time.time() - 120
+    os.utime(p, (old, old))
+    assert capture.run(runner=Fake()) != "spool"
+
+
+def test_a_run_does_not_wait_for_a_file_already_applied_that_cannot_be_removed(monkeypatch):
+    capture._db().close()
+    monkeypatch.setattr(capture, "_remove", lambda p: None)  # Windows refused both remove and emptying
+    turn("zebra listens on port 5433", reply="Done.")
+    assert len(os.listdir(capture._path("spool"))) == 2
+    assert capture.run(runner=Fake()) != "spool"
+
+
+def test_a_migration_that_meets_a_busy_database_is_tried_again():
+    import sqlite3
+
+    con = capture._db()
+    con.executescript(
+        "drop index turns_src; drop index turns_session; alter table turns drop column src;"
+        " alter table turns drop column reply_src; drop table stops; pragma user_version=7;"
+    )
+    con.close()
+    other = sqlite3.connect(capture._path("capture.db"), isolation_level=None)
+    other.execute("begin exclusive")
+    with pytest.raises(sqlite3.OperationalError):
+        capture._db(timeout=0)
+    other.execute("rollback")
+    other.close()
+    con = capture._db()
+    assert con.execute("pragma user_version").fetchone()[0] == capture.SCHEMA_VERSION
+    assert "src" in [r[1] for r in con.execute("pragma table_info(turns)")]

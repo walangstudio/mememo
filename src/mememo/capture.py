@@ -224,8 +224,11 @@ def _db(timeout=5, limit=None):
         con.execute("pragma journal_mode=wal")
         con.executescript(SCHEMA)
         for ddl in MIGRATE:  # an older capture.db lacks these columns
-            with contextlib.suppress(sqlite3.OperationalError):
+            try:
                 con.execute(ddl)
+            except sqlite3.OperationalError as e:  # done before; anything else (busy) must not mark it done
+                if "duplicate column" not in str(e):
+                    raise
         _upgrade(con)
     con.execute("pragma synchronous=off")  # a lost last turn after a power cut is fine
     try:  # one drain at a time: a second one replaying an event between two later ones would undo them
@@ -282,16 +285,25 @@ def _drain(con, limit=None):
         return
     try:
         if get_mode() != "off":  # read under the write lock: capture off, which purges after it, cannot be undone
-            touched = {
-                e["session"]
-                for name, e in events
-                if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, {**e, "src": name})
-            }
+            touched = set()
+            for name, e in list(events):
+                con.execute("savepoint one")
+                try:
+                    if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, {**e, "src": name}):
+                        touched.add(e["session"])
+                except sqlite3.OperationalError:
+                    raise
+                except Exception as err:  # this event alone cannot be stored: it must not stop the rest
+                    con.execute("rollback to one")
+                    events.remove((name, e))
+                    _set_aside(os.path.join(d, name), err)
+                con.execute("release one")
             for session in touched:  # once per session, not per event
                 _attach(con, session)
         con.execute("commit")
     except BaseException:
-        con.execute("rollback")
+        with contextlib.suppress(sqlite3.OperationalError):  # SQLite may have rolled back itself: keep the real error
+            con.execute("rollback")
         raise
     for name, _ in events:
         _remove(os.path.join(d, name))
@@ -304,16 +316,40 @@ _FIELDS = {
 
 
 def _event(e):
-    fields = _FIELDS.get(e.get("kind")) if isinstance(e, dict) else None
+    """The event if SQLite can store it, else ValueError, so its file is set aside and the drain goes on."""
+    kind = e.get("kind") if isinstance(e, dict) else None
+    fields = _FIELDS.get(kind) if isinstance(kind, str) else None
     if not fields or any(not isinstance(e.get(k), t) for k, t in fields.items()):
         raise ValueError("not a spooled event")
+    try:
+        for k, t in fields.items():
+            if t is str:
+                e[k].encode("utf-8")  # a lone surrogate
+            elif t != (bool, int):
+                e[k] = float(e[k])  # an integer too large for SQLite
+    except (UnicodeError, OverflowError) as err:
+        raise ValueError(f"not storable: {err}") from None
     return e
 
 
-def _waiting(since_ns):
-    """A spooled event made before since_ns is still not in capture.db: its turn's reply may still move."""
-    with contextlib.suppress(OSError):
-        return any(n.endswith(".json") and n < f"{since_ns:020d}" for n in os.listdir(_path("spool")))
+def _waiting(con, since_ns):
+    """An event made before since_ns is not in capture.db yet, so its turn's reply may still move: a published file
+    not applied (one applied but not removable is in), or one a live hook is still writing."""
+    try:
+        names = [n for n in os.listdir(_path("spool")) if n < f"{since_ns:020d}"]
+    except OSError:
+        return False
+    for n in names:
+        if (
+            n.endswith(".json")
+            and not con.execute(
+                "select 1 from turns where src=? union all select 1 from stops where src=?", (n, n)
+            ).fetchone()
+        ):
+            return True
+        with contextlib.suppress(OSError):  # a hook that died mid-write leaves one for good: only a minute counts
+            if n.endswith(".tmp") and time.time() - os.path.getmtime(os.path.join(_path("spool"), n)) < 60:
+                return True
     return False
 
 
@@ -345,8 +381,8 @@ def _remove(p):
             pass
 
 
-def plain(s):
-    return _CTRL.sub(" ", str(s))
+def plain(s):  # half an emoji (a lone surrogate) becomes "?": SQLite cannot store it
+    return _CTRL.sub(" ", str(s)).encode("utf-8", "replace").decode("utf-8")
 
 
 def norm(s):
@@ -419,7 +455,7 @@ def on_stop(data):
         }
     )
     try:
-        con = _db()
+        con = _db(timeout=0)  # busy: the reply waits in the spool; this hook never waits on capture.db
         try:
             purge_daily(con)
             go = _due(con)
@@ -439,21 +475,40 @@ def _add_reply(con, e):
     ).rowcount
 
 
-def _attach(con, session):
-    """Each reply goes to the newest prompt made before its stop began, and a turn keeps the reply of its latest stop,
-    whatever order they arrived in: worked out again whole, so a prompt that arrives late takes back its reply from
-    the turn before it. Ties go by the event's own id, never by arrival. Same events, same result."""
+def _targets(con, session):
+    """(the session's turns, [(stop, id of the turn it belongs to)] oldest stop first). A stop before every prompt
+    belongs to none yet: it waits for its prompt."""
     import bisect
 
     turns = con.execute(
         "select id, ts, user, status, reply, reply_src from turns where session=? order by ts, coalesce(src, ''), id",
         (session,),
     ).fetchall()
-    times, best = [t["ts"] for t in turns], {}
+    times, targets = [t["ts"] for t in turns], []
     for stop in con.execute("select src, started, reply from stops where session=? order by started, src", (session,)):
         i = bisect.bisect_right(times, stop["started"])
-        if i:  # none yet: it waits for its prompt
-            best[turns[i - 1]["id"]] = stop  # the latest stop of a turn wins
+        if i:
+            targets.append((stop, turns[i - 1]["id"]))
+    return turns, targets
+
+
+def _drop_turns(con, where, args):
+    """Delete turns, and the stops that belong to them: a stop left behind would go to the turn before."""
+    gone = {}
+    for r in con.execute(f"select id, session from turns where {where}", args):
+        gone.setdefault(r["session"], set()).add(r["id"])
+    for session, ids in gone.items():
+        _, targets = _targets(con, session)
+        con.executemany("delete from stops where src=?", [(stop["src"],) for stop, turn in targets if turn in ids])
+    return con.execute(f"delete from turns where {where}", args).rowcount
+
+
+def _attach(con, session):
+    """Each reply goes to the newest prompt made before its stop began, and a turn keeps the reply of its latest stop,
+    whatever order they arrived in: worked out again whole, so a prompt that arrives late takes back its reply from
+    the turn before it. Ties go by the event's own id, never by arrival. Same events, same result."""
+    turns, targets = _targets(con, session)
+    best = {turn: stop for stop, turn in targets}  # the latest stop of a turn wins
     for t in turns:
         stop = best.get(t["id"])
         if stop is None:
@@ -487,11 +542,11 @@ def purge(con, everything=False):
     con.execute("pragma secure_delete=on")
     cut = time.time() + 1 if everything else time.time() - 7 * 86400
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
-    n = con.execute(f"delete from turns where ts<? and {needed}", (cut,)).rowcount
+    n = _drop_turns(con, f"ts<? and {needed}", (cut,))
     n += con.execute(
         "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
     ).rowcount
-    n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
+    n += _drop_turns(con, "status='skip' and ts<?", (time.time() - 86400,))
     n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
         "delete from stops where started<? and src not in (select reply_src from turns where reply_src is not null)",
         (cut,),
@@ -1078,7 +1133,7 @@ def run(runner=None, force=False):
         if not force and time.time() < float(_meta(con, "retry_at") or 0):
             con.close()
             return "waiting"
-        if _waiting(start):  # analysed now, a turn could keep a reply its late prompt takes back
+        if _waiting(con, start):  # analysed now, a turn could keep a reply its late prompt takes back
             con.close()
             return "spool"
 
@@ -1342,6 +1397,10 @@ def _ids(con, arg):
 
 def cmd_capture(a):
     if a.action in ("on", "auto", "off"):
+        if a.action != "off" and get_mode() == "off":  # a hook racing the last capture off may have left one
+            with contextlib.suppress(OSError):
+                for name in os.listdir(_path("spool")):
+                    _remove(os.path.join(_path("spool"), name))
         set_mode("review" if a.action == "on" else a.action)
         if a.action == "off":
             purge(_db(), everything=True)
