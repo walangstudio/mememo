@@ -1448,7 +1448,6 @@ def held_db(seconds):
 
 
 def test_a_held_database_loses_no_turn_and_keeps_the_prompt_fast(monkeypatch):
-    monkeypatch.setattr(capture.sqlite3, "connect", lambda *a, timeout=5, **k: REAL_CONNECT(*a, timeout=0, **k))
     t = held_db(1.5)
     started = capture.time.perf_counter()
     for i in range(20):
@@ -2495,6 +2494,23 @@ def test_a_bad_file_given_up_on_is_not_logged_again_by_every_drain():
     capture._drain(con)
     capture._drain(con)
     assert not os.path.exists(capture._path("hook.log")) or "set aside" not in open(capture._path("hook.log")).read()
+
+
+def test_an_applied_reply_file_windows_would_not_remove_goes_with_its_stop_after_seven_days():
+    now = capture.time.time()
+    capture._spool({**prompt_event(now - 8 * 86400, "zebra old prompt")})
+    capture._spool({"kind": "stop", "session": "d", "started": now - 8 * 86400 + 5, "reply": "zebra private reply"})
+    d = capture._path("spool")
+    texts = {n: open(os.path.join(d, n), encoding="utf-8").read() for n in os.listdir(d)}
+    con = capture._db()
+    for n, text in texts.items():  # applied, but the files outlived their removal
+        with open(os.path.join(d, n), "w", encoding="utf-8") as f:
+            f.write(text)
+        os.utime(os.path.join(d, n), (1, 1))
+    with capture.store._locked(d, wait=1):  # no drain here: the purge alone decides
+        capture.purge(con)
+    assert con.execute("select count(*) from stops").fetchone()[0] == 0
+    assert os.listdir(d) == []
 
 
 def test_the_reply_before_a_turn_is_not_sent_once_it_is_past_seven_days():

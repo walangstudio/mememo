@@ -676,6 +676,10 @@ def purge(con, everything=False, limit=None):
     if not everything:  # every event applied first: an old prompt keeps its place as a blank turn, not as a file
         with contextlib.suppress(OSError, TimeoutError), store._locked(_path("spool"), wait=0):
             _drain(con, limit)  # a hook's share: what is left stays pending, kept below
+    try:  # read before the stops go: an applied file outlives its stop row, and must not pass for pending then
+        pending = {n for n in os.listdir(_path("spool")) if n.endswith(".json") and not _applied(con, n)}
+    except OSError:
+        pending = set()
     con.execute("begin immediate")  # a turn and its stops go together
     try:
         if everything:  # capture off: every message goes now
@@ -702,7 +706,7 @@ def purge(con, everything=False, limit=None):
     fails = _fails(con)
     with contextlib.suppress(OSError):  # past 7 days a file goes; one not applied yet goes once it is, as a blank turn
         for name in os.listdir(_path("spool")):
-            if not everything and name.endswith(".json") and fails.get(name) != 0 and not _applied(con, name):
+            if not everything and name in pending and fails.get(name) != 0:
                 continue  # not applied yet (busy, or a file still opening): it goes once it is
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
