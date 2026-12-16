@@ -198,8 +198,16 @@ def set_mode(mode):
             os.remove(_path("capture.mode"))
         return
     since = _on_since() if get_mode() != "off" else time.time_ns()
-    with open(_path("capture.mode"), "w", encoding="utf-8") as f:
+    tmp = _path(f"capture.mode.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"{mode} {since}")
+    for i in range(50):  # whole or not at all: a drain reading a half-written file would take it for off
+        try:
+            os.replace(tmp, _path("capture.mode"))
+            return
+        except PermissionError:  # Windows: a hook is reading it this instant
+            time.sleep(0.02)
+    os.replace(tmp, _path("capture.mode"))
 
 
 _KEY_TAIL = re.compile(r"\[REDACTED\](?:(?!\[REDACTED\])[\s\S]){0,9000}?-----END [A-Z ]{0,30}PRIVATE KEY-----")
@@ -624,7 +632,8 @@ def purge(con, everything=False):
             " (select reply_src from turns where reply_src is not null)",
             (cut,),
         ).rowcount
-        n += _drop_gone(con, cut)
+        # a blanked turn outlives any stop of its own: a stop that is late still finds it, not the turn before
+        n += _drop_gone(con, time.time() - 30 * 86400)
         con.execute("commit")
     except BaseException:
         with contextlib.suppress(sqlite3.OperationalError):
