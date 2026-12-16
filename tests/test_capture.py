@@ -2567,14 +2567,17 @@ def test_a_file_published_while_a_purge_runs_waits_for_the_next(monkeypatch):
         if not late:
             late.append(None)
             capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra late prompt"))
-            os.utime(os.path.join(d, real(d)[0]), (1, 1))
+            os.utime(os.path.join(d, real(d)[0]), (1, 1))  # rare: only a hook stalled 7 days before os.replace
         return names
 
     with capture.store._locked(d, wait=1):
         monkeypatch.setattr(capture.os, "listdir", publish_late)
         capture.purge(con)
         monkeypatch.setattr(capture.os, "listdir", real)
-    assert len(os.listdir(d)) == 1
+    assert [spooled()[0]["user"]] == ["zebra late prompt"]
+    con = capture._db()  # the next drain keeps its place, not its text
+    assert [tuple(r) for r in con.execute("select user, status from turns")] == [("", "gone")]
+    assert os.listdir(d) == []
 
 
 def test_capture_off_empties_the_spool_even_when_listing_it_fails_once(monkeypatch):

@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.4.0 - 2026-12-10
+## 2.4.0 - 2026-12-16
 
 Recall finds the right note more often and never shows less than 2.3.0 did.
 
