@@ -341,17 +341,11 @@ def test_a_stop_hook_that_cannot_sweep_still_records_the_reply(tmp_path, monkeyp
     assert "ERROR sweep database is locked" in hook_log()
 
 
-def test_a_lock_taken_over_as_stale_does_not_fail_the_write_that_was_done(monkeypatch):
-    real = os.remove
-
-    def taken(path):
-        real(path)
-        if str(path).endswith(".lock"):  # as if another writer had removed it first
-            raise FileNotFoundError(path)
-
-    monkeypatch.setattr(os, "remove", taken)
+def test_a_lock_file_stays_and_never_blocks_the_next_write():
     cid, path = store.add_card("global", "ci", "feedback", RULE, "the user said so")
+    with open(path + ".lock", "wb") as f:
+        f.write(b"999999 a token an older build left")
     other, _ = store.add_card("global", "ci", "feedback", "Run the formatter before every commit", "")
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    assert cid in text and other in text and not os.path.exists(path + ".lock")
+    assert cid in text and other in text and os.path.exists(path + store.KLOCK)  # an older build's .lock is ignored

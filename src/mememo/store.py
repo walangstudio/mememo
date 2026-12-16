@@ -2,14 +2,17 @@
 
 import binascii
 import contextlib
+import errno
 import hashlib
 import os
 import re
 import secrets
+import sys
 import time
 
 GLOBAL = "global"
 TYPES = ("user", "feedback", "project", "reference")
+KEYS_MAX = 200
 
 _HEAD = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 _META = re.compile(r"^id:\s*(m-[0-9a-z]+)\s*(.*)$")
@@ -211,7 +214,7 @@ def _pack(text, size=700):
 
 
 def chunks(path, text):
-    """Yield dicts: claim, body, card_id, date, supersedes, src. Cards stay whole; prose packs to ~700 chars."""
+    """Yield dicts: claim, body, card_id, date, supersedes, src, keys. Cards stay whole; prose packs to ~700 chars."""
     meta, body = parse_frontmatter(text)
     desc = meta.get("description", "")
     stem = os.path.splitext(os.path.basename(path))[0].replace("_", " ").replace("-", " ")
@@ -237,6 +240,8 @@ def chunks(path, text):
                 "date": fields.get("date"),
                 "supersedes": fields.get("supersedes"),
                 "src": fields.get("src"),
+                "keys": clean_keys(fields.get("keys")),
+                "type": next((t for t in TYPES if t == (fields.get("type") or "").casefold()), None),
             }
             for part in _pack(rest, 1400):
                 yield {"claim": heading, "body": part, **card}
@@ -252,6 +257,7 @@ def chunks(path, text):
                 "date": None,
                 "supersedes": None,
                 "src": None,
+                "keys": None,
                 "heading": heading,
             }
 
@@ -303,15 +309,35 @@ def made_at(card_id):
     return int(m[1], 16) / 1e6 if m else None
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None):
+def clean_keys(keys):
+    """Search keys as one line: case-folded, comma-separated, no "|" (it ends the field), at most KEYS_MAX characters
+    of whole keys. Repeats stay: dropping one would shift the attribute ("a, a, b")."""
+    out = ""
+    for k in filter(None, (" ".join(k.replace("|", " ").split()).casefold() for k in (keys or "").split(","))):
+        if len(out) + len(k) + 2 > KEYS_MAX:
+            if ", " not in out:  # skipping the subject or the attribute would shift the slot
+                break
+            continue
+        out = f"{out}, {k}" if out else k
+    return out or None
+
+
+def slot(keys):
+    """The first two keys, subject and attribute, name the fact a card states; None without both."""
+    ks = (clean_keys(keys) or "").split(", ")
+    return tuple(ks[:2]) if len(ks) >= 2 else None
+
+
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None, keys=None):
     """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
-    Returns (card_id, path)."""
+    keys: search words beside the claim, the first two its subject and attribute. Returns (card_id, path)."""
     claim = " ".join(claim.split())
+    keys = clean_keys(keys)
     if not claim:
         raise ValueError("claim is required")
     if type_ not in TYPES:
         raise ValueError(f"type must be one of {TYPES}")
-    hit = find_secret(claim + "\n" + body)
+    hit = find_secret(f"{claim}\n{body}\n{keys or ''}")
     if hit:
         raise ValueError(f"refusing to store a secret-looking value: {hit[:12]}...")
     if not valid_lane(lane):
@@ -325,9 +351,14 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
     meta = f"id: {cid} | date: {time.strftime('%Y-%m-%d', time.localtime(at))}"
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
-    card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
+    meta += f" | keys: {keys}" if keys else ""
     with _locked(path):
         new = not os.path.exists(path)
+        if not new:  # a card of another type than its file says so, or the index takes the file's type for it
+            with open(path, encoding="utf-8") as f:
+                have = parse_frontmatter(f.read())[0].get("type")
+            meta += f" | type: {type_}" if type_ != (have if have in TYPES else "project") else ""
+        card = f"\n## {claim}\n{meta}\n{body.strip()}\n"
         with open(path, "a", encoding="utf-8", newline="\n") as f:
             if new:
                 f.write(f"---\nname: {slug(topic)}\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n")
@@ -337,6 +368,8 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
 
 def link_supersedes(path, card_id, old, undo=False):
     """Add refs to an existing card's supersedes field, or remove them."""
+    if not os.path.exists(path):  # no lock file for a note file that is gone
+        raise ValueError(f"no card {card_id} in {path}")
     with _locked(path):
         with open(path, encoding="utf-8", newline="") as f:
             lines = f.read().splitlines(keepends=True)
@@ -362,26 +395,64 @@ def link_supersedes(path, card_id, old, undo=False):
     raise ValueError(f"no card {card_id} in {path}")
 
 
+def adding():
+    """The lock path that keeps a same-slot check and the card it decides on together, for add and capture alike."""
+    os.makedirs(home(), exist_ok=True)
+    return os.path.join(home(), "add")
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _grab(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _drop(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _grab(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _drop(fd):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+_BUSY = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}  # what each OS says while another holds it
+KLOCK = ".klock"
+_NOLOCK = {errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}  # a filesystem without locks (some NFS, FUSE)
+
+
 @contextlib.contextmanager
-def _locked(path):
-    lock = path + ".lock"
-    for _ in range(40):
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(lock) > 10:  # stale lock left by a killed writer
-                    os.remove(lock)
-                    continue
-            except OSError:
-                pass
-            time.sleep(0.05)
-    else:
-        raise TimeoutError(f"memory file locked: {lock}")
+def _locked(path, wait=2.0):
+    """Hold a kernel lock on <path>.klock, a file that stays: the OS frees the lock when its holder exits or dies. Not
+    <path>.lock, which older builds create and delete: two builds on one home at once are not supported."""
+    lock = path + KLOCK
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR)
     try:
-        yield
+        deadline, locked = time.monotonic() + wait, True
+        while True:
+            try:
+                _grab(fd)
+                break
+            except OSError as e:
+                if e.errno in _NOLOCK:  # the note matters more than the lock
+                    print(f"mememo: no file locks on this filesystem ({e}); writing unlocked", file=sys.stderr)
+                    locked = False
+                    break
+                if e.errno not in _BUSY:
+                    raise
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"memory file locked: {lock}") from None
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            if locked:
+                _drop(fd)
     finally:
         os.close(fd)
-        with contextlib.suppress(OSError):  # taken over as stale: the write itself is done
-            os.remove(lock)

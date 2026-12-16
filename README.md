@@ -18,7 +18,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 | Event | What mememo does |
 |---|---|
 | SessionStart | Sweeps changed files into the index, injects the save protocol plus a budgeted index (rules first, then this project, then recent) |
-| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes (top 3 with verbatim body), skips notes already shown this session (except for state questions), injects nothing for unrelated prompts. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
+| UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes plus at most 2 a sharper search adds (top 3 with verbatim body), skips notes already shown this session (except for state questions). When no note clears the relevance gate it injects one line: memory has nothing, so a remembered fact is UNKNOWN unless the code or the user says otherwise. When a question names something mid-sentence ("Heron Analytics") and every match only names it and is, by vector search, far from it in meaning, it gets only the matching rules, or that line when no rule matches. Without vectors nothing is held back. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
 | Stop (async) | Sweeps files the agent edited. With capture on, starts a background run when enough turns wait |
 
 A memory is a card inside a topic file:
@@ -28,6 +28,8 @@ A memory is a card inside a topic file:
 id: m-d7eba12ad | date: 2026-09-25 | supersedes: m-d7ae7bb40
 User said on 2026-09-25: "the lighthouse staging database moved again, now to port 7000." ...
 ```
+
+`keys` (from `add --keys`) are searched like the claim, and shown by `search` but not in the injected notes: the subject, the attribute, and words a later question may use that the claim lacks. A question that names a two-word name ("Heron Analytics") gets the notes that name it first and its sibling ("Heron ERP") last; it still gets every note it would get without the name. A new card whose first two keys match a live card of the same type in the same lane supersedes it automatically when that card is not a rule and its body adds nothing to its claim (empty, or a quote or restatement of it); `add` prints what it linked and lists any other match as a possible older version, `--no-supersede` keeps both, and capture does the same with the keys its model proposes, never hiding a card newer than what was said. A card of another type than its file carries `type:` in its header.
 
 Plain markdown (for example imported Claude topic files) works too: it is chunked by paragraph.
 
@@ -42,6 +44,8 @@ mememo install                                       # hooks into ~/.claude/sett
 ```
 
 `install` backs up the settings file and wires hooks to the base interpreter directly (`pythonw.exe -I -S .../hook.py`). The injected save protocol gives the agent the same fast path for CLI calls (`python.exe -I -S .../hook.py add ...`); the `mememo` launcher works for humans but can take seconds per call on Windows.
+
+After upgrading, restart running agent sessions and let a running capture finish (`capture.lock` gone). One memory home belongs to one mememo build: don't share it between builds, or between Windows and WSL. Going back to an older build repeats notes already shown once.
 
 ## Search by meaning
 
@@ -88,7 +92,7 @@ Hooks and every command the agent is given are bound to that folder. Claude Code
 ## Commands
 
 ```
-mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--lane global|here] [--supersedes m-...,global/old.md]
+mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--keys "subject, attribute, more words"] [--no-supersede] [--lane global|here] [--supersedes m-...,global/old.md]
 mememo supersede m-new m-old global/old.md   # a path replaces that file's prose, never its cards
 mememo search "query" [--full] [--all]
 mememo live [repo]   # branches and tags on the remote, now

@@ -1,5 +1,6 @@
 """Agent hook entrypoint. Run as: python -I -S <this file>. Stdlib only, always exits 0 (fail open)."""
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -17,24 +18,94 @@ def _seen_file(sid):
     return os.path.join(store.home(), "sessions", "".join(c for c in sid if c.isalnum() or c in "-_") + ".txt")
 
 
+def _marks(path, gen):
+    """(marks of generation gen, whether the file holds others) of a session file, each mark written "<gen>:<mark>":
+    a bare id is what main marks (origin/main writes it bare, as generation 0), "!id" HEAD showed whole, "~id" HEAD
+    showed as its claim alone. Unreadable is empty, all of it: recall matters more than not repeating a note. Bytes
+    that are not text, or a torn last mark (dropped), say the file holds others, so it is written over."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        words = data.decode("utf-8").split()
+    except FileNotFoundError:
+        return set(), False
+    except (OSError, UnicodeDecodeError) as e:
+        _warn(f"ERROR session read {e}")
+        return set(), isinstance(e, UnicodeDecodeError)
+    torn = bool(data) and not data.endswith(b"\n")
+    pairs = [w.split(":", 1) if ":" in w else ("0", w) for w in (words[:-1] if torn else words)]
+    mine = {m for g, m in pairs if g == str(gen)}
+    return mine, torn or len(mine) < len(pairs)
+
+
+def _generation(seen_path, prune=False):
+    """The session's generation: the largest name in <seen>.clears/, where each clear makes a file named by an id
+    larger than any before it (_forget), or 0 before any clear. A clear takes no lock and deletes nothing, so it is
+    never lost in a write it races; marks planned under an earlier generation are void. prune, under the session lock,
+    removes every clear file but the newest, which no clear lowers. None: it cannot be told."""
+    d = seen_path + ".clears"
+    try:  # ponytail: one listdir of a dir pruned to one file per prompt
+        ids = {n: int(n) for n in os.listdir(d) if n.isascii() and n.isdigit()}
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        _warn(f"ERROR session read {e}")
+        return None
+    gen = max(ids.values(), default=0)
+    for name, n in ids.items() if prune else ():
+        if n < gen:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(d, name))
+    return gen
+
+
+def _warn(line):
+    print(f"mememo: {line}", file=sys.stderr)
+    _log(line)
+
+
 def _prompt(data):
     lane = store.lane_for(data.get("cwd"))
     con = index.connect(readonly=True)
-    hits = search.search(con, data.get("prompt") or "", lane)
+    plain = []  # what origin/main's pipeline returns here
+    hits = search.search(con, data.get("prompt") or "", lane, unknown=True, _main=plain)
     con.close()
+    # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
+    block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING
     sid = data.get("session_id") or ""
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
-    if sid and hits and not search.is_state(data.get("prompt") or ""):
-        seen_path = _seen_file(sid)
-        seen = set()
-        if os.path.exists(seen_path):
-            with open(seen_path) as f:
-                seen = set(f.read().split())
-        hits = [h for h in hits if h["id"] not in seen]
-        os.makedirs(os.path.dirname(seen_path), exist_ok=True)
-        with open(seen_path, "a") as f:
-            f.write("".join(f"{h['id']}\n" for h in hits))
-    return "\n".join(filter(None, (_live(data, lane), search.recall_block(hits)))), len(hits)
+    remember = sid and (hits or plain) and not search.is_state(data.get("prompt") or "")
+    shown, full = [], []
+    if not remember:
+        block = block or search.recall_block(hits, shown=shown)
+        return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
+    seen_path = _seen_file(sid)
+    with contextlib.ExitStack() as held:  # prompts of one session run one at a time: read, plan, write
+        try:
+            os.makedirs(os.path.dirname(seen_path), exist_ok=True)
+            held.enter_context(store._locked(seen_path))  # a dead holder's lock is freed by the OS: no stale wait
+            locked = True
+        except OSError as e:  # recall still goes out; marks are only written under the lock
+            _warn(f"ERROR session lock {e}")
+            locked = False
+        gen = _generation(seen_path, prune=locked)
+        locked = locked and gen is not None  # an unknown generation reads nothing and marks nothing
+        marks, others = _marks(seen_path, gen) if gen is not None else (set(), False)
+        # what main shows here: its own hits it has not returned before in this session, laid out as main lays them out
+        base = [h for h in plain if h["id"] not in marks]
+        hits = [h for h in hits if "!" + h["id"] not in marks]
+        again = {m[1:] for m in marks if m.startswith("~")}  # comes back only when it can now show its body
+        block = block or search.recall_block(hits, shown=shown, full=full, base=base, again=again)
+        whole = {h["id"] for h in full}
+        # main marks every hit it returns; HEAD marks only what the block holds, and how
+        new = [h["id"] for h in base] + [("!" if not h["body"] or h["id"] in whole else "~") + h["id"] for h in shown]
+        try:
+            if locked:  # a file that holds older generations, or bytes that are not text, is written over
+                with open(seen_path, "w" if others else "a", encoding="utf-8") as f:
+                    f.write("".join(f"{gen}:{m}\n" for m in ([*marks, *new] if others else new)))
+        except (OSError, UnicodeError) as e:
+            _warn(f"ERROR session write {e}")
+    return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
 
 
 def _live(data, lane):
@@ -46,10 +117,38 @@ def _live(data, lane):
         return ""
 
 
+def _forget(seen_path):
+    """A clear starts a new generation by making one new file (_generation) and returns its id; a prompt that planned
+    before it, and writes after it, writes marks of the old generation, which no later prompt reads. The memory index
+    must still arrive. Not an append to the session file: on Windows an append is a seek and a write, which a racing
+    write loses. A generation that cannot be read drops the clear, logged; prompts that cannot read it read no marks."""
+    try:
+        os.makedirs(seen_path + ".clears", exist_ok=True)
+        gen = _generation(seen_path)
+        if gen is None:
+            return None
+        n = max(time.time_ns(), gen + 1)  # never an id used before, also when the clock steps back
+        while True:
+            try:  # two clears at once: each gets its own id
+                os.close(os.open(os.path.join(seen_path + ".clears", str(n)), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                n += 1
+                continue
+            newest = _generation(seen_path)
+            if newest is None or newest <= n:
+                if os.path.exists(seen_path):  # so a clear file removed by hand revives no marks
+                    with contextlib.suppress(OSError), store._locked(seen_path, wait=0):  # busy: generations void them
+                        open(seen_path, "w").close()
+                return n
+            n = newest + 1  # a clear that picked its id later made it first: this one must come after it
+    except OSError as e:
+        _warn(f"ERROR session clear {e}")
+
+
 def _session_start(data):
     sid = data.get("session_id") or ""
-    if sid and os.path.exists(_seen_file(sid)) and data.get("source") in ("clear", "compact"):
-        os.remove(_seen_file(sid))
+    if sid and data.get("source") in ("clear", "compact"):
+        _forget(_seen_file(sid))
     try:
         live.remember(data.get("cwd") or os.getcwd())
     except Exception as e:  # the memory index must still arrive

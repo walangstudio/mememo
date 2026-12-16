@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -9,7 +11,7 @@ import pytest
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
-from mememo import cli, index, search, store  # noqa: E402
+from mememo import cli, index, search, store, vectors  # noqa: E402
 
 LONG = "\n\n".join(f"Paragraph {i} about routine release notes and build chores." * 3 for i in range(60))
 
@@ -130,6 +132,25 @@ def test_hook_envelope_and_fail_open(home):
     assert again is None  # already injected this session
 
 
+def test_prompt_with_nothing_in_memory_says_so_once_notes_were_shown_it_stays_quiet(home):
+    from mememo import hook
+
+    store.add_card("global", "ci", "project", "Osprey Gateway CI runs on Jenkins", "noted")
+    store.add_card("global", "qa", "project", "Osprey Gateway QA is done by TestNest", "noted")
+    store.add_card("global", "sl", "project", "The Egret Search team chats in the Slack channel #es-dev", "noted")
+    swept()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    assert hook._prompt({**ask, "prompt": "What VPN do we use?"}) == (search.NOTHING, 0)
+    q = "What Slack channel does the Osprey Gateway team use?"
+    hits = search.search(swept(), q, semantic=False)  # the Osprey near misses go, a note without the name stays
+    assert [h["claim"] for h in hits] == ["The Egret Search team chats in the Slack channel #es-dev"]
+    assert hook._prompt({**ask, "prompt": "ok"}) == ("", 0)
+    text, n = hook._prompt({**ask, "prompt": "What CI does Osprey Gateway run on?"})
+    assert n == 1 and "Jenkins" in text and "UNKNOWN" not in text
+    assert hook._prompt({**ask, "prompt": "What CI does Osprey Gateway run on?"}) == ("", 0)  # shown already
+    assert "never write a command or tool call as text" in search.PROTOCOL
+
+
 def test_install_is_idempotent(tmp_path):
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}))
@@ -169,8 +190,8 @@ def test_stale_lock_is_recovered():
     lock = path + ".lock"
     open(lock, "w").close()
     os.utime(lock, (0, 0))
-    store.add_card("global", "x", "project", "second fact", "")
-    assert not os.path.exists(lock)
+    store.add_card("global", "x", "project", "second fact", "")  # a lock file nobody holds is just a file
+    assert "second fact" in open(path, encoding="utf-8").read()
 
 
 def test_restore_keeps_unswept_live_edit():
@@ -257,14 +278,14 @@ def test_installed_commands_resolve_to_real_interpreters():
     assert "pythonw.exe" in cli.hook_command() if os.name == "nt" else cli.hook_command() == cmd
 
 
-def card(rel, cid, date, claim, body="noted", supersedes=None, type_="project"):
+def card(rel, cid, date, claim, body="noted", supersedes=None, type_="project", extra=""):
     """Append a card with a chosen date, as another day's session would have."""
     p = os.path.join(store.mem_root(), *rel.split("/"))
     head = "" if os.path.exists(p) else f"---\ndescription: {claim}\nmetadata:\n  type: {type_}\n---\n"
     link = f" | supersedes: {supersedes}" if supersedes else ""
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "a", encoding="utf-8") as f:
-        f.write(f"{head}\n## {claim}\nid: {cid} | date: {date}{link}\n{body}\n")
+        f.write(f"{head}\n## {claim}\nid: {cid} | date: {date}{link}{extra}\n{body}\n")
 
 
 def swept():
@@ -289,6 +310,1187 @@ def test_state_question_returns_the_newest_note():
     for q in ("what is the current state of rocket", "what version is rocket on", "rocket where did we stop?"):
         hits = search.search(con, q)
         assert hits and "v0.6.0" in hits[0]["claim"], q
+
+
+def test_version_question_finds_the_subject_not_the_newest_project_note():
+    card("global/db.md", "m-a1", "2026-01-01", "Pelican CRM databases were upgraded from PostgreSQL 14 to 16")
+    for i, topic in enumerate(
+        ("rate limit raised", "monitoring moved", "flags moved", "api deprecated", "owner moved")
+    ):
+        card(f"global/n{i}.md", f"m-b{i}", f"2026-02-0{i + 1}", f"Pelican CRM {topic}")
+    con = swept()
+    hits = search.search(con, "What PostgreSQL version does Pelican CRM use?", semantic=False)
+    assert hits and "PostgreSQL 14 to 16" in hits[0]["claim"]
+
+
+def test_subject_word_works_with_two_notes_and_never_empties_the_answer():
+    card("global/db.md", "m-a1", "2026-01-01", "Pelican CRM databases were upgraded from PostgreSQL 14 to 16")
+    card("global/rl.md", "m-a2", "2026-02-01", "Pelican CRM rate limit raised")
+    q = "What PostgreSQL version does Pelican CRM use?"
+    assert "PostgreSQL" in search.search(swept(), q, semantic=False)[0]["claim"]
+    for i in range(5):
+        card(f"global/d{i}.md", f"m-c{i}", f"2026-03-0{i + 1}", f"Pelican CRM deploy note {i}")
+    card("global/sp.md", "m-d1", "2026-04-01", "Sparrow app tuned PostgreSQL buffers")
+    card("global/db.md", "m-a3", "2026-05-01", "unrelated cleanup", supersedes="m-a1")
+    assert search.search(swept(), q, semantic=False)  # no Pelican note names PostgreSQL: newest Pelican notes, not []
+
+
+def test_subject_filter_keeps_the_rule_slot():
+    for i in range(5):
+        card(f"global/d{i}.md", f"m-c{i}", f"2026-03-0{i + 1}", f"Pelican CRM deploy note {i}")
+    card("global/db.md", "m-a1", "2026-02-01", "Pelican CRM postgres upgraded to 16")
+    card("global/r.md", "m-r1", "2026-01-01", "Always pin Pelican CRM release versions", type_="feedback")
+    hits = search.search(swept(), "What is the current Pelican CRM postgres version?", semantic=False)
+    assert "postgres upgraded" in hits[0]["claim"] and any(h["type"] == "feedback" for h in hits)
+
+
+def test_keys_find_a_card_whose_claim_lacks_the_asked_word(capsys, monkeypatch):
+    cli.main(["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--topic", "ha"])
+    cli.main(
+        ["add", "--claim", "Heron Analytics will ship a React Native app", "--keys", "Heron Analytics, Mobile Plan|x"]
+    )
+    con = swept()
+    q = "What ORM does Heron Analytics use?"
+    assert len(search.search(con, q, semantic=False, unknown=True)) == 2  # near misses, but no meaning measured
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(s, 0.5) for (s,) in con.execute("select sha from chunks")])
+    assert not search.search(con, q, unknown=True)  # near misses, each too far off in meaning
+    monkeypatch.setattr(vectors, "lookup", lambda _q: None)
+    cli.main(
+        ["add", "--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm"]
+    )
+    hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
+    assert hits and "Prisma 5" in hits[0]["claim"] and "keys:" not in search.recall_block(hits)  # search only
+    capsys.readouterr()
+    cli.main(["search", "heron analytics orm"])
+    assert "keys: heron analytics, orm" in capsys.readouterr().out
+    assert "React Native" in search.search(swept(), "heron analytics mobile plan", semantic=False)[0]["claim"]
+    assert "keys: heron analytics, mobile plan x\n" in open(os.path.join(store.mem_root(), "global", "notes.md")).read()
+
+
+def test_a_named_project_never_ties_with_its_sibling():
+    card("global/a.md", "m-a1", "2026-01-01", "The primary database of Heron ERP is MySQL 8.0")
+    card("global/a.md", "m-a2", "2026-01-02", "Heron ERP talks to its database through Django ORM")
+    card("global/a.md", "m-a3", "2026-01-03", "The Heron Analytics team chats in the Slack channel #ha-dev")
+    card("global/a.md", "m-a4", "2026-01-04", "Heron Analytics runs on Java 21")
+    card("global/a.md", "m-a5", "2026-01-05", "Heron ERP product analytics use Segment")
+    card("global/r.md", "m-r1", "2026-01-06", "Heron rule: never change the ORM on a Friday", type_="feedback")
+    con = swept()
+    # the sibling's note stays, as main returns it, but below everything else
+    hits = search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-r1", "m-a2"]
+    assert "Django" in search.search(con, "What ORM does Heron ERP use?", semantic=False)[0]["claim"]
+    ts = ["product", "analytics", "heron"]
+    assert search._names(con, "the product analytics of Heron Analytics", ts) == {("heron", "analytics"): True}
+    assert search._names(con, "Heron Analytics product analytics", ts) == {("heron", "analytics"): False}
+    assert search._names(con, "the product analytics of heron analytics", ts) == {}
+    assert not search._phrase(" heron storage ", "heron", "store")
+    assert search._phrase(" heron stores ", "heron", "store") and search._phrase(" heron note ", "heron", "notes")
+    assert search._phrase(" heron processes ", "heron", "process")
+
+
+def test_a_name_only_an_unrelated_note_capitalizes_does_not_hide_the_answer(home):
+    from mememo import hook
+
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card(
+        "global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow publishes its Release Notes page weekly"
+    )
+    con = swept()
+    q = "where are the mememo release notes kept?"
+    assert "CHANGELOG" in search.search(con, q, semantic=False)[0]["claim"]
+    text, n = hook._prompt({"cwd": str(home), "prompt": q})
+    assert n and "CHANGELOG" in text and "UNKNOWN" not in text
+
+
+def test_a_named_subject_close_in_meaning_answers_without_an_asked_word(monkeypatch):
+    from mememo import vectors
+
+    card("global/a.md", "m-a1", "2026-01-01", "Heron Analytics runs on Java 21")
+    card("global/a.md", "m-a2", "2026-01-02", "The team of Heron Analytics sits in Berlin")
+    con = swept()
+    sha = {c: s for s, c in con.execute("select sha, card_id from chunks")}
+    q = "What programming language does Heron Analytics use?"
+    # cosines measured with mdbr-leaf-ir: the near miss shares only the name, yet clears COS_MIN
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha["m-a1"], 0.579), (sha["m-a2"], 0.511)])
+    assert [h["card_id"] for h in search.search(con, q)] == ["m-a1", "m-a2"]  # the near miss only after it
+
+
+def test_a_name_ranks_a_sibling_last_and_drops_nothing_beside_an_answer():
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card("global/r.md", "m-r1", "2026-11-02", "Always read Release Notes before changing mememo", type_="feedback")
+    card("global/a.md", "m-a2", "2026-11-01", "The team of Heron Analytics sits in Berlin")
+    card("global/b.md", "m-a3", "2026-11-02", "Heron ERP uses Prisma as its ORM")
+    con = swept()
+    hits = search.search(con, "where are the mememo release notes kept?", semantic=False)
+    assert "m-a1" in [h["card_id"] for h in hits]
+    hits = search.search(con, "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-a2", "m-a3"]  # the sibling ("Heron ERP") last
+    for q in ("what orm does heron analytics use?", "heron analytics orm?", "Heron Analytics uses which ORM?"):
+        assert "m-a3" in [h["card_id"] for h in search.search(con, q, semantic=False)], q  # as main
+    card("global/c.md", "m-a4", "2026-11-03", "Heron uses Segment for product analytics")
+    assert "m-a3" in [
+        h["card_id"] for h in search.search(swept(), "what orm does heron analytics use?", semantic=False)
+    ]
+
+
+def test_a_title_cased_common_phrase_still_finds_the_note():
+    card("global/k.md", "m-k1", "2026-11-01", "Deploy keys for zebra rotate monthly")
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card(
+        "global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow publishes its Release Notes page weekly"
+    )
+    card("global/z.md", "m-z1", "2026-11-01", "Zebra database listens on port 5433")
+    card("global/f.md", "m-f1", "2026-11-01", "Firewall: all database ports are closed to the internet")
+    con = swept()
+    for q, want in (
+        ("Deploy Key rotation for zebra?", "m-k1"),
+        ("How often does the Deploy Key for zebra rotate?", "m-k1"),
+        ("Release Notes for mememo are kept where?", "m-a1"),
+        ("Where are the Release Notes for mememo?", "m-a1"),
+        ("Database Port for zebra?", "m-z1"),
+    ):
+        assert want in [h["card_id"] for h in search.search(con, q, semantic=False)], q
+
+
+def test_a_name_only_the_keys_carry_still_counts(capsys):
+    cli.main(["add", "--claim", "Uses Prisma 5 as its ORM", "--keys", "heron analytics, orm"])
+    cli.main(["add", "--claim", "Heron ERP uses Django ORM", "--keys", "heron erp, orm"])
+    hits = search.search(swept(), "What ORM does Heron Analytics use?", semantic=False)
+    assert [h["claim"] for h in hits] == ["Uses Prisma 5 as its ORM", "Heron ERP uses Django ORM"]
+
+
+def test_a_note_without_the_name_is_never_dropped():
+    card("global/a.md", "m-a1", "2026-11-01", "Heron uses Prisma as its ORM")
+    card("global/b.md", "m-a2", "2026-11-02", "Heron API rate limit is 100 rps")
+    card("global/c.md", "m-z1", "2026-11-01", "Zebra listens on port 5433")
+    card("global/d.md", "m-z2", "2026-11-02", "zebra app icons live in assets/icons")
+    card("global/e.md", "m-z3", "2026-11-02", "The Zebra Service runbook lists every port forward")
+    con = swept()
+    for q, want in (
+        ("Heron API uses which ORM?", ["m-a1"]),
+        ("What ORM does the Heron API use?", ["m-a1", "m-a2"]),
+        ("What port does the Zebra App listen on?", ["m-z1"]),
+        ("what port does the zebra service listen on?", ["m-z1", "m-z3"]),
+    ):
+        assert [h["card_id"] for h in search.search(con, q, semantic=False)] == want, q
+
+
+def test_an_unrelated_page_with_the_name_does_not_hide_the_answer():
+    card("global/rel.md", "m-a1", "2026-11-01", "mememo v0.9 released, changelog notes are in CHANGELOG.md")
+    card("global/other.md", "m-a2", "2026-11-02", "Sparrow docs site", "Sparrow Release Notes are kept on GitHub")
+    hits = search.search(swept(), "Where are the mememo release notes kept?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-a1", "m-a2"]  # a name only a hit writes reorders nothing
+
+
+@pytest.mark.parametrize(
+    "notes, prompts",
+    [
+        (
+            ["Zebra prod deploys need the VPN and run make ship-prod", "Deployed Zebra 2.1 to prod on 2026-11-01"],
+            ["Deploy Zebra to prod"],
+        ),
+        (
+            ["Zebra auth module uses JWT with a 15 minute expiry", "Refactor Zebra billing module after the Q4 freeze"],
+            ["Refactor Zebra auth module", "refactor zebra auth module"],
+        ),
+        (
+            ["Pelican database is Postgres 14 on RDS", "Do not migrate Pelican database schemas on Fridays"],
+            ["Migrate Pelican database to Postgres 16"],
+        ),
+        (
+            ["Zebra staging deploys go through make ship", "Deploy Zebra on Fridays only after staging smoke tests"],
+            ["how do i deploy zebra to staging?"],
+        ),
+        (
+            ["Zebra listens on port 5433", "Firewall: all database ports are closed to the internet"],
+            ["Database Port for zebra?", "What is the Database Port for zebra?"],
+        ),
+    ],
+)
+def test_a_prompt_opening_with_a_verb_and_a_name_keeps_the_answer(notes, prompts):
+    for i, claim in enumerate(notes):
+        card(f"global/n{i}.md", f"m-n{i}", "2026-11-0%d" % (i + 1), claim)
+    con = swept()
+    for q in prompts:
+        assert "m-n0" in [h["card_id"] for h in search.search(con, q, semantic=False)], q
+
+
+def test_a_state_question_puts_the_named_note_first():
+    card("global/a.md", "m-h1", "2026-10-01", "Heron Analytics status: migration to Postgres half done")
+    card("global/b.md", "m-x1", "2026-11-05", "Heron team moved product analytics to Segment")
+    hits = search.search(swept(), "What is the current status of Heron Analytics?", semantic=False)
+    assert [h["card_id"] for h in hits] == ["m-h1", "m-x1"]
+
+
+def test_a_named_answer_is_taken_before_other_projects_notes():
+    for i, p in enumerate(
+        ("Egret Search", "Pelican CRM", "Heron ERP", "Heron Analytics", "Pelican Mobile", "Egret Portal")
+    ):
+        claim, keys = f"{p} static assets are served through Akamai", f" | keys: {p}, static assets cdn, serves"
+        card(f"global/s{i}.md", f"m-s{i}", "2026-07-01", claim, extra=keys)
+    card("global/o.md", "m-o1", "2026-11-04", "Osprey Gateway went back from Akamai to Cloudflare for the CDN")
+    for i in range(12):  # near misses that make the name common
+        card(f"global/g{i}.md", f"m-g{i}", "2026-07-01", f"Osprey Gateway fact number {i} about its gateway")
+    hits = search.search(swept(), "What CDN serves Osprey Gateway static assets?", semantic=False)
+    assert hits[0]["card_id"] == "m-o1"
+
+
+def test_a_state_question_finds_its_subject_among_the_named_notes():
+    card("global/a.md", "m-p1", "2026-07-25", "Pelican CRM moved the runtime from Node 20 to Python 3.13")
+    for i, what in enumerate(("on-call paging uses Splunk", "sprint length is three weeks", "backups run at 23:00")):
+        card(f"global/p{i}.md", f"m-p{i + 2}", f"2026-11-1{i}", f"Pelican CRM {what}")
+    card("global/m.md", "m-m1", "2026-11-20", "Pelican Mobile runs on the Python 3.12 runtime")
+    card("global/n.md", "m-m2", "2026-11-21", "Pelican Mobile ships every two weeks")
+    hits = search.search(swept(), "What runtime version does Pelican CRM run on?", semantic=False)
+    assert hits[0]["card_id"] == "m-p1"
+
+
+ZEBRA_DEPLOYS = [
+    ("global/a.md", "m-a1", "2026-11-01", "Zebra prod deploys need the VPN and run make ship-prod"),
+    ("global/b.md", "m-a2", "2026-11-02", "Deployed Zebra 2.1 to prod on 2026-11-01"),
+]
+PELICAN_STAGING = [
+    ("global/p.md", "m-a1", "2025-03-01", "Pelican CRM staging database moved to port 7000"),
+    ("global/p.md", "m-a2", "2025-04-01", "Pelican CRM staging cache moved to Redis 7"),
+    ("global/p.md", "m-a3", "2026-11-01", "Pelican CRM v3.2 released"),
+]
+
+
+@pytest.mark.parametrize(
+    "cards, prompt, lane, k, want",
+    [
+        (ZEBRA_DEPLOYS, "Deploy Zebra safely", None, 6, ["m-a1", "m-a2"]),
+        (ZEBRA_DEPLOYS, "Deploy Zebra to production", None, 6, ["m-a1", "m-a2"]),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Zebra database listens on port 5433"),
+                ("global/b.md", "m-a2", "2026-11-01", "Pelican database port is 6000"),
+            ],
+            "Database Port number?",
+            None,
+            6,
+            ["m-a1", "m-a2"],
+        ),
+        (
+            [("zebra/db.md", "m-a1", "2026-11-01", "Database port is 5433")],
+            "Database Port for zebra?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [("zebra/db.md", "m-a1", "2026-11-01", "Database port is 5433")],
+            "What is the Database Port for zebra?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [
+                ("zebra/db.md", "m-a1", "2026-11-01", "Deploy key is ed25519 and lives in 1Password"),
+                ("global/x.md", "m-a2", "2026-11-01", "Pelican rotates its Deploy Key monthly"),
+            ],
+            "What Deploy Key does zebra use?",
+            "zebra",
+            6,
+            ["m-a1"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron Analytics team sits in Berlin"),
+                ("global/b.md", "m-a2", "2026-11-01", "Heron ORM is Prisma across all services"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a2"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron Analytics ORM migrations run nightly"),
+                ("global/b.md", "m-a2", "2026-11-01", "Heron ORM is Prisma across all services"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a2"],
+        ),
+        (
+            [
+                ("global/a.md", "m-a1", "2026-11-01", "Heron uses Prisma ORM for analytics"),
+                ("global/a.md", "m-a2", "2026-11-01", "Heron Analytics ORM migration planning for the next quarter"),
+                ("global/a.md", "m-a3", "2026-11-01", "Heron Analytics ORM training session scheduled for next month"),
+            ],
+            "What ORM does Heron Analytics use?",
+            None,
+            6,
+            ["m-a1"],
+        ),
+        (
+            PELICAN_STAGING + [("global/ops.md", "m-a4", "2026-11-02", "Pelican CRM backup schedule changed")],
+            "What is the current Pelican CRM version on staging?",
+            None,
+            20,
+            ["m-a3"],
+        ),
+    ],
+)
+def test_a_note_main_returns_is_never_dropped(cards, prompt, lane, k, want):
+    for c in cards:
+        card(*c)
+    got = [h["card_id"] for h in search.search(swept(), prompt, lane=lane, k=k, semantic=False)]
+    assert set(want) <= set(got), got
+
+
+def test_a_name_found_only_in_a_superseded_note_is_not_a_name():
+    card("global/a.md", "m-a1", "2026-11-01", "Zebra rotates its SSH key monthly")
+    card("global/b.md", "m-a2", "2026-10-01", "Deploy Key rotation for zebra is manual")
+    card("global/b.md", "m-a3", "2026-10-02", "Zebra moved to GitHub Apps", supersedes="m-a2")
+    q = "What is the Deploy Key for zebra?"
+    assert search._names(swept(), q, search.terms(q)) == {}
+
+
+def test_add_supersedes_a_live_card_with_the_same_subject_and_attribute_keys(capsys):
+    def add(claim, keys, *extra):
+        cli.main(["add", "--claim", claim, "--keys", keys, "--topic", "db", *extra])
+        out = capsys.readouterr().out
+        return out.split()[1], out
+
+    a, _ = add("Heron Analytics talks to its database through ActiveRecord", "heron analytics, orm, database")
+    erp, _ = add("Heron ERP talks to its database through Django ORM", "heron erp, orm")
+    rule, _ = add(
+        "Always review Heron Analytics ORM migrations", "heron analytics, orm", "--type", "feedback", "--topic", "r"
+    )
+    other, _ = add("Heron Analytics ORM migrations live in db/migrate", "heron analytics, orm", "--lane", "dirs/x-1")
+    side, _ = add("Someone suggested Drizzle for Heron Analytics; not adopted", "heron analytics, orm proposal")
+    b, out = add("Heron Analytics talks to its database through Prisma 5", "Heron Analytics, ORM, data access")
+    assert f"supersedes {a} " in out and "same subject and attribute keys" in out and f"--undo {b} {a}" in out
+    c, out = add("Heron Analytics moved the ORM to Drizzle", "heron analytics, orm", "--no-supersede")
+    assert "same subject" not in out
+    hidden = {r[0] for r in swept().execute("select card_id from chunks where superseded=1")}
+    assert hidden == {a}
+    d, out = add("Heron Analytics went back to Prisma 5", "heron analytics, orm")
+    assert f"supersedes {b} " in out and f"supersedes {c} " in out and erp not in out and side not in out
+    hidden = {r[0] for r in swept().execute("select card_id from chunks where superseded=1")}
+    assert hidden == {a, b, c} and not {erp, rule, other, side} & hidden
+
+
+def test_add_lists_a_same_slot_card_with_more_than_its_claim_instead_of_hiding_it(capsys):
+    cli.main(
+        ["add", "--claim", "Zebra listens on port 5433", "--body", "The admin port is 9000", "--keys", "zebra, port"]
+    )
+    old = capsys.readouterr().out.split()[1]
+    cli.main(["add", "--claim", "Zebra listens on port 6543", "--keys", "zebra, port"])
+    out = capsys.readouterr().out
+    assert (
+        "possible older versions" in out and old in out and "still-true facts" in out and f"supersedes {old}" not in out
+    )
+    assert not swept().execute("select 1 from chunks where superseded=1").fetchone()
+
+
+def test_add_saves_when_another_add_holds_the_lock_and_a_keyless_add_never_waits(capsys, home):
+    done = held(store.adding())
+    cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
+    out, err = capsys.readouterr()
+    assert out.startswith("saved ") and "not checked" in err
+    with pytest.raises(SystemExit, match="nothing to supersede"):  # a wrong link is still refused
+        cli.main(["add", "--claim", "Kiwi deploys daily", "--keys", "kiwi, deploy day", "--supersedes", "m-nope"])
+    capsys.readouterr()
+    cli.main(["add", "--claim", "Kiwi deploys from main"])  # no keys: it never asks for the lock still held
+    out, err = capsys.readouterr()
+    assert out.startswith("saved ") and "not checked" not in err
+    done.set()
+
+
+def test_a_locked_topic_file_fails_the_add_without_blaming_the_add_lock(capsys):
+    os.makedirs(os.path.join(store.mem_root(), "global"))
+    done = held(os.path.join(store.mem_root(), "global", "notes.md"))
+    with pytest.raises(SystemExit, match="notes.md.klock"):
+        cli.main(["add", "--claim", "Kiwi deploys on Fridays", "--keys", "kiwi, deploy day"])
+    assert "not checked" not in capsys.readouterr().err
+    done.set()
+
+
+def test_a_rule_and_a_fact_with_the_same_keys_never_hide_each_other(capsys):
+    def add(*args):
+        cli.main(["add", *args])
+        return capsys.readouterr().out.split()[1]
+
+    fact = add(
+        "--claim", "Heron Analytics talks to its database through ActiveRecord", "--keys", "heron analytics, orm"
+    )
+    rule = add(
+        "--claim",
+        "Always ask before changing the Heron Analytics ORM",
+        "--keys",
+        "heron analytics, orm",
+        "--type",
+        "feedback",
+    )
+    add("--claim", "Heron Analytics talks to its database through Prisma 5", "--keys", "heron analytics, orm")
+    rows = dict(swept().execute("select card_id, superseded from chunks"))
+    assert rows[fact] == 1 and rows[rule] == 0
+    assert dict(swept().execute("select card_id, type from chunks"))[rule] == "feedback"
+    card("global/notes.md", "m-f1", "2026-01-01", "A hand-typed rule", extra=" | type: Feedback")
+    assert dict(swept().execute("select card_id, type from chunks"))["m-f1"] == "feedback"
+    store.add_card("global", "r", "feedback", "Always ask before changing the Heron ERP ORM", "", keys="heron erp, orm")
+    erp = add("--claim", "Heron ERP uses Django ORM", "--keys", "heron erp, orm", "--topic", "r")
+    rows = dict(swept().execute("select card_id, superseded from chunks"))
+    assert not any(v for k, v in rows.items() if k != fact) and erp in rows
+
+
+def test_an_index_from_before_keys_is_upgraded(home):
+    con = sqlite3.connect(os.path.join(home, "index.db"))
+    con.executescript(
+        "create table chunks(id integer primary key, sha text unique, path text, lane text, type text, card_id text,"
+        " supersedes text, date text, src text, claim text, body text, current int default 1,"
+        " superseded int default 0, first_seen real, last_seen real);"
+        "create virtual table fts using fts5(claim, body, content='chunks', content_rowid='id');"
+        "pragma user_version=5;"
+    )
+    con.close()
+    card("global/a.md", "m-a1", "2026-01-01", "Heron Analytics will ship a React Native app")
+    with open(os.path.join(store.mem_root(), "global", "a.md"), "a", encoding="utf-8") as f:
+        f.write("\n## Heron ERP ships no app\nid: m-a2 | date: 2026-01-02 | keys: heron erp, mobile plan\nnoted\n")
+    assert "Heron ERP" in search.search(swept(), "heron mobile plan", semantic=False)[0]["claim"]
+
+
+def test_a_prompt_on_an_index_from_before_keys_still_recalls(home):
+    from mememo import hook
+
+    card("global/a.md", "m-a1", "2026-01-01", "zebra deploy key rotates monthly")
+    con = sqlite3.connect(os.path.join(home, "index.db"))
+    con.executescript(
+        "create table chunks(id integer primary key, sha text unique, path text, lane text, type text, card_id text,"
+        " supersedes text, date text, src text, claim text, body text, current int default 1,"
+        " superseded int default 0, first_seen real, last_seen real);"
+        "create virtual table fts using fts5(claim, body, content='chunks', content_rowid='id');"
+        "insert into chunks(id, sha, path, lane, type, card_id, date, claim, body) values(1, 's', 'global/a.md',"
+        " 'global', 'project', 'm-a1', '2026-01-01', 'zebra deploy key rotates monthly', 'noted');"
+        "insert into fts(rowid, claim, body) values(1, 'zebra deploy key rotates monthly', 'noted');"
+        "pragma user_version=5;"
+    )
+    con.close()
+    text, n = hook._prompt({"cwd": str(home), "prompt": "zebra deploy key rotates"})
+    assert n == 1 and "rotates monthly" in text
+
+
+def test_an_incidental_subject_word_reorders_but_never_drops_the_newest_version():
+    card("global/a.md", "m-a1", "2025-03-01", "Pelican CRM staging database moved to port 7000")
+    card("global/b.md", "m-a2", "2026-11-01", "Pelican CRM v3.2 released")
+    card("global/c.md", "m-a3", "2026-10-01", "Pelican CRM v3.1 released")
+    hits = search.search(swept(), "What is the current Pelican CRM version on staging?", semantic=False)
+    assert [h["card_id"] for h in hits[:2]] == ["m-a1", "m-a2"]
+
+
+def test_a_long_entry_is_left_out_not_the_notes_after_it(home):
+    from mememo import hook
+
+    keys = store.clean_keys(", ".join(f"word{i}" for i in range(100)))
+    assert len(keys) <= store.KEYS_MAX and keys.endswith(f"word{keys.count(',')}")
+    store.add_card("global", "a", "project", "Zebra tuning " + "padding " * 500, "", keys="zebra, tuning")
+    store.add_card("global", "b", "project", "Zebra tuning uses the fast profile", "")
+    swept()
+    text, n = hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "zebra tuning"})
+    assert n == 1 and "fast profile" in text and "padding" not in text
+    with open(hook._seen_file("s1")) as f:
+        assert [m for m in f.read().split() if m[2] in "!~"] == [
+            "0:!" + search.search(swept(), "fast profile")[0]["id"]
+        ]
+
+
+def test_an_index_whose_fts_has_keys_gets_mains_fts_back(home):
+    card("global/a.md", "m-a1", "2026-01-01", "zebra deploy key rotates monthly")
+    con = swept()
+    con.executescript(
+        "drop table fts; create virtual table fts using fts5(claim, body, keys, content='chunks', content_rowid='id');"
+        "insert into fts(fts) values('rebuild');"
+    )
+    con.close()
+    con = swept()
+    assert index._columns(con, "fts") == {"claim", "body"} and "keys" in index._columns(con, "fts_k")
+    assert [h["card_id"] for h in search.search(con, "zebra deploy key", semantic=False)] == ["m-a1"]
+
+
+def test_a_capitalized_verb_before_a_name_does_not_hide_the_name():
+    card("global/a.md", "m-a1", "2026-11-01", "Deployed Heron Analytics to fly.io")
+    q = "Why did Deploy Heron Analytics fail?"
+    assert ("heron", "analytics") in search._names(swept(), q, search.terms(q))
+
+
+def test_a_note_only_main_returns_keeps_its_place():
+    picked = [{"id": i, "type": "project"} for i in "abc"]
+    con = swept()
+    runs = iter([picked, [picked[1], picked[2]]])  # own left out main's first
+    orig = search._take
+    try:
+        search._take = lambda hits, k, floor=0: next(runs)
+        card("global/a.md", "m-a1", "2026-11-01", "zebra port")
+        out = search.search(con, "zebra port", semantic=False)
+    finally:
+        search._take = orig
+    assert [h["id"] for h in out] == ["a", "b", "c"]
+
+
+def test_a_state_question_main_answers_by_meaning_is_answered_by_meaning(monkeypatch):
+    card("global/orm.md", "m-a1", "2026-03-01", "Uses Prisma 5 for data access", extra=" | keys: heron analytics, orm")
+    card(
+        "global/dl.md",
+        "m-a2",
+        "2026-11-20",
+        "HA switched its data layer to Drizzle",
+        "Prisma is gone, Drizzle everywhere.",
+    )
+    con = swept()
+    sha = {c: s for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(sha["m-a2"], 0.61), (sha["m-a1"], 0.50)])
+    hits = search.search(con, "What is the current Heron Analytics ORM?")
+    assert [h["card_id"] for h in hits] == ["m-a2", "m-a1"]  # main finds no newest note by words, so asks by meaning
+
+
+def test_a_state_answer_found_by_keys_leads_what_main_finds_by_meaning(monkeypatch):
+    for i in range(4):
+        card(
+            f"global/k{i}.md",
+            f"m-k{i}",
+            f"2026-0{i + 1}-01",
+            f"Release 4.{i} shipped to customers",
+            extra=" | keys: pelican crm, version",
+        )
+    for i in range(6):
+        card(f"global/z{i}.md", f"m-z{i}", "2026-05-01", f"Unrelated note {i} about the office plants")
+    con = swept()
+    cos = {s: 0.3 if c.startswith("m-k") else 0.6 for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: list(cos.items()))
+    got = [h["card_id"] for h in search.search(con, "What is the current Pelican CRM version?")]
+    assert got[0] == "m-k3" and {f"m-z{i}" for i in range(6)} <= set(got) and len(got) <= 8
+
+
+def test_asked_by_meaning_a_sibling_still_goes_last(monkeypatch):
+    card("global/a.md", "m-a1", "2026-05-01", "Uses Drizzle for data access", extra=" | keys: heron analytics, orm")
+    card("global/e.md", "m-e1", "2026-06-01", "Heron ERP moved to Django 5")
+    card("global/f.md", "m-f1", "2026-04-01", "The data layer was rewritten in spring")
+    con = swept()
+    cos = {s: {"m-e1": 0.7, "m-f1": 0.6, "m-a1": 0.5}[c] for s, c in con.execute("select sha, card_id from chunks")}
+    monkeypatch.setattr(vectors, "lookup", lambda _q: list(cos.items()))
+    got = [h["card_id"] for h in search.search(con, "What is the current Heron Analytics ORM?")]
+    assert got[-1] == "m-e1" and "m-f1" in got
+
+
+def test_the_block_shows_all_main_shows_before_anything_else():
+    card("global/ports.md", "m-a1", "2026-11-01", "Heron listens on port 5433 behind the load balancer", "From 5432.")
+    for i, what in enumerate(
+        [
+            "firewall rule for the listen port is open",
+            "port forward goes through the bastion",
+            "health check hits the listen port",
+            "listen port is HERON_PORT in compose",
+        ]
+    ):
+        card(f"global/n{i}.md", f"m-b{i}", "2026-10-01", f"Heron {what}", "noted")
+    for i in (1, 2):
+        card(
+            f"global/run{i}.md",
+            f"m-x{i}",
+            "2026-09-01",
+            f"Operations runbook part {i}",
+            "Step by step runbook text without the asked words. " * 28,
+            extra=" | keys: heron analytics, port, listen",
+        )
+    con = swept()
+    # what origin/main shows for this prompt, written down from a run of main: three claims with their bodies, a fourth
+    main_shows = [
+        "[m-b3 project 2026-10-01 ",
+        "] Heron listen port is HERON_PORT in compose\nnoted\n",
+        "[m-b2 project 2026-10-01 ",
+        "] Heron health check hits the listen port\nnoted\n",
+        "[m-b0 project 2026-10-01 ",
+        "] Heron firewall rule for the listen port is open\nnoted\n",
+        "[m-a1 project 2026-11-01 ",
+        "] Heron listens on port 5433 behind the load balancer",
+    ]
+    block = search.recall_block(search.search(con, "What port does Heron Analytics listen on?", semantic=False))
+    assert [x for x in main_shows if x not in block] == [] and "keys:" not in block
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "What database does Heron Analytics use?",
+        "Who owns Heron Analytics?",
+        "Describe Heron Analytics",
+        "Can you summarize Heron Analytics for me?",
+        "Remind me what Heron Analytics is",
+    ],
+)
+def test_without_meaning_a_note_naming_the_subject_is_never_hidden(home, q):
+    from mememo import hook
+
+    card("global/heron.md", "m-a1", "2026-11-01", "Heron Analytics runs on PostgreSQL 15", "Primary in eu-west-1.")
+    card("global/heron.md", "m-a2", "2026-11-02", "Heron Analytics is the reporting product, owned by Dana", "Repo x")
+    swept()
+    text, n = hook._prompt({"cwd": str(home), "prompt": q})
+    assert "m-a1" in text and "m-a2" in text and "UNKNOWN" not in text
+
+
+def test_an_extra_shown_without_its_body_comes_back_whole_later_in_the_session(home):
+    from mememo import hook
+
+    for i in range(3):
+        store.add_card("global", f"t{i}", "project", f"Zebra tuning padding {i}", f"Configuration detail {i}")
+    store.add_card(
+        "global",
+        "rt",
+        "project",
+        "Zebra runtime uses Python 3.14",
+        "Runtime flag is PYTHONUTF8=1.",
+        keys="zebra, tuning",
+    )
+    swept()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    first, _ = hook._prompt({**ask, "prompt": "zebra tuning"})
+    assert "Configuration detail 0" in first
+    second, _ = hook._prompt({**ask, "prompt": "Zebra runtime"})
+    assert "PYTHONUTF8=1" in second  # as main shows it: the first prompt gave the runtime claim at most, no body
+
+
+def heron_ports_and_orm():
+    for i, what in enumerate(("listens on port 5433", "opens port 5433 in the firewall", "checks the listen port")):
+        store.add_card("global", f"p{i}", "project", f"Heron Analytics {what}", "noted")
+    body = "Schema lives in db/schema.prisma. Migrate with `make db-migrate`, never on staging."
+    store.add_card(
+        "global", "orm", "project", "Prisma 5 is the data access layer", body, keys="heron analytics, orm, port"
+    )
+    swept()
+
+
+def test_an_extra_shown_as_its_claim_comes_back_only_with_its_body(home):
+    from mememo import hook
+
+    heron_ports_and_orm()
+    ask = {"cwd": str(home), "session_id": "s1"}
+    first, _ = hook._prompt({**ask, "prompt": "What port does Heron Analytics listen on?"})
+    assert "Prisma 5" in first and "make db-migrate" not in first  # an extra, its claim alone
+    hook._prompt({**ask, "prompt": "Which firewall port does Heron Analytics open?"})
+    with open(hook._seen_file("s1")) as f:
+        assert f.read().split().count("0:~" + search.search(swept(), "Prisma 5")[0]["id"]) == 1  # not its claim again
+    second, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})  # only its keys say orm
+    assert "make db-migrate" in second
+    third, _ = hook._prompt({**ask, "prompt": "What ORM does Heron Analytics use?"})
+    assert "Prisma 5" not in third
+
+
+def zebra_runtime():
+    for i in range(3):
+        store.add_card("global", f"t{i}", "project", f"Zebra tuning padding {i}", f"detail {i}")
+    for i in range(2):
+        store.add_card("global", f"r{i}", "project", f"Zebra runtime {i}", f"runtime detail {i}")
+    store.add_card("global", "rt", "project", "Zebra tuning runtime uses Python 3.14", "Runtime flag is PYTHONUTF8=1.")
+    store.add_card("global", "su", "project", "Supplemental runtime setup", "see the runbook", keys="zebra, runtime")
+    swept()
+
+
+def test_prompts_of_one_session_take_turns_on_its_state(home, monkeypatch):
+    import threading
+
+    from mememo import hook
+
+    zebra_runtime()
+    real, inside, go, out, read = hook._marks, threading.Event(), threading.Event(), {}, {}
+
+    def paused(*a):  # B stops right after reading the session state
+        marks = read[threading.current_thread().name] = real(*a)
+        if threading.current_thread().name == "B":
+            inside.set()
+            go.wait(5)
+        return marks
+
+    monkeypatch.setattr(hook, "_marks", paused)
+    ask = {"cwd": str(home), "session_id": "s1"}
+    run = {
+        q: threading.Thread(target=lambda q=q, n=n: out.update({n: hook._prompt({**ask, "prompt": q})[0]}), name=n)
+        for n, q in (("B", "Zebra runtime"), ("A", "zebra tuning"))
+    }
+    run["Zebra runtime"].start()
+    assert inside.wait(5)
+    run["zebra tuning"].start()
+    run["zebra tuning"].join(0.5)
+    go.set()
+    for t in run.values():
+        t.join(10)
+    assert "PYTHONUTF8=1" in out["B"]  # as main shows it to B, which read the state before A
+    assert any(m[0] in "!~" for m in read["A"][0])  # A read the state after B wrote what it showed
+
+
+def test_unreadable_or_unwritable_session_state_still_gives_recall(home, capsys):
+    import stat
+
+    from mememo import hook
+
+    if os.name != "nt" and os.geteuid() == 0:
+        pytest.skip("root writes a read-only file")
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"\x81\x8d\x8f\x90\x9d\xff\xfe")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # bytes no codec reads
+    os.remove(path)
+    with open(path, "w"):
+        pass
+    os.chmod(path, stat.S_IREAD)
+    try:
+        assert "runtime detail 0" in hook._prompt(ask)[0]
+        assert "session write" in capsys.readouterr().err
+    finally:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # not marked when the write failed: it is not lost
+    assert hook._prompt(ask) == ("", 0)
+    os.remove(path)
+    assert "runtime detail 0" in hook._prompt(ask)[0]  # a missing file is an empty session
+
+
+def test_a_session_file_with_a_bad_byte_is_read_as_empty(home, capsys):
+    from mememo import hook
+
+    zebra_runtime()
+    (sha,) = swept().execute("select sha from chunks where claim like 'Zebra tuning runtime%'").fetchone()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"!" + sha[:9].encode() + b"\xff" + sha[9:].encode() + b"\n")  # dropping the byte gives a real mark
+    assert "PYTHONUTF8=1" in hook._prompt({"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"})[0]
+    assert "session read" in capsys.readouterr().err
+
+
+def held(path):
+    """A thread that holds path's lock until the returned event is set."""
+    import threading
+
+    inside, done = threading.Event(), threading.Event()
+
+    def hold():
+        with store._locked(path):
+            inside.set()
+            done.wait(20)
+
+    threading.Thread(target=hold, daemon=True).start()
+    assert inside.wait(5)
+    return done
+
+
+def test_a_lock_waits_for_a_live_holder_and_is_freed_when_one_dies(home):
+    import subprocess
+
+    p = str(home / "f")
+    done = held(p)
+    with pytest.raises(TimeoutError):  # about 2 s: it waits, it does not walk in
+        with store._locked(p):
+            pass
+    done.set()
+    with store._locked(p, wait=5):
+        pass
+    code = (
+        f"import os, sys; sys.path.insert(0, {SRC!r}); from mememo import store; store._locked({p!r}).__enter__();"
+        " print('held', flush=True); os._exit(1)"
+    )
+    assert "held" in subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout
+    with store._locked(p, wait=0):  # the OS freed the dead holder's lock: no stale wait
+        pass
+    with open(p + ".lock", "wb") as f:
+        f.write(b"999999 a token an older build left")
+    with store._locked(p, wait=0):
+        pass
+
+
+def test_a_busy_answer_from_the_os_lock_is_waited_out(home, monkeypatch):
+    import errno
+
+    mod, name = (store.msvcrt, "locking") if os.name == "nt" else (store.fcntl, "flock")
+    real, calls = getattr(mod, name), []
+
+    def once(*a):
+        calls.append(a)
+        if len(calls) == 1:
+            raise PermissionError(errno.EACCES, "held by another")
+        return real(*a)
+
+    monkeypatch.setattr(mod, name, once)
+    with store._locked(str(home / "f")):
+        pass
+    assert len(calls) >= 2
+
+
+def test_a_prompt_that_cannot_lock_its_session_gives_recall_and_marks_nothing(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    done = held(path)
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert not os.path.exists(path)
+    done.set()
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+
+
+def delayed_prompt(monkeypatch, ask, during):
+    """Run a prompt that stops right after reading the session state, call during(), then let it write."""
+    import threading
+
+    from mememo import hook
+
+    real, inside, go = hook._marks, threading.Event(), threading.Event()
+
+    def paused(*a):
+        marks = real(*a)
+        if threading.current_thread().name == "B":
+            inside.set()
+            go.wait(10)
+        return marks
+
+    monkeypatch.setattr(hook, "_marks", paused)
+    out = []
+    b = threading.Thread(target=lambda: out.append(hook._prompt(ask)), name="B")
+    b.start()
+    assert inside.wait(5)
+    during()
+    go.set()
+    b.join(10)
+    monkeypatch.setattr(hook, "_marks", real)
+    assert out  # B ran to the end
+
+
+def test_a_clear_while_a_prompt_holds_the_session_voids_what_it_writes(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    gens = []
+    delayed_prompt(monkeypatch, ask, lambda: gens.append(hook._forget(path)))  # no lock: it does not wait
+    assert hook._generation(path) == gens[-1] and "0:!" in open(path).read()  # B wrote, under the old generation
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert hook._prompt(ask) == ("", 0)
+    assert hook._prompt(ask)[1] == 0
+    delayed_prompt(monkeypatch, ask, lambda: gens.extend((hook._forget(path), hook._forget(path))))  # two clears
+    assert hook._generation(path) == gens[-1] > gens[-2] > gens[-3]
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and hook._prompt(ask) == ("", 0)
+    assert all(m.startswith(f"{gens[-1]}:") for m in open(path).read().split())  # older generations written over
+    assert os.listdir(path + ".clears") == [str(gens[-1])]  # pruned to the newest
+    hook._forget(path)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]  # clears in a row each count
+
+
+def test_a_clear_id_is_never_used_again(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    hook._forget(path), hook._forget(path)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and hook._prompt(ask) == ("", 0)
+    newest = hook._generation(path)
+    os.remove(os.path.join(path + ".clears", str(newest)))  # by hand: what is left is no generation marks were in
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    hook._forget(path)
+    assert hook._generation(path) > newest and "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 5)  # a clock that stands still or steps back
+    assert hook._forget(path) == hook._generation(path) > newest
+
+
+def test_a_clear_that_picked_its_id_first_but_made_it_last_comes_after(home, monkeypatch):
+    from mememo import hook
+
+    path = hook._seen_file("s1")
+    os.makedirs(path + ".clears")
+    real = os.open
+
+    def late(p, *a):  # another clear makes a larger id between this one picking its id and making it
+        if p.endswith(os.sep + "100"):
+            os.close(real(os.path.join(path + ".clears", "200"), *a))
+        return real(p, *a)
+
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 100)
+    monkeypatch.setattr(os, "open", late)
+    assert hook._forget(path) == 201 and hook._generation(path) == 201
+    monkeypatch.setattr(os, "open", real)
+    os.close(real(os.path.join(path + ".clears", "202"), os.O_CREAT | os.O_WRONLY))
+    monkeypatch.setattr(hook.time, "time_ns", lambda: 202)
+    assert hook._forget(path) == 203  # a taken id moves on
+
+
+def test_pruning_never_drops_the_newest_clear(home):
+    import threading
+
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    gens = []
+    clears = threading.Thread(target=lambda: [gens.append(hook._forget(path)) for _ in range(40)])
+    clears.start()
+    while clears.is_alive():
+        hook._prompt(ask)
+    clears.join()
+    assert None not in gens and gens == sorted(set(gens)) and hook._generation(path) == gens[-1]
+    hook._prompt(ask)
+    assert os.listdir(path + ".clears") == [str(gens[-1])]
+
+
+def test_a_generation_that_cannot_be_read_still_gives_recall_and_writes_nothing(home, monkeypatch):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    assert hook._prompt(ask)[1]
+    hook._forget(path)
+    before = open(path, "rb").read()
+    real = os.listdir
+
+    def denied(d):
+        if str(d).endswith(".clears"):
+            raise PermissionError(13, "denied", d)
+        return real(d)
+
+    monkeypatch.setattr(os, "listdir", denied)
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0] and "PYTHONUTF8=1" in hook._prompt(ask)[0]
+    assert open(path, "rb").read() == before and hook._forget(path) is None
+
+
+def test_a_clear_on_a_session_that_never_recalled_makes_one_file(home):
+    from mememo import hook
+
+    hook._session_start({"cwd": str(home), "session_id": "s9", "source": "clear"})
+    path = hook._seen_file("s9")
+    assert os.listdir(os.path.dirname(path)) == ["s9.txt.clears"] and len(os.listdir(path + ".clears")) == 1
+
+
+def test_a_note_file_that_is_gone_gets_no_lock_file(home):
+    cid, path = store.add_card("global", "x", "project", "Kiwi deploys on Fridays", "")
+    with pytest.raises(ValueError):
+        store.link_supersedes(path + ".gone.md", cid, ["m-x"])
+    assert not os.path.exists(path + ".gone.md" + store.KLOCK) and os.path.exists(path + store.KLOCK)
+
+
+def test_a_filesystem_without_locks_still_takes_the_write(home, monkeypatch, capsys):
+    import errno
+
+    def none(fd):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(store, "_grab", none)
+    _, path = store.add_card("global", "x", "project", "Kiwi deploys on Fridays", "")
+    assert "Kiwi deploys" in open(path, encoding="utf-8").read() and "no file locks" in capsys.readouterr().err
+
+
+def test_a_bad_byte_is_written_over(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"\xff\n")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)  # the next prompt reads the marks again
+
+
+def test_a_clear_whose_file_is_removed_by_hand_still_forgets_what_was_shown(home):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    path = hook._seen_file("s1")
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    hook._forget(path)
+    for name in os.listdir(path + ".clears"):
+        os.remove(os.path.join(path + ".clears", name))  # generation 0 again: its marks must be gone too
+    assert "PYTHONUTF8=1" in hook._prompt(ask)[0]
+
+
+def test_a_session_file_with_text_beyond_the_ansi_code_page_is_written_over_as_utf8(home):
+    from mememo import hook  # fails only where the default encoding is not UTF-8, as on Windows
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    gen = hook._forget(path)
+    with open(path, "wb") as f:
+        f.write(f"{gen}:\U0001f600\n0:old\n".encode())
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    assert f"{gen}:\U0001f600" in open(path, encoding="utf-8").read()
+
+
+def test_a_torn_last_mark_is_written_over(home):
+    from mememo import hook
+
+    zebra_runtime()
+    path = hook._seen_file("s1")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "wb") as f:
+        f.write(b"0:!abc")
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    words = open(path, encoding="utf-8").read().split()  # not "abc" in the text: a hash may hold it
+    assert "0:!abc" not in words and all(re.fullmatch(r"\d+:[!~]?[^:]+", w) for w in words)  # none glued on
+
+
+def test_clear_forgets_what_the_session_was_shown(home):
+    from mememo import hook
+
+    zebra_runtime()
+    ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
+    assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
+    hook._session_start({"cwd": str(home), "session_id": "s1", "source": "resume"})
+    assert hook._prompt(ask) == ("", 0)
+    hook._session_start({"cwd": str(home), "session_id": "s1", "source": "clear"})
+    assert "runtime detail 0" in hook._prompt(ask)[0]
+
+
+def test_a_body_that_swaps_the_claims_words_is_not_bare():
+    assert not index._bare("Heron Worker calls Heron API", "Heron API calls Heron Worker.")
+    assert index._bare("Heron Worker calls Heron API", "Heron Worker calls Heron API.")
+    assert not index._bare("Heron Worker calls Heron API", 'The user said on 2026-01-01: "Worker calls Heron API"')
+    claim = "Zebra listens on port 5433"
+    assert index._bare(claim, f'The user said on 2026-01-01: "{claim}"\n{claim}.')  # a quote, then restated
+    assert index._bare("Heron Worker calls Heron API", "Heron Worker. Heron Worker calls Heron API.")
+    assert not index._bare(claim, f"{claim}. Port 5433.")  # a piece is the claim or its start
+    assert not index._bare("Zebra port is 9000 and Heron port is 5433", "Zebra port is 5433")
+    assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra on port 5433"')  # each sentence one run
+    two = "Zebra port is 9000 and Heron port is 5433"
+    for body in ("Zebra port is: 5433", "Zebra port is\n5433", "Zebra: 5433. Heron: 9000."):
+        assert not index._bare(two, body)
+    assert not index._bare("Staging is eu-west-1; prod is us-east-1", "Staging: us-east-1\nProd: eu-west-1")
+    assert index._bare(claim, "Zebra listens\non port 5433")  # a wrapped line goes on with its run
+    for body in ("Zebra port? 5433. Heron port? 9000.", "Zebra port is... 5433", "Zebra port is.\n5433"):
+        assert not index._bare(two, body)
+    assert not index._bare("Staging is eu-west-1; prod is us-east-1", "Staging? us-east-1. Prod? eu-west-1.")
+    assert not index._bare("Owner is Dana. Backup owner is Lee", "Owner is Lee")
+    for multi in ("Staging is eu-west-1; prod is us-east-1", "Owner is Dana. Backup owner is Lee"):
+        assert index._bare(multi, multi) and index._bare(multi, f'The user said on 2026-01-01: "{multi}"')
+
+
+def test_a_near_miss_is_told_by_whole_word_forms_only(monkeypatch):
+    names = {("heron", "analytics"): True}
+    con = swept()
+    monkeypatch.setattr(search, "_names", lambda *a, **k: names)  # the probe needs no notes here
+    _, look = search._naming(
+        con, "What string does Heron Analytics use?", ["string", "heron", "analytics"], False, "fts"
+    )
+    assert look({"lane": "global", "claim": "Heron Analytics streams logs", "body": "", "keys": "", "cos": 0.4})[1]
+    _, look = search._naming(con, "Who owns Heron Analytics?", ["owns", "heron", "analytics"], False, "fts")
+    assert not look(
+        {"lane": "global", "claim": "Heron Analytics is owned by Dana", "body": "", "keys": "", "cos": 0.4}
+    )[1]
+
+
+def test_a_note_with_the_asked_word_in_another_form_is_no_near_miss(monkeypatch):
+    card("global/h.md", "m-a1", "2026-11-02", "Heron Analytics is the reporting product, owned by Dana")
+    card("global/h.md", "m-a2", "2026-11-01", "Heron Analytics runs on PostgreSQL 15")
+    con = swept()
+    monkeypatch.setattr(vectors, "lookup", lambda _q: [(s, 0.45) for (s,) in con.execute("select sha from chunks")])
+    assert "m-a1" in [h["card_id"] for h in search.search(con, "Who owns Heron Analytics?", unknown=True)]
+
+
+def test_the_session_protocol_is_no_longer_than_mains():
+    assert len(search.PROTOCOL) <= 1329 and search.PROTOCOL.count("{cmd}") <= 4  # main lists no fewer notes
+
+
+def test_keys_come_back_when_another_build_indexed_the_file_without_them():
+    card("global/a.md", "m-a1", "2026-01-01", "Uses Prisma 5 as its ORM", extra=" | keys: heron analytics, orm")
+    con = swept()
+    con.execute("update chunks set keys=null")  # what origin/main's sweep of the file leaves
+    index.sweep(con)
+    assert con.execute("select keys from chunks where current=1").fetchone()[0] == "heron analytics, orm"
+    assert con.execute("select count(*) from fts_k where fts_k match 'keys:analytics'").fetchone()[0] == 1
+
+
+def test_keys_stay_indexed_when_another_build_rewrites_the_chunks():
+    card("global/a.md", "m-a1", "2026-01-01", "Uses Prisma 5 as its ORM", extra=" | keys: heron analytics, orm")
+    con = swept()
+    con.executescript(  # what origin/main's rebuild does: fts by hand, chunks emptied and refilled
+        "insert into fts(fts) values('delete-all'); delete from chunks;"
+        "insert into chunks(sha, path, lane, type, card_id, date, claim, body) values('x', 'global/b.md', 'global',"
+        " 'project', 'm-b1', '2026-01-02', 'Zebra listens on port 5433', 'noted');"
+        "insert into fts(rowid, claim, body) select id, claim, body from chunks;"
+    )
+    assert con.execute("select count(*) from fts_k where fts_k match 'prisma'").fetchone()[0] == 0
+    assert con.execute("select count(*) from fts_k where fts_k match 'zebra'").fetchone()[0] == 1
+
+
+def test_add_lists_an_older_version_whose_claim_capitalizes_the_subject(capsys):
+    cli.main(["add", "--claim", "Heron Analytics ORM is Prisma", "--topic", "ha"])
+    cli.main(["add", "--claim", "The Heron Analytics ORM is Drizzle", "--topic", "ha2"])
+    assert "Heron Analytics ORM is Prisma" in capsys.readouterr().out.split("possible older")[-1]
+
+
+def test_a_read_only_index_from_before_keys_still_recalls(home):
+    import stat
+
+    from mememo import hook
+
+    db = os.path.join(home, "index.db")
+    con = sqlite3.connect(db)
+    con.executescript(
+        "create table chunks(id integer primary key, sha text unique, path text, lane text, type text, card_id text,"
+        " supersedes text, date text, src text, claim text, body text, current int default 1,"
+        " superseded int default 0, first_seen real, last_seen real);"
+        "create virtual table fts using fts5(claim, body, content='chunks', content_rowid='id');"
+        "insert into chunks(id, sha, path, lane, type, card_id, date, claim, body) values(1, 's', 'global/a.md',"
+        " 'global', 'project', 'm-a1', '2026-01-01', 'zebra deploy key rotates monthly', 'noted');"
+        "insert into fts(rowid, claim, body) values(1, 'zebra deploy key rotates monthly', 'noted');"
+    )
+    con.close()
+    os.chmod(db, stat.S_IREAD)
+    try:
+        text, n = hook._prompt({"cwd": str(home), "prompt": "zebra deploy key rotates"})
+    finally:
+        os.chmod(db, stat.S_IREAD | stat.S_IWRITE)
+    assert n == 1 and "rotates monthly" in text
+
+
+def test_the_newest_state_answer_keeps_a_slot_beside_older_subject_notes_of_its_file():
+    card("global/p.md", "m-a1", "2025-03-01", "Pelican CRM staging database moved to port 7000")
+    card("global/p.md", "m-a2", "2025-04-01", "Pelican CRM staging cache moved to Redis 7")
+    card("global/p.md", "m-a3", "2026-11-01", "Pelican CRM v3.2 released")
+    hits = search.search(swept(), "What is the current Pelican CRM version on staging?", k=20, semantic=False)
+    assert "m-a3" in [h["card_id"] for h in hits]
+
+
+def test_a_fact_inside_a_captured_quote_is_not_bare():
+    claim = "Zebra listens on port 5433"
+    assert index._bare(claim, "") and index._bare(claim, f"{claim}.")
+    assert not index._bare(claim, 'The user said on 2026-01-01: "port 5433"')  # the claim or its start only
+    assert not index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433; admin port is 9000"')
+    assert not index._bare("X", 'The agent reported on 2026-12-01: "x" and then "b c d"')
+    assert not index._bare("Zebra data directory is /srv/zebra-data", 'The user said on 2026-01-01: "/srv/zebra/data"')
+    assert not index._bare("Zebra data directory is /srv/zebra/data", 'The user said on 2026-01-01: "/srv/Zebra/data"')
+    assert index._bare("Don't deploy zebra on Fridays", 'The user said on 2026-01-01: "don\'t deploy zebra on Fridays"')
+    assert index._bare("Zebra data directory is /srv/zebra/data", 'The user said on 2026-01-01: "zebra data directory"')
+    assert index._bare(claim, 'The user said on 2026-01-01: "Zebra listens on port 5433."\r\n')
+    assert not index._bare("Zebra does not listen on port 5433", "Zebra does listen on port 5433")
+    assert not index._bare("Zebra listens on port 5433", "Zebra doesn't listen on port 5433")
+
+
+def test_slot_keeps_a_repeated_key_and_folds_case():
+    assert store.slot("a, a, b") == ("a", "a")
+    assert store.slot("CAFÉ GRÖSSE, Port") == store.slot("café größe, port") == ("café grösse", "port")
+    assert store.clean_keys(f"a, b, {'x' * 250}, c") == "a, b, c" and not store.slot(f"{'x' * 250}, a, b")
+
+
+def test_the_digest_lists_all_notes_only_when_no_file_was_cut():
+    card("global/a.md", "m-a1", "2026-01-01", "short older note")
+    card("global/a.md", "m-a2", "2026-01-02", "second note in a")
+    card("global/z.md", "m-a3", "2025-01-01", "L" * 300)
+    con = swept()
+    for budget in range(2000, 4000, 7):
+        text = search.digest(con, "global", budget=budget)
+        assert not ("more files" in text and "All other live notes" in text), budget
 
 
 def test_state_question_without_a_subject_uses_the_lane():
@@ -463,7 +1665,17 @@ def test_same_day_notes_order_by_creation_time():
     con = swept()
     cli.main(["supersede", old, con.execute("select card_id from chunks where claim='giraffe'").fetchone()[0]])
     assert "v1.1" in search.search(con, "rocket latest version")[0]["claim"]
-    assert "v1.1" in search.digest(con, "global") and "v1.0" not in search.digest(con, "global")
+    index_part = search.digest(con, "global").split("All other live notes")[0]
+    assert "v1.1" in index_part and "v1.0" not in index_part
+
+
+def test_small_memory_digest_lists_every_live_note_but_not_replaced_ones():
+    card("global/db.md", "m-a1", "2026-01-01", "pelican runs PostgreSQL 14")
+    card("global/db.md", "m-a2", "2026-01-02", "pelican listens on port 6432")
+    card("global/up.md", "m-a3", "2026-02-01", "pelican runs PostgreSQL 16", supersedes="m-a1")
+    text = search.digest(swept(), "global")
+    assert "port 6432" in text and "PostgreSQL 16" in text and "PostgreSQL 14" not in text
+    assert "All other live notes" not in search.digest(swept(), "global", budget=len(text) - 200)
 
 
 def test_add_with_supersedes_saves_even_if_the_index_is_broken(home):
