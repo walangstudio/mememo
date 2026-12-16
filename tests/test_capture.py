@@ -2439,6 +2439,73 @@ def test_a_purge_another_drain_is_holding_off_keeps_pending_events_for_the_next(
     assert len(os.listdir(capture._path("spool"))) == 1
 
 
+def test_a_purge_whose_drain_stops_at_a_locked_file_keeps_the_old_prompts_behind_it(monkeypatch):
+    for i, text in enumerate(["zebra locked", "zebra behind it"]):
+        capture._spool(prompt_event(capture.time.time() - 8 * 86400 + i, text))
+    d = capture._path("spool")
+    for n in os.listdir(d):
+        os.utime(os.path.join(d, n), (1, 1))
+    locked, real = [True], open
+
+    def scanner(p, *a, **k):
+        if locked[0] and p.startswith(d):
+            raise PermissionError("locked by a scanner")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(capture, "open", scanner, raising=False)
+    capture.purge(capture._db(limit=0))
+    assert len(os.listdir(d)) == 2
+    locked[0] = False
+    capture.purge(capture._db(limit=0))
+    assert os.listdir(d) == []
+    rows = capture._db().execute("select status from turns").fetchall()
+    assert [r[0] for r in rows] == ["gone", "gone"]  # applied, then blanked: their places stay
+
+
+def test_an_applied_file_windows_would_not_remove_still_goes_after_seven_days():
+    capture._spool(prompt_event(capture.time.time(), "zebra applied secret"))
+    name = os.listdir(capture._path("spool"))[0]
+    p = os.path.join(capture._path("spool"), name)
+    text = open(p, encoding="utf-8").read()
+    con = capture._db()
+    with open(p, "w", encoding="utf-8") as f:  # applied, but the file outlived its removal
+        f.write(text)
+    os.utime(p, (1, 1))
+    with capture.store._locked(capture._path("spool"), wait=1):  # no drain here: the purge alone decides
+        capture.purge(con)
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_the_session_start_purge_applies_only_a_hooks_share_of_a_backlog():
+    capture.set_mode("review")
+    capture._db().close()
+    for i in range(120):
+        capture._spool(prompt_event(capture.time.time() + i, f"zebra note {i}", session=f"b{i}"))
+    capture.notice()
+    assert capture._db(limit=0).execute("select count(*) from turns").fetchone()[0] == 100
+    assert len(os.listdir(capture._path("spool"))) == 20
+
+
+def test_a_bad_file_given_up_on_is_not_logged_again_by_every_drain():
+    con = capture._db()
+    with open(os.path.join(spool_dir(), f"{capture.time.time_ns():020d}-1.json"), "w") as f:
+        f.write("{not json")
+    name = os.listdir(capture._path("spool"))[0]
+    capture._set_meta(con, spool_fail=capture.json.dumps({name: 0}))
+    capture._drain(con)
+    capture._drain(con)
+    assert not os.path.exists(capture._path("hook.log")) or "set aside" not in open(capture._path("hook.log")).read()
+
+
+def test_the_reply_before_a_turn_is_not_sent_once_it_is_past_seven_days():
+    turn("remember zebra listens on port 5433", reply="The zebra secret reply.")
+    age("1", 8 * 86400)
+    turn("and the zebra staging port is 6543")
+    con = capture._db()
+    r = con.execute("select * from turns order by ts desc").fetchone()
+    assert capture._before(con, r) == ""
+
+
 def test_a_purge_another_drain_is_holding_off_still_removes_old_files_given_up_on():
     capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra stuck"))
     name = os.listdir(capture._path("spool"))[0]

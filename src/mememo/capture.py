@@ -333,7 +333,8 @@ def _drain(con, limit=None):
             _log(f"spool waits: {e}")
             break
         except ValueError as e:  # not an event: kept aside, not retried forever
-            _set_aside(con, p, e)
+            if name not in given_up:  # already logged and marked
+                _set_aside(con, p, e)
     if not events:
         return
     try:
@@ -416,18 +417,20 @@ def _waiting(con, since_ns):
         return False
     fails = _fails(con)
     for n in names:
-        if (
-            n.endswith(".json")
-            and fails.get(n) != 0
-            and not con.execute(
-                "select 1 from turns where src=? union all select 1 from stops where src=?", (n, n)
-            ).fetchone()
-        ):
+        if n.endswith(".json") and fails.get(n) != 0 and not _applied(con, n):
             return True
         with contextlib.suppress(OSError):  # a hook that died mid-write leaves one for good: only a minute counts
             if n.endswith(".tmp") and time.time() - os.path.getmtime(os.path.join(_path("spool"), n)) < 60:
                 return True
     return False
+
+
+def _applied(con, name):
+    return bool(
+        con.execute(
+            "select 1 from turns where src=? union all select 1 from stops where src=?", (name, name)
+        ).fetchone()
+    )
 
 
 def _fails(con):
@@ -663,18 +666,16 @@ def _attach(con, session):
         )
 
 
-def purge(con, everything=False):
+def purge(con, everything=False, limit=None):
     """Delete messages nothing needs any more, really: secure_delete, then VACUUM and a truncating checkpoint.
 
     A turn that a new or waiting proposal refers to stays. everything=True (capture off) ignores the 7 days."""
     con.execute("pragma secure_delete=on")
     cut = time.time() + 1 if everything else time.time() - 7 * 86400
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
-    drained = False  # every event applied first: an old prompt keeps its place as a blank turn, not as a file
-    if not everything:
+    if not everything:  # every event applied first: an old prompt keeps its place as a blank turn, not as a file
         with contextlib.suppress(OSError, TimeoutError), store._locked(_path("spool"), wait=0):
-            _drain(con)
-            drained = True
+            _drain(con, limit)  # a hook's share: what is left stays pending, kept below
     con.execute("begin immediate")  # a turn and its stops go together
     try:
         if everything:  # capture off: every message goes now
@@ -701,8 +702,8 @@ def purge(con, everything=False):
     fails = _fails(con)
     with contextlib.suppress(OSError):  # past 7 days a file goes; one not applied yet goes once it is, as a blank turn
         for name in os.listdir(_path("spool")):
-            if not (everything or drained) and name.endswith(".json") and fails.get(name) != 0:
-                continue  # another drain is applying it: the next purge
+            if not everything and name.endswith(".json") and fails.get(name) != 0 and not _applied(con, name):
+                continue  # not applied yet (busy, or a file still opening): it goes once it is
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
                     _remove(os.path.join(_path("spool"), name))
@@ -719,9 +720,9 @@ def purge(con, everything=False):
         con.execute(f"pragma busy_timeout={wait}")
 
 
-def purge_daily(con):
+def purge_daily(con, limit=None):
     if time.time() - float(_meta(con, "purged_at") or 0) > 86400 or _meta(con, "compact") == "1":
-        purge(con)
+        purge(con, limit=limit)
 
 
 def _calls_today(con):
@@ -908,8 +909,8 @@ def _fail(con, table, ids, drop):
 def _before(con, r):
     prev = con.execute(
         "select reply from turns where session=? and ts<(select ts from turns where id=?) and reply is not null"
-        " order by ts desc limit 1",
-        (r["session"], r["id"]),
+        " and ts>? order by ts desc limit 1",  # past the 7 days: kept only for a proposal, never sent to a model
+        (r["session"], r["id"], time.time() - 7 * 86400),
     ).fetchone()
     return prev[0][-600:] if prev else ""
 
@@ -1542,7 +1543,7 @@ def notice():
     try:
         con = _db(timeout=0, limit=50)  # SessionStart is a hook: it never waits on capture.db
         try:
-            purge_daily(con)  # the seven-day limit holds whether capture is on or off
+            purge_daily(con, limit=50)  # the seven-day limit holds whether capture is on or off
             n = con.execute("select count(*) from items where status='waiting'").fetchone()[0]
         finally:
             con.close()
