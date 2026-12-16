@@ -2513,6 +2513,52 @@ def test_an_applied_reply_file_windows_would_not_remove_goes_with_its_stop_after
     assert os.listdir(d) == []
 
 
+def test_a_purge_that_cannot_list_the_spool_once_deletes_no_pending_file(monkeypatch):
+    capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra pending"))
+    d = capture._path("spool")
+    os.utime(os.path.join(d, os.listdir(d)[0]), (1, 1))
+    con = capture._db(limit=0)
+    real, calls = os.listdir, []
+
+    def flaky(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("busy for a moment")
+        return real(path)
+
+    with capture.store._locked(d, wait=1):
+        monkeypatch.setattr(capture.os, "listdir", flaky)
+        capture.purge(con)
+        monkeypatch.setattr(capture.os, "listdir", real)
+    assert len(os.listdir(d)) == 1
+
+
+def test_no_other_drain_applies_events_while_a_purge_decides_what_is_pending(monkeypatch):
+    now = capture.time.time()
+    capture._spool({"kind": "stop", "session": "d", "started": now - 8 * 86400, "reply": "zebra private reply"})
+    d = capture._path("spool")
+    os.utime(os.path.join(d, os.listdir(d)[0]), (1, 1))
+    con = capture._db(limit=0)
+    real, applied = os.listdir, []
+
+    def racing(path):  # another hook's drain runs at the moment the purge reads the spool
+        if not applied:
+            applied.append(None)
+            remove, capture._remove = capture._remove, lambda p: None  # Windows keeps the files
+            try:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    capture._drain(capture._db(timeout=0, limit=0))
+            finally:
+                capture._remove = remove
+            applied[0] = REAL_CONNECT(capture._path("capture.db")).execute("select count(*) from stops").fetchone()[0]
+        return real(path)
+
+    with capture.store._locked(d, wait=1):
+        monkeypatch.setattr(capture.os, "listdir", racing)
+        capture.purge(con)
+    assert applied == [0]  # it waits for the purge: what the purge read as pending is still pending
+
+
 def test_the_reply_before_a_turn_is_not_sent_once_it_is_past_seven_days():
     turn("remember zebra listens on port 5433", reply="The zebra secret reply.")
     age("1", 8 * 86400)
