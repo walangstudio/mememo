@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1335,7 +1336,8 @@ def test_a_torn_last_mark_is_written_over(home):
         f.write(b"0:!abc")
     ask = {"cwd": str(home), "session_id": "s1", "prompt": "Zebra runtime"}
     assert hook._prompt(ask)[1] and hook._prompt(ask) == ("", 0)
-    assert not any(m.endswith(":!abc") for m in open(path, encoding="utf-8").read().split())  # a hash may hold "abc"
+    words = open(path, encoding="utf-8").read().split()  # not "abc" in the text: a hash may hold it
+    assert "0:!abc" not in words and all(re.fullmatch(r"\d+:[!~]?[^:]+", w) for w in words)  # none glued on
 
 
 def test_clear_forgets_what_the_session_was_shown(home):
