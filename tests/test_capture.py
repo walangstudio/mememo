@@ -792,8 +792,13 @@ def test_prose_replacement_is_proposed_for_review_only_and_says_so():
     )
 
 
-def age(sql_where, seconds, params=()):
-    capture._db().execute(f"update turns set ts=ts-? where {sql_where}", (seconds, *params))
+def age(sql_where, seconds, params=()):  # a turn and its reply grow old together
+    con = capture._db()
+    con.execute(
+        f"update stops set started=started-? where src in (select reply_src from turns where {sql_where})",
+        (seconds, *params),
+    )
+    con.execute(f"update turns set ts=ts-? where {sql_where}", (seconds, *params))
 
 
 def test_short_corrections_are_not_acknowledgements():
@@ -2005,3 +2010,81 @@ def test_a_finding_on_a_reply_that_later_moves_goes_stale():
     )
     apply_all(con, [{**prompt_event(now - 10, "release zebra 2.0"), "src": "c"}])
     assert con.execute("select status from items").fetchone()[0] == "stale"
+
+
+def test_a_reply_days_late_for_its_prompt_survives_the_seven_day_purge():
+    con, now = capture._db(), capture.time.time()
+    apply_all(con, [{**prompt_event(now - 8 * 86400, "old zebra prompt"), "src": "a"}])
+    apply_all(con, [stop_event(now - 2 * 86400, "Noted zebra port.", "d")])  # sits on the old turn for now
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 2 * 86400 - 5, "remember zebra uses port 9"), "src": "c"}])
+    assert rows == [("remember zebra uses port 9", "Noted zebra port.")]
+    capture.purge(con)  # the blanked turn holds no stop now: it goes
+    assert con.execute("select count(*) from turns where status='gone'").fetchone()[0] == 0
+
+
+def test_migrated_replies_of_the_same_moment_stay_with_their_turns():
+    con, now = capture._db(), capture.time.time()
+    con.executescript(
+        "drop index turns_src; drop index turns_session; alter table turns drop column src;"
+        " alter table turns drop column reply_src; drop table stops; pragma user_version=7;"
+    )
+    for user, reply in (("first zebra", "first reply"), ("second zebra", "second reply")):
+        con.execute(
+            "insert into turns(session, lane, ts, user, reply, status) values('d', 'global', ?, ?, ?, 'done')",
+            (now - 100, user, reply),
+        )
+    con.close()
+    con = capture._db()
+    apply_all(con, [{**prompt_event(now - 10, "third zebra"), "src": "c"}])
+    assert [r[0] for r in con.execute("select reply from turns where ts<? order by id", (now - 50,))] == [
+        "first reply",
+        "second reply",
+    ]
+
+
+def test_a_finding_gone_stale_during_its_settlement_stays_stale():
+    con = capture._db()
+    con.execute("insert into items(turn, kind, claim, status, key) values(1, 'state_change', 'zebra', 'stale', 'k')")
+    iid = con.execute("select id from items").fetchone()[0]
+    capture._settle(con, iid, "new", [], [], "")
+    assert con.execute("select status from items").fetchone()[0] == "stale"
+
+
+def test_a_turn_back_on_its_own_reply_keeps_what_was_found_in_it():
+    con, now = capture._db(), capture.time.time()
+    apply_all(
+        con,
+        [
+            {**prompt_event(now - 50, "zebra status please"), "src": "a"},
+            stop_event(now - 45, "Done. Pushed zebra 2.0.", "b"),
+        ],
+    )
+    turn_id = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, quote, status, key) values(?, 'state_change', 'zebra 2.0 pushed',"
+        " 'Pushed zebra 2.0', 'waiting', 'k')",
+        (turn_id,),
+    )
+    apply_all(con, [stop_event(now - 9, "Looked at the heron logs.", "d")])  # its prompt is late: on A for now
+    apply_all(con, [{**prompt_event(now - 10, "check heron"), "src": "c"}])
+    assert con.execute("select status from items").fetchone()[0] == "waiting"
+
+
+def test_a_turn_deleted_at_seven_days_while_still_running_takes_its_reply_with_it():
+    con, now = capture._db(), capture.time.time()
+    cut = now - 7 * 86400
+    apply_all(
+        con,
+        [{**prompt_event(cut - 600, "remember zebra uses port 9"), "src": "a"}, stop_event(cut - 590, "Noted.", "b")],
+    )
+    first = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, status, key) values(?, 'new_fact', 'zebra port', 'waiting', 'k')",
+        (first,),
+    )
+    apply_all(con, [{**prompt_event(cut - 10, "deploy zebra"), "src": "c"}])
+    apply_all(con, [stop_event(cut + 7200, "Done. Deployed zebra to prod.", "d")])  # began after the cut, hours ago
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 5, "zebra again"), "src": "e"}])
+    assert rows == [("remember zebra uses port 9", "Noted."), ("zebra again", None)]

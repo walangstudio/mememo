@@ -522,12 +522,27 @@ def _targets(con, session):
         "select id, ts, user, status, reply, reply_src from turns where session=? order by ts, coalesce(src, ''), id",
         (session,),
     ).fetchall()
-    times, targets = [t["ts"] for t in turns], []
+    times, ids, targets = [t["ts"] for t in turns], {t["id"] for t in turns}, []
     for stop in con.execute("select src, started, reply from stops where session=? order by started, src", (session,)):
+        if stop["src"].startswith("migrated-"):  # settled before stops existed: it stays with its turn
+            if int(stop["src"][9:]) in ids:
+                targets.append((stop, int(stop["src"][9:])))
+            continue
         i = bisect.bisect_right(times, stop["started"])
         if i:
             targets.append((stop, turns[i - 1]["id"]))
     return turns, targets
+
+
+def _drop_gone(con, cut):
+    """Delete blanked turns older than cut that no stop belongs to any more."""
+    n = 0
+    for (session,) in con.execute("select distinct session from turns where status='gone' and ts<?", (cut,)).fetchall():
+        turns, targets = _targets(con, session)
+        held = {turn for _, turn in targets}
+        gone = [(t["id"],) for t in turns if t["status"] == "gone" and t["ts"] < cut and t["id"] not in held]
+        n += con.executemany("delete from turns where id=?", gone).rowcount
+    return n
 
 
 def _drop_turns(con, where, args, older):
@@ -557,11 +572,14 @@ def _attach(con, session):
         if t["status"] == "gone" or (stop and t["reply_src"] == stop["src"]) or not (stop or t["reply_src"]):
             continue
         if stop is None or started.get(t["reply_src"], 0) > stop["started"]:
-            # it held a reply that belongs to a later prompt: what was found in that reply goes with it
-            con.execute(
-                "update items set status='stale' where turn=? and kind='state_change' and status in ('new','waiting')",
+            # it held a reply that belongs to a later prompt: what was found in that reply goes with it, what was
+            # found in the reply it goes back to stays
+            for item in con.execute(
+                "select id, quote from items where turn=? and kind='state_change' and status in ('new','waiting')",
                 (t["id"],),
-            )
+            ).fetchall():
+                if not (stop and _quoted(item["quote"] or "", stop["reply"])):
+                    con.execute("update items set status='stale' where id=?", (item["id"],))
         if stop is None:  # back to what its prompt alone made it
             con.execute(
                 "update turns set reply=null, reply_src=null, status=case when ?='' then 'skip' else status end"
@@ -592,21 +610,21 @@ def purge(con, everything=False):
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
     con.execute("begin immediate")  # a turn and its stops go together
     try:
-        fresh = time.time() - 3600  # a stop this new may still be waiting for its late prompt
-        n = _drop_turns(con, f"ts<? and {needed}", (cut,), fresh)
+        if everything:  # capture off: every message goes now
+            n = _drop_turns(con, needed, (), float("inf"))
+        else:  # its text goes; its place in time stays while a stop belongs to it, so no stop moves to the turn before
+            blank = "update turns set user='', reply=null, reply_src=null, status='gone' where status!='gone' and ts<?"
+            n = con.execute(f"{blank} and {needed}", (cut,)).rowcount
+            n += con.execute(f"{blank} and status='skip'", (time.time() - 86400,)).rowcount
         n += con.execute(
             "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
         ).rowcount
-        # a skipped turn keeps its place, without text, until the 7 days: a stop it holds for a late prompt stays put
-        n += con.execute(
-            "update turns set reply=null, reply_src=null, status='gone' where status='skip' and ts<?",
-            (time.time() - 86400,),
-        ).rowcount
-        n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
+        n += con.execute(  # a stop lives 7 days, longer only as the reply of a turn kept for a waiting proposal
             "delete from stops where started<? and src not in"
             " (select reply_src from turns where reply_src is not null)",
             (cut,),
         ).rowcount
+        n += _drop_gone(con, cut)
         con.execute("commit")
     except BaseException:
         with contextlib.suppress(sqlite3.OperationalError):
@@ -1080,7 +1098,7 @@ def verify(res, cands, notes):
 def _settle(con, iid, op, targets, keep, hold, near=()):
     status, near = ("dropped", targets) if op == "duplicate" else ("waiting", near)
     con.execute(
-        "update items set status=?, op=?, targets=?, keep=?, hold=?, near=? where id=?",
+        "update items set status=?, op=?, targets=?, keep=?, hold=?, near=? where id=? and status!='stale'",
         (status, op, json.dumps(targets), json.dumps(keep), hold, json.dumps(list(near)), iid),
     )
 
