@@ -1857,7 +1857,7 @@ def test_a_run_does_not_wait_for_a_file_already_applied_that_cannot_be_removed(m
     assert capture.run(runner=Fake()) != "spool"
 
 
-def test_a_migration_that_meets_a_busy_database_is_tried_again():
+def test_a_migration_that_meets_a_busy_database_is_tried_again(monkeypatch):
     import sqlite3
 
     con = capture._db()
@@ -1866,12 +1866,78 @@ def test_a_migration_that_meets_a_busy_database_is_tried_again():
         " alter table turns drop column reply_src; drop table stops; pragma user_version=7;"
     )
     con.close()
-    other = sqlite3.connect(capture._path("capture.db"), isolation_level=None)
-    other.execute("begin exclusive")
+    real = sqlite3.connect
+
+    class Busy(sqlite3.Connection):
+        def execute(self, sql, *a):
+            if "add column src" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, *a)
+
+    monkeypatch.setattr(capture.sqlite3, "connect", lambda *a, **k: real(*a, factory=Busy, **k))
     with pytest.raises(sqlite3.OperationalError):
-        capture._db(timeout=0)
-    other.execute("rollback")
-    other.close()
+        capture._db()
+    monkeypatch.setattr(capture.sqlite3, "connect", real)
     con = capture._db()
     assert con.execute("pragma user_version").fetchone()[0] == capture.SCHEMA_VERSION
     assert "src" in [r[1] for r in con.execute("pragma table_info(turns)")]
+
+
+def test_a_time_that_is_not_a_number_is_set_aside():
+    with open(os.path.join(spool_dir(), "00000000000000000001-1.json"), "w") as f:
+        f.write('{"kind": "stop", "session": "s1", "started": NaN, "reply": "x"}')
+    turn("zebra listens on port 5433", reply="Done.")
+    assert [tuple(r) for r in capture._db().execute("select user, reply from turns")] == [
+        ("zebra listens on port 5433", "Done.")
+    ]
+    assert os.listdir(capture._path("spool")) == ["00000000000000000001-1.json.bad"]
+
+
+def test_session_start_does_not_wait_on_a_held_spool():
+    capture._db().close()
+    with capture.store._locked(capture._path("spool")):
+        started = capture.time.perf_counter()
+        capture.notice()
+        assert capture.time.perf_counter() - started < 1
+
+
+def test_a_purge_keeps_a_fresh_reply_that_waits_for_its_late_prompt():
+    con, now = capture._db(), capture.time.time()
+    old = now - 2 * 86400
+    apply_all(con, [{**prompt_event(old, ""), "status": "skip", "src": "a"}, stop_event(old + 1, "Looked.", "b")])
+    apply_all(con, [stop_event(now - 1, "Zebra is at 2.0.", "d")])  # not finished work: the old turn stays skip
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 5, "release zebra"), "src": "c"}])
+    assert rows == [("release zebra", "Zebra is at 2.0.")]
+    assert con.execute("select count(*) from stops").fetchone()[0] == 1
+
+
+def test_a_hook_that_saw_capture_on_before_an_off_and_on_adds_nothing():
+    capture._db().close()
+    made = capture.time.time_ns()  # the hook read the mode here, then paused
+    cli.main(["capture", "off"])
+    cli.main(["capture", "on"])
+    capture._spool(prompt_event(10.0, "zebra private prompt"), made)
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+    assert os.listdir(capture._path("spool")) == []
+    turn("zebra listens on port 5433", reply=None)  # made after: kept
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 1
+
+
+def test_a_reply_that_moves_during_the_analysis_leaves_no_finding_on_the_old_turn():
+    now = capture.time.time()
+    con = capture._db()
+    apply_all(con, [{**prompt_event(now - 50, "zebra status please"), "src": "a"}])
+    apply_all(con, [stop_event(now - 9, "Done. Pushed zebra 2.0 and merged the PR.", "d")])
+
+    def haiku(batch):
+        apply_all(capture._db(), [{**prompt_event(now - 10, "release zebra 2.0"), "src": "c"}])  # its late prompt
+        return [
+            {"n": t["n"], "kind": "state_change", "claim": "zebra 2.0 was pushed", "quote": "Pushed zebra 2.0"}
+            for t in batch
+            if t["agent_reply"]
+        ]
+
+    capture.run(runner=Fake(haiku=haiku), force=True)
+    first = con.execute("select id from turns where src='a'").fetchone()[0]
+    assert con.execute("select count(*) from items where turn=?", (first,)).fetchone()[0] == 0

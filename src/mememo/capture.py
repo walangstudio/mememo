@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -167,13 +168,23 @@ def _log(line):
         f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} capture {line}\n")
 
 
-def get_mode():
+def _mode_file():
     try:
         with open(_path("capture.mode"), encoding="utf-8") as f:
-            m = f.read().strip()
+            return (f.read().split() + ["", ""])[:2]
     except OSError:
-        return "off"
+        return ["off", ""]
+
+
+def get_mode():
+    m = _mode_file()[0]
     return m if m in MODES else "off"
+
+
+def _on_since():
+    """When capture was last turned on (ns): an event a hook made before it belongs to a time capture was off."""
+    since = _mode_file()[1]
+    return int(since) if since.isdigit() else 0
 
 
 def set_mode(mode):
@@ -182,8 +193,9 @@ def set_mode(mode):
         with contextlib.suppress(OSError):
             os.remove(_path("capture.mode"))
         return
+    since = _on_since() if get_mode() != "off" else time.time_ns()
     with open(_path("capture.mode"), "w", encoding="utf-8") as f:
-        f.write(mode)
+        f.write(f"{mode} {since}")
 
 
 _KEY_TAIL = re.compile(r"\[REDACTED\](?:(?!\[REDACTED\])[\s\S]){0,9000}?-----END [A-Z ]{0,30}PRIVATE KEY-----")
@@ -239,11 +251,12 @@ def _db(timeout=5, limit=None):
     return con
 
 
-def _spool(event):
-    """Hooks never wait on capture.db: each event is one file, renamed into place whole, applied by the next _db()."""
+def _spool(event, made=None):
+    """Hooks never wait on capture.db: each event is one file, renamed into place whole, applied by the next _db().
+    Named by made, when its hook saw capture on, so a capture off and on while it was writing still drops it."""
     d = _path("spool")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    name = os.path.join(d, f"{time.time_ns():020d}-{os.getpid()}")
+    name = os.path.join(d, f"{made or time.time_ns():020d}-{os.getpid()}")
     with open(os.open(name + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
         json.dump(event, f)  # the owner only, like capture.db
         f.flush()
@@ -264,6 +277,8 @@ def _drain(con, limit=None):
     for name in names[:limit]:
         p = os.path.join(d, name)
         try:
+            if not name.split("-")[0].isdigit():
+                raise ValueError("not a spool name")
             with open(p, encoding="utf-8") as f:
                 events.append((name, _event(json.load(f))))
         except FileNotFoundError:  # another _db() applied it
@@ -286,14 +301,24 @@ def _drain(con, limit=None):
     try:
         if get_mode() != "off":  # read under the write lock: capture off, which purges after it, cannot be undone
             touched = set()
+            since = _on_since()
             for name, e in list(events):
+                if int(name.split("-")[0]) < since:  # made while capture was off: dropped with the rest
+                    continue
                 con.execute("savepoint one")
                 try:
                     if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, {**e, "src": name}):
                         touched.add(e["session"])
                 except sqlite3.OperationalError:
                     raise
-                except Exception as err:  # this event alone cannot be stored: it must not stop the rest
+                except (
+                    sqlite3.IntegrityError,
+                    sqlite3.DataError,
+                    sqlite3.InterfaceError,
+                    OverflowError,
+                    ValueError,
+                ) as err:
+                    # this event alone cannot be stored: it must not stop the rest
                     con.execute("rollback to one")
                     events.remove((name, e))
                     _set_aside(os.path.join(d, name), err)
@@ -327,6 +352,8 @@ def _event(e):
                 e[k].encode("utf-8")  # a lone surrogate
             elif t != (bool, int):
                 e[k] = float(e[k])  # an integer too large for SQLite
+                if not math.isfinite(e[k]):  # NaN is stored as NULL, and no time compares with it
+                    raise OverflowError(f"{k} is not a time")
     except (UnicodeError, OverflowError) as err:
         raise ValueError(f"not storable: {err}") from None
     return e
@@ -411,6 +438,7 @@ def clean(raw):
 
 
 def record_prompt(data):
+    made = time.time_ns()
     if os.environ.get(GUARD) or get_mode() == "off":
         return
     typed = _typed(data.get("prompt") or "")
@@ -428,7 +456,8 @@ def record_prompt(data):
             "user": text,
             "status": "new" if text else "skip",
             "suspect": long,
-        }
+        },
+        made,
     )
     with contextlib.suppress(sqlite3.OperationalError):  # busy: the turn waits in the spool, the prompt does not
         _db(timeout=0, limit=50).close()
@@ -442,6 +471,7 @@ def _add_turn(con, e):
 
 
 def on_stop(data):
+    made = time.time_ns()
     if os.environ.get(GUARD) or get_mode() == "off":
         return
     reply = store.redact(plain(data.get("last_assistant_message") or ""))[-3000:]
@@ -452,7 +482,8 @@ def on_stop(data):
             "session": data.get("session_id") or "",
             "started": data.get("hook_started") or time.time(),
             "reply": reply,
-        }
+        },
+        made,
     )
     try:
         con = _db(timeout=0)  # busy: the reply waits in the spool; this hook never waits on capture.db
@@ -492,14 +523,18 @@ def _targets(con, session):
     return turns, targets
 
 
-def _drop_turns(con, where, args):
-    """Delete turns, and the stops that belong to them: a stop left behind would go to the turn before."""
+def _drop_turns(con, where, args, older):
+    """Delete turns, and the stops before older that belong to them: a stop left behind would go to the turn before.
+    A newer one only sits there until its late prompt arrives and takes it."""
     gone = {}
     for r in con.execute(f"select id, session from turns where {where}", args):
         gone.setdefault(r["session"], set()).add(r["id"])
     for session, ids in gone.items():
         _, targets = _targets(con, session)
-        con.executemany("delete from stops where src=?", [(stop["src"],) for stop, turn in targets if turn in ids])
+        con.executemany(
+            "delete from stops where src=?",
+            [(stop["src"],) for stop, turn in targets if turn in ids and stop["started"] < older],
+        )
     return con.execute(f"delete from turns where {where}", args).rowcount
 
 
@@ -542,15 +577,24 @@ def purge(con, everything=False):
     con.execute("pragma secure_delete=on")
     cut = time.time() + 1 if everything else time.time() - 7 * 86400
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
-    n = _drop_turns(con, f"ts<? and {needed}", (cut,))
-    n += con.execute(
-        "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
-    ).rowcount
-    n += _drop_turns(con, "status='skip' and ts<?", (time.time() - 86400,))
-    n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
-        "delete from stops where started<? and src not in (select reply_src from turns where reply_src is not null)",
-        (cut,),
-    ).rowcount
+    con.execute("begin immediate")  # a turn and its stops go together
+    try:
+        n = _drop_turns(con, f"ts<? and {needed}", (cut,), cut)
+        n += con.execute(
+            "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
+        ).rowcount
+        day = time.time() - 86400
+        n += _drop_turns(con, "status='skip' and ts<?", (day,), day)
+        n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
+            "delete from stops where started<? and src not in"
+            " (select reply_src from turns where reply_src is not null)",
+            (cut,),
+        ).rowcount
+        con.execute("commit")
+    except BaseException:
+        with contextlib.suppress(sqlite3.OperationalError):
+            con.execute("rollback")
+        raise
     with contextlib.suppress(OSError):  # nothing in the spool outlives the 7 days, everything goes with capture off
         for name in os.listdir(_path("spool")):
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
@@ -560,12 +604,13 @@ def purge(con, everything=False):
     if n:
         _set_meta(con, compact=1)
     if _meta(con, "compact") == "1":
-        con.execute("pragma busy_timeout=500")
+        wait = con.execute("pragma busy_timeout").fetchone()[0]  # a hook's connection does not wait: neither here
+        con.execute(f"pragma busy_timeout={min(wait, 500)}")
         with contextlib.suppress(sqlite3.OperationalError):  # another process is reading: the next purge tries again
             con.execute("vacuum")
             if con.execute("pragma wal_checkpoint(truncate)").fetchone()[0] == 0:
                 _set_meta(con, compact=0)
-        con.execute("pragma busy_timeout=5000")
+        con.execute(f"pragma busy_timeout={wait}")
 
 
 def purge_daily(con):
@@ -803,6 +848,13 @@ def _step1(con, runner):
         for it in out["items"]:
             try:
                 if isinstance(it, dict) and it.get("n") in by:
+                    if (
+                        it.get("kind") not in USER_KINDS
+                        and con.execute(
+                            "select reply is not ? from turns where id=?", (by[it["n"]]["reply"], it["n"])
+                        ).fetchone()[0]
+                    ):  # its reply moved to a late prompt during the call: found there, not here
+                        continue
                     _make_item(con, by[it["n"]], it)
             except Exception as e:  # one odd item must not cost the rest of the batch
                 _log(f"item skipped: {type(e).__name__}: {e}")
@@ -1375,10 +1427,16 @@ def listing(con):
 def notice():
     if not os.path.exists(_path("capture.db")):
         return ""
-    con = _db()
-    purge_daily(con)  # the seven-day limit holds whether capture is on or off
-    n = con.execute("select count(*) from items where status='waiting'").fetchone()[0]
-    con.close()
+    try:
+        con = _db(timeout=0, limit=50)  # SessionStart is a hook: it never waits on capture.db
+        try:
+            purge_daily(con)  # the seven-day limit holds whether capture is on or off
+            n = con.execute("select count(*) from items where status='waiting'").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.OperationalError as e:
+        _log(f"notice waits: {e}")
+        return ""
     if not n:
         return ""
     return (
