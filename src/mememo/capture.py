@@ -312,9 +312,10 @@ def _drain(con, limit=None):
         names = sorted(n for n in os.listdir(d) if n.endswith(".json"))  # a session's events: in the order made
     except FileNotFoundError:
         return
-    given_up = {n for n, t in _fails(con).items() if t == 0}  # they must not use up a hook's share
+    given_up = {n for n, t in _fails(con).items() if t == 0} & set(names)
+    share = [n for n in names if n not in given_up][:limit]  # given up: tried every time, outside a hook's share
     events = []
-    for name in [n for n in names if n not in given_up][:limit]:
+    for name in sorted(given_up.union(share)):
         p = os.path.join(d, name)
         try:
             if not (name.split("-")[0].isascii() and name.split("-")[0].isdigit()):
@@ -324,6 +325,8 @@ def _drain(con, limit=None):
         except FileNotFoundError:  # another _db() applied it
             continue
         except OSError as e:  # open by a scanner: wait, so order holds
+            if name in given_up:  # _attach places it whenever it opens
+                continue
             if _failing_for(con, name) > 3600:
                 _set_aside(con, p, e)  # no one could open it for an hour: it must not hold up every turn after it
                 continue
@@ -406,14 +409,16 @@ def _event(e):
 def _waiting(con, since_ns):
     """An event made before since_ns is not in capture.db yet, so its turn's reply may still move: a published file
     not applied (one applied but not removable is in), or one a live hook is still writing."""
+    on = f"{_on_since():020d}"  # made before capture was last turned on: dropped, never applied
     try:
-        names = [n for n in os.listdir(_path("spool")) if n < f"{since_ns:020d}"]
+        names = [n for n in os.listdir(_path("spool")) if on <= n < f"{since_ns:020d}"]
     except OSError:
         return False
+    fails = _fails(con)
     for n in names:
         if (
             n.endswith(".json")
-            and not _failed(con, n)
+            and fails.get(n) != 0
             and not con.execute(
                 "select 1 from turns where src=? union all select 1 from stops where src=?", (n, n)
             ).fetchone()
@@ -433,11 +438,6 @@ def _fails(con):
     except (sqlite3.Error, ValueError, OSError):
         return {}
     return {n: t for n, t in fails.items() if n in have} if isinstance(fails, dict) else {}
-
-
-def _failed(con, name):
-    """Drains gave up on it (unopenable for an hour, or not an event) but could not move it aside either."""
-    return _fails(con).get(name) == 0
 
 
 def _failing_for(con, name):
@@ -670,6 +670,11 @@ def purge(con, everything=False):
     con.execute("pragma secure_delete=on")
     cut = time.time() + 1 if everything else time.time() - 7 * 86400
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
+    drained = False  # every event applied first: an old prompt keeps its place as a blank turn, not as a file
+    if not everything:
+        with contextlib.suppress(OSError, TimeoutError), store._locked(_path("spool"), wait=0):
+            _drain(con)
+            drained = True
     con.execute("begin immediate")  # a turn and its stops go together
     try:
         if everything:  # capture off: every message goes now
@@ -693,12 +698,11 @@ def purge(con, everything=False):
         with contextlib.suppress(sqlite3.OperationalError):
             con.execute("rollback")
         raise
-    with contextlib.suppress(OSError):  # nothing in the spool outlives the 7 days, everything goes with capture off
+    fails = _fails(con)
+    with contextlib.suppress(OSError):  # past 7 days a file goes; one not applied yet goes once it is, as a blank turn
         for name in os.listdir(_path("spool")):
-            # an event still to apply stays: it marks where its turn begins, so its stop does not land on the turn
-            # before. Applied, it is blanked with the rest
-            if not everything and name.endswith(".json") and not _failed(con, name):
-                continue
+            if not (everything or drained) and name.endswith(".json") and fails.get(name) != 0:
+                continue  # another drain is applying it: the next purge
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
                     _remove(os.path.join(_path("spool"), name))
@@ -732,15 +736,15 @@ def _lock_fresh(p):
         return False
 
 
-_ELIGIBLE = (
-    "t.status='new' and t.tries<? and (t.reply is not null or (t.ts<? and (t.ts<?"
+_ELIGIBLE = (  # older than the 7 days: the purge blanks it, never sent to a model
+    "t.status='new' and t.ts>? and t.tries<? and (t.reply is not null or (t.ts<? and (t.ts<?"
     " or exists (select 1 from turns n where n.session=t.session and n.ts>t.ts))))"
 )
 
 
 def _eligible_args():
     now = time.time()
-    return MAX_TRIES, now - DUE_AGE, now - ORPHAN_AGE
+    return now - 7 * 86400, MAX_TRIES, now - DUE_AGE, now - ORPHAN_AGE
 
 
 def _meta(con, key):

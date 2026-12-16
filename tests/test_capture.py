@@ -961,9 +961,9 @@ def test_card_and_body_carry_the_day_the_turn_was_said(home):
     before = capture.time.time() - 40 * 86400
     old, _ = store.add_card("global", "zebra", "project", "The zebra service listens on port 5433", "b", at=before)
     turn("The zebra service listens on port 6543 now")
-    age("1=1", 30 * 86400)
+    age("1=1", 5 * 86400)  # older turns are never analysed: the purge blanks them
     capture.run(settle([old]))
-    said = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 30 * 86400))
+    said = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 5 * 86400))
     capture.apply(capture._db(), items("waiting")[0]["id"])
     text = open(os.path.join(store.mem_root(), *items("applied")[0]["path"].split("/")), encoding="utf-8").read()
     assert f"date: {said}" in text and f"on {said}:" in text
@@ -971,12 +971,12 @@ def test_card_and_body_carry_the_day_the_turn_was_said(home):
 
 def test_an_old_fact_accepted_late_does_not_hide_a_newer_note_or_newer_prose(home):
     newer = seed_note("The zebra service listens on port 7000")
-    day = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 10 * 86400))
+    day = capture.time.strftime("%Y-%m-%d", capture.time.localtime(capture.time.time() - 3 * 86400))
     path = os.path.join(store.mem_root(), "global", "zebra-notes.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("---\ndescription: zebra notes\n---\n" + day + " The zebra staging port is 5433 on host acme-1.\n")
     turn("The zebra service listens on port 6543 now")
-    age("1=1", 30 * 86400)
+    age("1=1", 5 * 86400)
     capture.run(settle([newer, "global/zebra-notes.md"]))
     assert "not saved" in capture.apply(capture._db(), items("waiting")[0]["id"])
     assert items("stale") and not items("applied")
@@ -1613,9 +1613,7 @@ def test_old_spool_files_go_after_seven_days():
     p = os.path.join(capture._path("spool"), spooled()[0]["src"])
     old = capture.time.time() - 8 * 86400
     os.utime(p, (old, old))
-    capture.purge(capture._db(limit=0))
-    assert len(os.listdir(capture._path("spool"))) == 1  # not applied yet: it still marks where its turn begins
-    capture.purge(capture._db())  # applied, then blanked with the rest
+    capture.purge(capture._db(limit=0))  # the purge applies it first, then blanks it with the rest
     assert os.listdir(capture._path("spool")) == []
     assert b"zebra secret from long ago" not in raw_bytes()
 
@@ -1643,6 +1641,8 @@ def test_a_purge_with_a_backlog_keeps_an_old_prompt_so_its_stop_finds_it():
     capture._spool({"kind": "stop", "session": "d", "started": now - 60, "reply": "Deployed for intervening prompt."})
     con = capture._db()
     assert con.execute("select reply from turns where id=?", (first,)).fetchone()[0] == "original reply"
+    held = con.execute("select status, ts from turns where id!=?", (first,)).fetchall()
+    assert [(r[0], round(r[1])) for r in held] == [("gone", round(now - 8 * 86400))]  # the stop's turn, blanked
 
 
 @pytest.mark.parametrize("version", [6, 7])
@@ -1887,7 +1887,7 @@ def test_an_event_sqlite_cannot_take_is_set_aside(text):
 
 def test_a_run_waits_for_a_prompt_a_hook_is_still_writing_but_not_for_a_dead_one():
     capture._db().close()
-    p = os.path.join(spool_dir(), "00000000000000000001-1.tmp")
+    p = os.path.join(spool_dir(), f"{capture.time.time_ns():020d}-1.tmp")
     open(p, "w").close()
     assert capture.run(runner=Fake()) == "spool"
     old = capture.time.time() - 120
@@ -2397,5 +2397,83 @@ def test_files_given_up_on_do_not_use_up_a_hooks_share(monkeypatch):
         capture._spool(prompt_event(capture.time.time() + i, f"zebra note {i}"))
     names = sorted(os.listdir(capture._path("spool")))
     capture._set_meta(con, spool_fail=capture.json.dumps({n: 0 for n in names[:2]}))
-    capture._drain(con, limit=1)
-    assert [r[0] for r in con.execute("select user from turns")] == ["zebra note 2"]
+    capture._drain(con, limit=1)  # the share goes to note 2; the given up ones are tried as well, and open now
+    assert sorted(r[0] for r in con.execute("select user from turns")) == [
+        "zebra note 0",
+        "zebra note 1",
+        "zebra note 2",
+    ]
+
+
+def test_a_file_given_up_on_is_applied_once_it_opens_and_does_not_hold_up_the_rest_meanwhile(monkeypatch):
+    con = capture._db()
+    capture._spool(prompt_event(10.0, "zebra prompt a"))
+    capture._spool(prompt_event(20.0, "zebra prompt b"))
+    stuck, later = sorted(os.listdir(capture._path("spool")))
+    capture._set_meta(con, spool_fail=capture.json.dumps({stuck: 0}))
+    real, locked = open, [True]
+
+    def scanner(p, *a, **k):
+        if locked[0] and p.endswith(stuck):
+            raise PermissionError("locked by a scanner")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(capture, "open", scanner, raising=False)
+    capture._drain(con)
+    assert [r[0] for r in con.execute("select user from turns")] == ["zebra prompt b"]
+    locked[0] = False  # the scanner lets go
+    capture._spool({"kind": "stop", "session": "d", "started": 15.0, "reply": "the reply to a"})
+    capture._drain(con)
+    rows = con.execute("select user, reply from turns order by ts").fetchall()
+    assert [tuple(r) for r in rows] == [("zebra prompt a", "the reply to a"), ("zebra prompt b", None)]
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_a_purge_another_drain_is_holding_off_keeps_pending_events_for_the_next(monkeypatch):
+    capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra pending"))
+    p = os.path.join(capture._path("spool"), os.listdir(capture._path("spool"))[0])
+    os.utime(p, (1, 1))
+    con = capture._db(limit=0)
+    with capture.store._locked(capture._path("spool"), wait=1):
+        capture.purge(con)
+    assert len(os.listdir(capture._path("spool"))) == 1
+
+
+def test_a_purge_another_drain_is_holding_off_still_removes_old_files_given_up_on():
+    capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra stuck"))
+    name = os.listdir(capture._path("spool"))[0]
+    os.utime(os.path.join(capture._path("spool"), name), (1, 1))
+    con = capture._db(limit=0)
+    capture._set_meta(con, spool_fail=capture.json.dumps({name: 0}))
+    with capture.store._locked(capture._path("spool"), wait=1):
+        capture.purge(con)
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_capture_off_empties_the_spool_even_while_another_drain_holds_it():
+    capture.set_mode("review")
+    capture._spool(prompt_event(capture.time.time(), "zebra pending secret"))
+    con = capture._db(limit=0)
+    with capture.store._locked(capture._path("spool"), wait=1):
+        capture.purge(con, everything=True)
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_a_turn_older_than_seven_days_is_never_sent_for_analysis():
+    capture.set_mode("review")
+    turn("remember zebra listens on port 5433", reply="Noted.")
+    age("1", 8 * 86400)
+    fake = Fake(haiku=find("zebra"))
+    capture._step1(capture._db(), fake)
+    assert fake.calls == []
+
+
+def test_a_run_does_not_wait_for_an_event_from_before_capture_was_turned_on(monkeypatch):
+    capture.set_mode("review")
+    capture._spool(prompt_event(capture.time.time(), "zebra from the old generation"))
+    capture.set_mode("off")
+    capture.set_mode("review")
+    monkeypatch.setattr(capture, "_remove", lambda p: None)  # Windows refused both remove and emptying
+    capture._db().close()
+    assert len(os.listdir(capture._path("spool"))) == 1
+    assert capture.run(runner=Fake()) != "spool"
