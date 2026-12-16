@@ -33,7 +33,7 @@ User said on 2026-09-25: "the lighthouse staging database moved again, now to po
 
 Plain markdown (for example imported Claude topic files) works too: it is chunked by paragraph.
 
-Layout under `~/.mememo` (`MEMEMO_HOME`): `memory/global/`, `memory/repos/<owner>/<repo>/`, `memory/dirs/<slug>/`, `index.db` (rebuildable), `live/` (known checkouts and last checks), `capture.db` (queued turns and proposals), `history/`, `hook.log`.
+Layout under `~/.mememo` (`MEMEMO_HOME`): `memory/global/`, `memory/repos/<owner>/<repo>/`, `memory/dirs/<slug>/`, `index.db` (rebuildable), `live/` (known checkouts and last checks), `capture.db` (queued turns and proposals), `spool/` (turns not yet in `capture.db`), `history/`, `hook.log`.
 
 ## Install
 
@@ -66,9 +66,9 @@ mememo review            # list; then: review accept|reject <numbers|all>, revie
 mememo capture status | run | auto | off
 ```
 
-Off by default. Needs the `claude` CLI signed in to a subscription: waiting turns go through Haiku (is there a correction, fact, rule or finished work?) and Sonnet (which old note does it replace?), at most 40 calls a day. Your messages and the end of the agent's replies are stored in `capture.db` (readable by the owner only on Linux and macOS) with secrets redacted and control characters removed.
+Off by default. Needs the `claude` CLI signed in to a subscription: waiting turns go through Haiku (is there a correction, fact, rule or finished work?) and Sonnet (which old note does it replace?), at most 40 calls a day. Your messages and the end of the agent's replies are stored in `capture.db` (readable by the owner only on Linux and macOS) with secrets redacted and control characters removed. Hooks never wait on `capture.db`: each message is first written, already redacted, as one file in `spool/`, and moved into `capture.db` when it is free, so many agents at once, or a long purge, lose no turn and slow no prompt.
 
-- Deletion: messages older than 7 days are deleted, checked at most once a day at session start (also with capture off), after agent replies while capture is on, and by `capture status` and `review`. A message that a waiting proposal refers to stays until you accept or reject that proposal. `mememo capture off` deletes every other message and every rejected, known or undone proposal at once; deleted rows are overwritten and the file is compacted, so the text is not left in `capture.db` or its `-wal` file. Notes you accepted stay in `memory/` and `history/`.
+- Deletion: messages older than 7 days are deleted, checked at most once a day at session start (also with capture off), after agent replies while capture is on, and by `capture status` and `review`. A message that a waiting proposal refers to stays until you accept or reject that proposal. The deletion first applies every message still waiting in `spool/`, so an old one is blanked like the rest and is never sent for analysis; one that cannot be applied yet (another process is applying it, or it is still locked) stays until it is. Files a hook left half-written or that could not be read (`.bad`) go after 7 days. `mememo capture off` deletes everything in `spool/`, every other message and every rejected, known or undone proposal at once; deleted rows are overwritten and the file is compacted, so the text is not left in `capture.db` or its `-wal` file. Notes you accepted stay in `memory/` and `history/`.
 
 - Every proposal carries a verbatim quote, and code checks that it is in the turn. Pasted blocks, system text and messages from other agents are never evidence.
 - `auto` saves a project fact only when the note is your whole message, word for word, and replaces at most one note. A reworded fact waits. Rules, preferences, anything touching them, the agent's own reports ("merged", "released") and doubtful matches always wait.
