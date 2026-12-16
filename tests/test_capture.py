@@ -1459,27 +1459,73 @@ def test_a_held_database_loses_no_turn_and_keeps_the_prompt_fast(monkeypatch):
 REAL_CONNECT = capture.sqlite3.connect
 
 
-def test_an_event_applied_twice_is_one_turn_with_one_reply():
-    capture._spool(
-        {
-            "kind": "prompt",
-            "session": "d",
-            "lane": "global",
-            "ts": 5.0,
-            "user": "zebra uses port 9",
-            "status": "new",
-            "suspect": False,
-        }
-    )
-    capture._spool({"kind": "stop", "session": "d", "started": 6.0, "reply": "Done. Pushed zebra."})
-    events = [
-        json.load(open(os.path.join(capture._path("spool"), n))) for n in sorted(os.listdir(capture._path("spool")))
-    ]
+def prompt_event(ts, user, session="d"):
+    return {
+        "kind": "prompt",
+        "session": session,
+        "lane": "global",
+        "ts": ts,
+        "user": user,
+        "status": "new",
+        "suspect": False,
+    }
+
+
+def spooled():
+    d = capture._path("spool")
+    return [{**json.load(open(os.path.join(d, n))), "src": n} for n in sorted(os.listdir(d)) if n.endswith(".json")]
+
+
+def test_an_event_applied_again_changes_nothing_even_after_later_ones():
+    capture._spool(prompt_event(5.0, "zebra uses port 9"))
+    capture._spool({"kind": "stop", "session": "d", "started": 6.0, "reply": "older answer"})
+    capture._spool({"kind": "stop", "session": "d", "started": 7.0, "reply": "Done. Pushed zebra."})
+    events = spooled()
     con = capture._db()
-    for e in events:  # a second _db() that read the files before the first removed them
+    for e in events[:2]:  # applied, but its file could not be removed: the next drain applies it again
         (capture._add_turn if e["kind"] == "prompt" else capture._add_reply)(con, e)
-    rows = con.execute("select user, reply, status from turns").fetchall()
-    assert [tuple(r) for r in rows] == [("zebra uses port 9", "Done. Pushed zebra.", "new")]
+    rows = con.execute("select user, reply from turns").fetchall()
+    assert [tuple(r) for r in rows] == [("zebra uses port 9", "Done. Pushed zebra.")]
+
+
+def test_prompts_with_the_same_time_are_two_turns():
+    capture._spool(prompt_event(5.0, "zebra uses port 9"))
+    capture._spool(prompt_event(5.0, "heron uses port 10"))
+    assert [r[0] for r in capture._db().execute("select user from turns order by id")] == [
+        "zebra uses port 9",
+        "heron uses port 10",
+    ]
+
+
+def test_a_reply_goes_to_the_newest_prompt_before_it_whatever_order_they_arrived_in():
+    con = capture._db()
+    capture._add_turn(con, {**prompt_event(20.0, "second zebra prompt"), "src": "b"})
+    capture._add_turn(con, {**prompt_event(10.0, "first zebra prompt"), "src": "a"})  # published late
+    capture._add_reply(con, {"session": "d", "started": 30.0, "reply": "answer to the second", "src": "c"})
+    rows = con.execute("select user, reply from turns order by ts").fetchall()
+    assert [tuple(r) for r in rows] == [("first zebra prompt", None), ("second zebra prompt", "answer to the second")]
+
+
+def test_capture_off_empties_a_spool_file_it_cannot_remove(monkeypatch):
+    monkeypatch.setattr(capture.sqlite3, "connect", lambda *a, timeout=5, **k: REAL_CONNECT(*a, timeout=0, **k))
+    t = held_db(0.5)
+    turn("zebra secret plan on port 3", reply=None)
+    t.join()
+    monkeypatch.setattr(capture.sqlite3, "connect", REAL_CONNECT)
+    real = os.remove
+
+    def locked(p):  # Windows: another process has it open
+        if "spool" in str(p):
+            raise PermissionError(13, "in use")
+        real(p)
+
+    monkeypatch.setattr(capture.os, "remove", locked)
+    cli.main(["capture", "off"])
+    d = capture._path("spool")
+    assert all(open(os.path.join(d, n)).read() == "" for n in os.listdir(d))
+    monkeypatch.setattr(capture.os, "remove", real)
+    cli.main(["capture", "on"])
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
 
 
 def test_a_broken_spool_file_is_set_aside_and_the_rest_applied():
@@ -1501,3 +1547,72 @@ def test_turning_capture_off_drops_what_waits_in_the_spool(monkeypatch):
     cli.main(["capture", "off"])
     assert os.listdir(capture._path("spool")) == []
     assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+
+
+def test_no_reply_is_lost_whatever_order_prompts_and_stops_arrive_in():
+    import itertools
+
+    events = [
+        {**prompt_event(10.0, "first zebra prompt"), "src": "a"},
+        {"kind": "stop", "session": "d", "started": 11.0, "reply": "answer one", "src": "b"},
+        {**prompt_event(20.0, "second zebra prompt"), "src": "c"},
+        {"kind": "stop", "session": "d", "started": 21.0, "reply": "answer two", "src": "d"},
+        {"kind": "stop", "session": "d", "started": 22.0, "reply": "answer two, final", "src": "e"},
+    ]
+    for order in itertools.permutations(events):
+        capture.purge(capture._db(), everything=True)
+        con = capture._db()
+        for e in order + order[:2]:  # and some applied twice
+            (capture._add_turn if e["kind"] == "prompt" else capture._add_reply)(con, e)
+        rows = con.execute("select user, reply from turns order by ts").fetchall()
+        assert [tuple(r) for r in rows] == [
+            ("first zebra prompt", "answer one"),
+            ("second zebra prompt", "answer two, final"),
+        ], order
+
+
+def test_a_spool_file_that_cannot_be_opened_yet_holds_back_the_ones_after_it(monkeypatch):
+    capture._spool(prompt_event(10.0, "first zebra prompt"))
+    capture._spool({"kind": "stop", "session": "d", "started": 11.0, "reply": "answer one"})
+    real, first = open, spooled()[0]["src"]
+
+    def scanned(p, *a, **k):  # an antivirus scanner has the prompt open
+        if str(p).endswith(first):
+            raise PermissionError(13, "in use")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr("builtins.open", scanned)
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 0
+    monkeypatch.setattr("builtins.open", real)
+    rows = capture._db().execute("select user, reply from turns").fetchall()
+    assert [tuple(r) for r in rows] == [("first zebra prompt", "answer one")]
+
+
+def test_a_prompt_drains_a_bounded_backlog():
+    for i in range(60):
+        capture._spool(prompt_event(float(i), f"zebra fact {i}", session=f"b{i}"))
+    capture.record_prompt({"session_id": "x", "cwd": os.getcwd(), "prompt": "one more zebra fact on port 5"})
+    assert capture._db(timeout=0, limit=0).execute("select count(*) from turns").fetchone()[0] == 50
+    assert capture._db().execute("select count(*) from turns").fetchone()[0] == 61
+
+
+def test_old_spool_files_go_after_seven_days():
+    capture._spool(prompt_event(1.0, "zebra secret from long ago"))
+    p = os.path.join(capture._path("spool"), spooled()[0]["src"])
+    old = capture.time.time() - 8 * 86400
+    os.utime(p, (old, old))
+    capture.purge(capture._db(limit=0))
+    assert os.listdir(capture._path("spool")) == []
+
+
+def test_a_home_from_an_earlier_build_of_this_version_is_upgraded():
+    con = capture._db()
+    con.executescript(
+        "drop index turns_src; alter table turns drop column src; alter table turns drop column reply_src;"
+        " drop table stops; pragma user_version=7;"
+    )
+    con.close()
+    turn("zebra listens on port 5433", reply="Done. Noted.")
+    rows = capture._db().execute("select user, reply from turns").fetchall()
+    assert [tuple(r) for r in rows] == [("zebra listens on port 5433", "Done. Noted.")]
+    assert os.listdir(capture._path("spool")) == []

@@ -53,7 +53,7 @@ _CLOSE = re.compile(r"</[A-Za-z]\w*[-_][\w-]*\s*>")
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 ORPHAN_AGE = 6 * 3600  # a reply-less newest turn this old is not a running task any more
-SCHEMA_VERSION = 7  # also bump when store's secret patterns change: stored text is cleaned again
+SCHEMA_VERSION = 8  # also bump when store's secret patterns change: stored text is cleaned again
 MIGRATE = (
     "alter table items add column unclear int default 0",
     "alter table items add column near text default '[]'",
@@ -61,16 +61,21 @@ MIGRATE = (
     "alter table turns add column user_done int default 0",
     "alter table items add column evidence text default ''",
     "alter table items add column keys text",
+    "alter table turns add column src text",
+    "alter table turns add column reply_src text",
+    "create unique index if not exists turns_src on turns(src)",
 )
 SCHEMA = """
 create table if not exists turns(id integer primary key, session text, lane text, ts real, user text, reply text,
-  status text default 'new', tries int default 0, suspect int default 0, user_done int default 0);
+  status text default 'new', tries int default 0, suspect int default 0, user_done int default 0, src text,
+  reply_src text);
 create table if not exists items(id integer primary key, turn int, ts real, date text, lane text, kind text,
   who text, type text, claim text, quote text, key text unique, status text default 'new', op text,
   targets text default '[]', keep text default '[]', hold text default '', tries int default 0, token text,
   card text, path text, unclear int default 0, near text default '[]', evidence text default '', keys text);
 create table if not exists calls(day text primary key, n int);
 create table if not exists meta(k text primary key, v text);
+create table if not exists stops(src text primary key, session text, started real, reply text);
 """
 
 ONE = """You triage turns between a developer and a coding agent for a long-term memory. Return an item for a turn only if it holds one of:
@@ -204,7 +209,7 @@ def _upgrade(con):
 _REMATCH = "update items set status='new', tries=0, op=null, targets='[]', keep='[]', near='[]'"
 
 
-def _db(timeout=5):
+def _db(timeout=5, limit=None):
     os.makedirs(store.home(), exist_ok=True)
     if os.name != "nt" and not os.path.exists(
         _path("capture.db")
@@ -220,7 +225,11 @@ def _db(timeout=5):
                 con.execute(ddl)
         _upgrade(con)
     con.execute("pragma synchronous=off")  # a lost last turn after a power cut is fine
-    _drain(con)
+    try:  # one drain at a time: a second one replaying an event between two later ones would undo them
+        with store._locked(_path("spool"), wait=timeout):
+            _drain(con, limit)
+    except (OSError, TimeoutError) as e:  # the drain holding it, or the next _db(), applies what waits
+        _log(f"spool waits: {e}")
     return con
 
 
@@ -231,36 +240,50 @@ def _spool(event):
     name = os.path.join(d, f"{time.time_ns():020d}-{os.getpid()}")
     with open(os.open(name + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
         json.dump(event, f)  # the owner only, like capture.db
+        f.flush()
+        os.fsync(f.fileno())  # never an empty event after a power cut: a lost prompt would hand its reply to the last
     os.replace(name + ".tmp", name + ".json")
 
 
-def _drain(con):
-    """Apply spooled events oldest first, each once; a busy database leaves the rest for the next _db()."""
+def _drain(con, limit=None):
+    """Apply spooled events oldest first, each once; a busy database, or a file that cannot be opened yet, leaves the
+    rest for the next _db(). limit bounds what one call applies, so a prompt never pays for a long backlog."""
     d = _path("spool")
     try:
-        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))  # a session's events: in the order made
     except FileNotFoundError:
         return
     off = get_mode() == "off"
-    for name in names:
+    for name in names[:limit]:
         p = os.path.join(d, name)
         try:
             if not off:
                 with open(p, encoding="utf-8") as f:
                     event = json.load(f)
-                (_add_turn if event["kind"] == "prompt" else _add_reply)(con, event)
+                (_add_turn if event["kind"] == "prompt" else _add_reply)(con, {**event, "src": name})
         except FileNotFoundError:  # another _db() applied it
             continue
-        except sqlite3.OperationalError as e:  # busy: an event applied after a later one of its session would be lost
+        except (sqlite3.OperationalError, OSError) as e:  # busy, or open by a scanner: the order must hold, so wait
             _log(f"spool waits: {e}")
-            return
-        except (OSError, ValueError, KeyError, TypeError) as e:  # unreadable for good: kept aside, not retried forever
+            with contextlib.suppress(OSError):
+                if isinstance(e, sqlite3.OperationalError) or time.time() - os.path.getmtime(p) < 3600:
+                    return
+            # a file no one could open for an hour is set aside, so it cannot hold up every turn after it
             _log(f"spool {name} set aside: {type(e).__name__}: {e}")
             with contextlib.suppress(OSError):
                 os.replace(p, p + ".bad")
             continue
-        with contextlib.suppress(OSError):
+        except (ValueError, KeyError, TypeError) as e:  # not an event: kept aside, not retried forever
+            _log(f"spool {name} set aside: {type(e).__name__}: {e}")
+            with contextlib.suppress(OSError):
+                os.replace(p, p + ".bad")
+            continue
+        try:
             os.remove(p)
+        except OSError:  # applied again later, which src makes a no-op; with capture off its text must go now
+            if off:
+                with contextlib.suppress(OSError), open(p, "w"):
+                    pass
 
 
 def plain(s):
@@ -313,15 +336,15 @@ def record_prompt(data):
         }
     )
     with contextlib.suppress(sqlite3.OperationalError):  # busy: the turn waits in the spool, the prompt does not
-        _db(timeout=0).close()
+        _db(timeout=0, limit=50).close()
 
 
 def _add_turn(con, e):
-    con.execute(  # applied twice when two _db() race: the same session and time is the same turn
-        "insert into turns(session, lane, ts, user, status, suspect) select ?,?,?,?,?,?"
-        " where not exists (select 1 from turns where session=? and ts=?)",
-        (e["session"], e["lane"], e["ts"], e["user"], e["status"], e["suspect"], e["session"], e["ts"]),
+    con.execute(  # a file applied but not removed is applied again: src makes it a no-op
+        "insert or ignore into turns(session, lane, ts, user, status, suspect, src) values(?,?,?,?,?,?,?)",
+        (e["session"], e["lane"], e["ts"], e["user"], e["status"], e["suspect"], e["src"]),
     )
+    _attach(con, e["session"])
 
 
 def on_stop(data):
@@ -352,22 +375,43 @@ def on_stop(data):
 
 
 def _add_reply(con, e):
-    row = con.execute(
-        "select id, status, reply from turns where session=? and ts<=? order by id desc limit 1",
-        (e["session"], e["started"]),
-    ).fetchone()
-    if row:  # applied twice, it changes nothing: the reply is the same
-        reply = e["reply"]
-        status, finished = row["status"], bool(DONE.search(reply))
+    con.execute(
+        "insert or ignore into stops(src, session, started, reply) values(?,?,?,?)",
+        (e["src"], e["session"], e["started"], e["reply"]),
+    )
+    _attach(con, e["session"])
+
+
+def _attach(con, session):
+    """Each reply goes to the newest prompt made before its stop began, whatever order they arrived in: worked out
+    again whole, so a prompt that arrives late takes back its reply from the turn before it. Same state, same result."""
+    turns = con.execute(
+        "select id, ts, status, reply, reply_src from turns where session=? order by ts, id", (session,)
+    ).fetchall()
+    best = {}
+    for stop in con.execute("select src, started, reply from stops where session=? order by src", (session,)):
+        before = [t for t in turns if t["ts"] <= stop["started"]]
+        if before:  # none yet: it waits for its prompt
+            best[before[-1]["id"]] = stop  # the newest stop of a turn wins
+    for t in turns:
+        stop = best.get(t["id"])
+        if stop is None:
+            if t["reply_src"]:  # held a reply that belongs to a later prompt
+                con.execute("update turns set reply=null, reply_src=null where id=?", (t["id"],))
+            continue
+        if t["reply_src"] == stop["src"]:
+            continue
+        reply = stop["reply"]
+        status, finished = t["status"], bool(DONE.search(reply))
         # a skipped message with finished work in the reply stays, so only state_change can come from it
         if status == "skip" and finished:
             status = "new"
         # analysed before its reply came: only the finished work is left to find, the user side is done
-        reopen = status == "done" and finished and reply != row["reply"]
+        reopen = status == "done" and finished and reply != t["reply"]
         con.execute(
-            "update turns set reply=?, status=?, user_done=user_done or ?, tries=case when ? then 0 else tries end"
-            " where id=?",
-            (reply, "new" if reopen else status, int(reopen), int(reopen), row["id"]),
+            "update turns set reply=?, reply_src=?, status=?, user_done=user_done or ?,"
+            " tries=case when ? then 0 else tries end where id=?",
+            (reply, stop["src"], "new" if reopen else status, int(reopen), int(reopen), t["id"]),
         )
 
 
@@ -383,11 +427,16 @@ def purge(con, everything=False):
         "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
     ).rowcount
     n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
-    with contextlib.suppress(OSError):  # a hook that died mid-write, or an event set aside: the same 7 days
+    n += con.execute(  # settled: no prompt still on its way can take it, and no turn holds it, or it is that old
+        "delete from stops where started<? or (started<? and src not in"
+        " (select reply_src from turns where reply_src is not null))",
+        (cut, time.time() - 3600),
+    ).rowcount
+    with contextlib.suppress(OSError):  # nothing in the spool outlives the 7 days, everything goes with capture off
         for name in os.listdir(_path("spool")):
-            p = os.path.join(_path("spool"), name)
-            if not name.endswith(".json") and os.path.getmtime(p) < cut:
-                os.remove(p)
+            with contextlib.suppress(OSError):  # one file in use does not keep the rest
+                if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
+                    os.remove(os.path.join(_path("spool"), name))
     _set_meta(con, purged_at=time.time())
     if n:
         _set_meta(con, compact=1)
