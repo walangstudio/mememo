@@ -64,6 +64,8 @@ MIGRATE = (
     "alter table turns add column src text",
     "alter table turns add column reply_src text",
     "create unique index if not exists turns_src on turns(src)",
+    "create index if not exists turns_session on turns(session, ts)",
+    "create index if not exists stops_session on stops(session)",
 )
 SCHEMA = """
 create table if not exists turns(id integer primary key, session text, lane text, ts real, user text, reply text,
@@ -196,6 +198,7 @@ def _upgrade(con):
             con.execute("pragma secure_delete=on")
             con.create_function("clean", 1, lambda s: s and store.redact(_KEY_TAIL.sub("[REDACTED]", s)))
             con.execute("update turns set user=clean(user), reply=clean(reply)")
+            con.execute("update stops set reply=clean(reply)")
             con.execute("update items set claim=clean(claim), quote=clean(quote), evidence=clean(evidence)")
             con.execute(f"{_REMATCH} where status='waiting' and op='supersede'")
             _set_meta(con, compact=1)
@@ -246,44 +249,100 @@ def _spool(event):
 
 
 def _drain(con, limit=None):
-    """Apply spooled events oldest first, each once; a busy database, or a file that cannot be opened yet, leaves the
-    rest for the next _db(). limit bounds what one call applies, so a prompt never pays for a long backlog."""
+    """Apply spooled events oldest first, each once, in one transaction, then remove their files. A busy database, or
+    a file that cannot be opened yet, leaves it and the rest for the next _db(): order holds. limit bounds what one
+    call applies, so a prompt never pays for a long backlog."""
     d = _path("spool")
     try:
         names = sorted(n for n in os.listdir(d) if n.endswith(".json"))  # a session's events: in the order made
     except FileNotFoundError:
         return
-    off = get_mode() == "off"
+    events = []
     for name in names[:limit]:
         p = os.path.join(d, name)
         try:
-            if not off:
-                with open(p, encoding="utf-8") as f:
-                    event = json.load(f)
-                (_add_turn if event["kind"] == "prompt" else _add_reply)(con, {**event, "src": name})
+            with open(p, encoding="utf-8") as f:
+                events.append((name, _event(json.load(f))))
         except FileNotFoundError:  # another _db() applied it
             continue
-        except (sqlite3.OperationalError, OSError) as e:  # busy, or open by a scanner: the order must hold, so wait
+        except OSError as e:  # open by a scanner: wait, so order holds
+            if _failing_for(con, name) > 3600:
+                _set_aside(p, e)  # no one could open it for an hour: it must not hold up every turn after it
+                continue
             _log(f"spool waits: {e}")
-            with contextlib.suppress(OSError):
-                if isinstance(e, sqlite3.OperationalError) or time.time() - os.path.getmtime(p) < 3600:
-                    return
-            # a file no one could open for an hour is set aside, so it cannot hold up every turn after it
-            _log(f"spool {name} set aside: {type(e).__name__}: {e}")
-            with contextlib.suppress(OSError):
-                os.replace(p, p + ".bad")
-            continue
-        except (ValueError, KeyError, TypeError) as e:  # not an event: kept aside, not retried forever
-            _log(f"spool {name} set aside: {type(e).__name__}: {e}")
-            with contextlib.suppress(OSError):
-                os.replace(p, p + ".bad")
-            continue
-        try:
-            os.remove(p)
-        except OSError:  # applied again later, which src makes a no-op; with capture off its text must go now
-            if off:
-                with contextlib.suppress(OSError), open(p, "w"):
-                    pass
+            break
+        except ValueError as e:  # not an event: kept aside, not retried forever
+            _set_aside(p, e)
+    if not events:
+        return
+    try:
+        con.execute("begin immediate")
+    except sqlite3.OperationalError as e:
+        _log(f"spool waits: {e}")
+        return
+    try:
+        if get_mode() != "off":  # read under the write lock: capture off, which purges after it, cannot be undone
+            touched = {
+                e["session"]
+                for name, e in events
+                if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, {**e, "src": name})
+            }
+            for session in touched:  # once per session, not per event
+                _attach(con, session)
+        con.execute("commit")
+    except BaseException:
+        con.execute("rollback")
+        raise
+    for name, _ in events:
+        _remove(os.path.join(d, name))
+
+
+_FIELDS = {
+    "prompt": {"session": str, "lane": str, "ts": (int, float), "user": str, "status": str, "suspect": (bool, int)},
+    "stop": {"session": str, "started": (int, float), "reply": str},
+}
+
+
+def _event(e):
+    fields = _FIELDS.get(e.get("kind")) if isinstance(e, dict) else None
+    if not fields or any(not isinstance(e.get(k), t) for k, t in fields.items()):
+        raise ValueError("not a spooled event")
+    return e
+
+
+def _waiting(since_ns):
+    """A spooled event made before since_ns is still not in capture.db: its turn's reply may still move."""
+    with contextlib.suppress(OSError):
+        return any(n.endswith(".json") and n < f"{since_ns:020d}" for n in os.listdir(_path("spool")))
+    return False
+
+
+def _failing_for(con, name):
+    """Seconds since opening this file first failed, counted by drains, not by the file's age."""
+    with contextlib.suppress(sqlite3.Error):
+        first = _meta(con, "spool_fail")
+        if not first or not first.startswith(name + " "):
+            _set_meta(con, spool_fail=f"{name} {time.time()}")
+            return 0
+        return time.time() - float(first.split()[1])
+    return 0
+
+
+def _set_aside(p, e):
+    _log(f"spool {os.path.basename(p)} set aside: {type(e).__name__}: {e}")
+    with contextlib.suppress(OSError):
+        os.replace(p, p + ".bad")
+
+
+def _remove(p):
+    """Gone, or when Windows will not let it go (another process has it open), emptied: its text must not stay."""
+    try:
+        os.remove(p)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        with contextlib.suppress(OSError), open(p, "w"):
+            pass
 
 
 def plain(s):
@@ -340,11 +399,10 @@ def record_prompt(data):
 
 
 def _add_turn(con, e):
-    con.execute(  # a file applied but not removed is applied again: src makes it a no-op
+    return con.execute(  # a file applied but not removed is applied again: src makes it a no-op
         "insert or ignore into turns(session, lane, ts, user, status, suspect, src) values(?,?,?,?,?,?,?)",
         (e["session"], e["lane"], e["ts"], e["user"], e["status"], e["suspect"], e["src"]),
-    )
-    _attach(con, e["session"])
+    ).rowcount
 
 
 def on_stop(data):
@@ -375,29 +433,36 @@ def on_stop(data):
 
 
 def _add_reply(con, e):
-    con.execute(
+    return con.execute(
         "insert or ignore into stops(src, session, started, reply) values(?,?,?,?)",
         (e["src"], e["session"], e["started"], e["reply"]),
-    )
-    _attach(con, e["session"])
+    ).rowcount
 
 
 def _attach(con, session):
-    """Each reply goes to the newest prompt made before its stop began, whatever order they arrived in: worked out
-    again whole, so a prompt that arrives late takes back its reply from the turn before it. Same state, same result."""
+    """Each reply goes to the newest prompt made before its stop began, and a turn keeps the reply of its latest stop,
+    whatever order they arrived in: worked out again whole, so a prompt that arrives late takes back its reply from
+    the turn before it. Ties go by the event's own id, never by arrival. Same events, same result."""
+    import bisect
+
     turns = con.execute(
-        "select id, ts, status, reply, reply_src from turns where session=? order by ts, id", (session,)
+        "select id, ts, user, status, reply, reply_src from turns where session=? order by ts, coalesce(src, ''), id",
+        (session,),
     ).fetchall()
-    best = {}
-    for stop in con.execute("select src, started, reply from stops where session=? order by src", (session,)):
-        before = [t for t in turns if t["ts"] <= stop["started"]]
-        if before:  # none yet: it waits for its prompt
-            best[before[-1]["id"]] = stop  # the newest stop of a turn wins
+    times, best = [t["ts"] for t in turns], {}
+    for stop in con.execute("select src, started, reply from stops where session=? order by started, src", (session,)):
+        i = bisect.bisect_right(times, stop["started"])
+        if i:  # none yet: it waits for its prompt
+            best[turns[i - 1]["id"]] = stop  # the latest stop of a turn wins
     for t in turns:
         stop = best.get(t["id"])
         if stop is None:
-            if t["reply_src"]:  # held a reply that belongs to a later prompt
-                con.execute("update turns set reply=null, reply_src=null where id=?", (t["id"],))
+            if t["reply_src"]:  # held a reply that belongs to a later prompt: back to what its prompt alone made it
+                con.execute(
+                    "update turns set reply=null, reply_src=null, status=case when ?='' then 'skip' else status end"
+                    " where id=?",
+                    (t["user"], t["id"]),
+                )
             continue
         if t["reply_src"] == stop["src"]:
             continue
@@ -427,16 +492,15 @@ def purge(con, everything=False):
         "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
     ).rowcount
     n += con.execute("delete from turns where status='skip' and ts<?", (time.time() - 86400,)).rowcount
-    n += con.execute(  # settled: no prompt still on its way can take it, and no turn holds it, or it is that old
-        "delete from stops where started<? or (started<? and src not in"
-        " (select reply_src from turns where reply_src is not null))",
-        (cut, time.time() - 3600),
+    n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
+        "delete from stops where started<? and src not in (select reply_src from turns where reply_src is not null)",
+        (cut,),
     ).rowcount
     with contextlib.suppress(OSError):  # nothing in the spool outlives the 7 days, everything goes with capture off
         for name in os.listdir(_path("spool")):
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
-                    os.remove(os.path.join(_path("spool"), name))
+                    _remove(os.path.join(_path("spool"), name))
     _set_meta(con, purged_at=time.time())
     if n:
         _set_meta(con, compact=1)
@@ -468,7 +532,7 @@ def _lock_fresh(p):
 
 _ELIGIBLE = (
     "t.status='new' and t.tries<? and (t.reply is not null or (t.ts<? and (t.ts<?"
-    " or exists (select 1 from turns n where n.session=t.session and n.id>t.id))))"
+    " or exists (select 1 from turns n where n.session=t.session and n.ts>t.ts))))"
 )
 
 
@@ -637,7 +701,8 @@ def _fail(con, table, ids, drop):
 
 def _before(con, r):
     prev = con.execute(
-        "select reply from turns where session=? and id<? and reply is not null order by id desc limit 1",
+        "select reply from turns where session=? and ts<(select ts from turns where id=?) and reply is not null"
+        " order by ts desc limit 1",
         (r["session"], r["id"]),
     ).fetchone()
     return prev[0][-600:] if prev else ""
@@ -1008,10 +1073,14 @@ def run(runner=None, force=False):
     with _single() as got:
         if not got:
             return "busy"
+        start = time.time_ns()
         con, settled = _db(), []
         if not force and time.time() < float(_meta(con, "retry_at") or 0):
             con.close()
             return "waiting"
+        if _waiting(start):  # analysed now, a turn could keep a reply its late prompt takes back
+            con.close()
+            return "spool"
 
         def go(*steps):
             for step in steps:
