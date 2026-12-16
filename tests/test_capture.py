@@ -2557,6 +2557,26 @@ def test_a_drain_stores_no_text_from_past_the_seven_days_however_late_it_comes()
     assert b"zebra old secret" not in raw_bytes()
 
 
+def test_a_file_published_while_a_purge_runs_waits_for_the_next(monkeypatch):
+    con = capture._db(limit=0)
+    d = spool_dir()
+    real, late = os.listdir, []
+
+    def publish_late(path):  # a hook that paused for days publishes right after the purge read the spool
+        names = real(path)
+        if not late:
+            late.append(None)
+            capture._spool(prompt_event(capture.time.time() - 8 * 86400, "zebra late prompt"))
+            os.utime(os.path.join(d, real(d)[0]), (1, 1))
+        return names
+
+    with capture.store._locked(d, wait=1):
+        monkeypatch.setattr(capture.os, "listdir", publish_late)
+        capture.purge(con)
+        monkeypatch.setattr(capture.os, "listdir", real)
+    assert len(os.listdir(d)) == 1
+
+
 def test_capture_off_empties_the_spool_even_when_listing_it_fails_once(monkeypatch):
     capture.set_mode("review")
     capture._spool(prompt_event(capture.time.time(), "zebra pending secret"))

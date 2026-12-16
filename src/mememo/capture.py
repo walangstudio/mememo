@@ -688,9 +688,10 @@ def purge(con, everything=False, limit=None):
     con.execute("begin immediate")  # a turn and its stops go together
     try:
         try:  # under the write lock, before the stops go: an applied file outlives its stop row, and is not pending
-            pending = {n for n in os.listdir(_path("spool")) if n.endswith(".json") and not _applied(con, n)}
+            seen = os.listdir(_path("spool"))  # only these can go: one published after it waits for the next purge
+            pending = {n for n in seen if n.endswith(".json") and not _applied(con, n)}
         except OSError:
-            pending = None  # unknown: no file goes this time, unless capture is off
+            seen, pending = [], set()  # unknown: no file goes this time, unless capture is off
         if everything:  # capture off: every message goes now
             n = _drop_turns(con, needed, (), float("inf"))
         else:  # its text goes; its place in time stays while a stop belongs to it, so no stop moves to the turn before
@@ -714,8 +715,8 @@ def purge(con, everything=False, limit=None):
         raise
     fails = _fails(con)
     with contextlib.suppress(OSError):  # past 7 days a file goes; one not applied yet goes once it is, as a blank turn
-        for name in os.listdir(_path("spool")):
-            if not everything and (pending is None or name in pending and fails.get(name) != 0):
+        for name in os.listdir(_path("spool")) if everything else seen:
+            if not everything and name in pending and fails.get(name) != 0:
                 continue  # not applied yet (busy, or a file still opening): it goes once it is
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
