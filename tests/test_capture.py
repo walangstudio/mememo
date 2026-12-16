@@ -1718,7 +1718,16 @@ def test_capture_off_empties_spool_files_it_cannot_remove(monkeypatch):
     for name in ("1-1.tmp", "2-2.json.bad"):
         with open(os.path.join(spool_dir(), name), "w") as f:
             f.write("zebra private text")
-    monkeypatch.setattr(capture.os, "remove", lambda p: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    real = capture.os.remove
+    monkeypatch.setattr(
+        capture.os,
+        "remove",
+        lambda p: (
+            (_ for _ in ()).throw(PermissionError(13, "in use"))
+            if os.path.basename(os.path.dirname(p)) == "spool"
+            else real(p)
+        ),
+    )
     cli.main(["capture", "off"])
     d = capture._path("spool")
     assert sorted(os.listdir(d)) == ["1-1.tmp", "2-2.json.bad"]
@@ -2154,7 +2163,7 @@ def test_a_file_no_drain_could_open_or_move_aside_stops_holding_up_the_runs(monk
     capture._spool(prompt_event(capture.time.time(), "zebra listens on port 5433"))
     name = os.listdir(capture._path("spool"))[0]
     assert capture._waiting(con, capture.time.time_ns() + 10**9)
-    capture._set_meta(con, spool_fail=f"{name} {capture.time.time() - 7200}")
+    capture._set_meta(con, spool_fail=capture.json.dumps({name: capture.time.time() - 7200}))
     real_open = open
     monkeypatch.setattr(
         "builtins.open",
@@ -2231,3 +2240,116 @@ def test_a_blanked_turn_holding_a_stop_is_not_deleted_from_under_it():
     )  # a resumed session: its prompt is late
     capture.purge(con)
     assert con.execute("select count(*) from turns where src='c'").fetchone()[0] == 1
+
+
+def test_two_files_no_drain_can_open_or_move_stop_holding_up_the_runs_after_an_hour(monkeypatch):
+    con = capture._db()
+    for i in range(2):
+        capture._spool(prompt_event(capture.time.time() + i, f"zebra note {i}"))
+    names = sorted(os.listdir(capture._path("spool")))
+    real_open, clock = open, [capture.time.time()]
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda f, *a, **k: (
+            (_ for _ in ()).throw(PermissionError("scanner")) if str(f)[-5:] == ".json" else real_open(f, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(capture.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError("scanner")))
+    monkeypatch.setattr(capture.time, "time", lambda: clock[0])
+    for _ in range(5):  # each gets its own hour, one after the other
+        capture._drain(con)
+        clock[0] += 3000
+    assert sorted(os.listdir(capture._path("spool"))) == names
+    assert not capture._waiting(con, capture.time.time_ns() + 10**12)
+
+
+def test_a_bad_file_that_cannot_be_moved_aside_does_not_hold_up_the_runs(monkeypatch):
+    con = capture._db()
+    name = f"{capture.time.time_ns():020d}-1.json"
+    os.makedirs(capture._path("spool"), exist_ok=True)
+    with open(os.path.join(capture._path("spool"), name), "w", encoding="utf-8") as f:
+        f.write("{not json")
+    monkeypatch.setattr(capture.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError("scanner")))
+    capture._drain(con)
+    assert os.listdir(capture._path("spool")) == [name]
+    assert not capture._waiting(con, capture.time.time_ns() + 10**9)
+
+
+def test_capture_on_while_on_keeps_the_spool_when_the_mode_file_is_unreadable(monkeypatch):
+    capture.set_mode("review")
+    capture._spool(prompt_event(capture.time.time(), "zebra listens on port 5433"))
+    real = capture._mode_file
+    monkeypatch.setattr(
+        capture,
+        "_mode_file",
+        lambda strict=False: (_ for _ in ()).throw(PermissionError("replacing")) if strict else ["off", ""],
+    )
+    monkeypatch.setattr(capture, "set_mode", lambda m: None)
+    capture.cmd_capture(__import__("types").SimpleNamespace(action="on"))
+    monkeypatch.setattr(capture, "_mode_file", real)
+    assert len(os.listdir(capture._path("spool"))) == 1
+
+
+def _unreadable_mode(monkeypatch):
+    real = capture._mode_file
+    monkeypatch.setattr(
+        capture,
+        "_mode_file",
+        lambda strict=False: (_ for _ in ()).throw(PermissionError("scanner")) if strict else ["off", ""],
+    )
+    return real
+
+
+def test_a_run_never_purges_everything_on_an_unreadable_mode_file(monkeypatch):
+    capture.set_mode("review")
+    turn("remember zebra uses port 9")
+    _unreadable_mode(monkeypatch)
+    capture.run(runner=lambda *a: None, force=True)
+    assert capture._db().execute("select count(*) from turns where status!='gone'").fetchone()[0] == 1
+
+
+def test_capture_off_retries_a_mode_file_a_hook_is_reading(monkeypatch):
+    capture.set_mode("review")
+    real, tries = capture.os.remove, []
+
+    def remove(p):
+        tries.append(p)
+        if len(tries) < 3:
+            raise PermissionError("a hook has it open")
+        real(p)
+
+    monkeypatch.setattr(capture.os, "remove", remove)
+    capture.set_mode("off")
+    assert len(tries) == 3 and capture.get_mode() == "off"
+
+
+def test_capture_off_that_cannot_remove_the_mode_file_says_so(monkeypatch):
+    capture.set_mode("review")
+    monkeypatch.setattr(capture.time, "sleep", lambda s: None)
+    monkeypatch.setattr(capture.os, "remove", lambda p: (_ for _ in ()).throw(PermissionError("held")))
+    with pytest.raises(PermissionError):
+        capture.set_mode("off")
+
+
+def test_changing_the_mode_refuses_an_unreadable_mode_file(monkeypatch):
+    capture.set_mode("review")
+    since = capture._on_since()
+    real = _unreadable_mode(monkeypatch)
+    with pytest.raises(OSError):
+        capture.set_mode("auto")
+    monkeypatch.setattr(capture, "_mode_file", real)
+    assert capture._mode_file() == ["review", str(since)]
+
+
+def test_a_mode_file_busy_for_a_moment_is_read_after_it(monkeypatch):
+    capture.set_mode("review")
+    real_open, n = open, [0]
+
+    def flaky(f, *a, **k):
+        if str(f).endswith("capture.mode") and n[0] < 3:
+            n[0] += 1
+            raise PermissionError("replacing")
+        return real_open(f, *a, **k)
+
+    monkeypatch.setattr("builtins.open", flaky)
+    assert capture.get_mode() == "review" and n[0] == 3

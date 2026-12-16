@@ -212,10 +212,19 @@ def _on_since():
 def set_mode(mode):
     os.makedirs(store.home(), exist_ok=True)
     if mode == "off":  # no file: the hook does not even import this module
-        with contextlib.suppress(OSError):
-            os.remove(_path("capture.mode"))
+        for _ in range(50):
+            try:
+                os.remove(_path("capture.mode"))
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError:  # Windows: a hook is reading it this instant
+                time.sleep(0.02)
+        os.remove(_path("capture.mode"))  # still there: say so, never report off while capture stays on
         return
-    since = _on_since() if get_mode() != "off" else time.time_ns()
+    was, since = _mode_file(strict=True)  # unreadable: refuse, rather than restart what counts as on
+    if was not in MODES or was == "off" or not (since.isascii() and since.isdigit()):
+        since = time.time_ns()
     tmp = _path(f"capture.mode.{os.getpid()}")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"{mode} {since}")
@@ -315,12 +324,12 @@ def _drain(con, limit=None):
             continue
         except OSError as e:  # open by a scanner: wait, so order holds
             if _failing_for(con, name) > 3600:
-                _set_aside(p, e)  # no one could open it for an hour: it must not hold up every turn after it
+                _set_aside(con, p, e)  # no one could open it for an hour: it must not hold up every turn after it
                 continue
             _log(f"spool waits: {e}")
             break
         except ValueError as e:  # not an event: kept aside, not retried forever
-            _set_aside(p, e)
+            _set_aside(con, p, e)
     if not events:
         return
     try:
@@ -355,18 +364,15 @@ def _drain(con, limit=None):
                     # this event alone cannot be stored: it must not stop the rest
                     con.execute("rollback to one")
                     events.remove((name, e))
-                    _set_aside(os.path.join(d, name), err)
+                    _set_aside(con, os.path.join(d, name), err)
                 con.execute("release one")
             for session in touched:  # once per session, not per event
                 _attach(con, session)
         con.execute("commit")
-    except BaseException as e:
+    except BaseException:
         with contextlib.suppress(sqlite3.OperationalError):  # SQLite may have rolled back itself: keep the real error
             con.execute("rollback")
-        if isinstance(e, OSError):  # capture.mode unreadable: the files stay for the next drain
-            _log(f"spool waits: {e}")
-            return
-        raise
+        raise  # capture.mode unreadable included: _db logs it and the files stay for the next drain
     for name, _ in events:
         _remove(os.path.join(d, name))
 
@@ -418,29 +424,41 @@ def _waiting(con, since_ns):
     return False
 
 
+def _fails(con):
+    """{spool file: when a drain first failed to open it, or 0 once given up on}, for files still there."""
+    try:
+        fails = json.loads(_meta(con, "spool_fail") or "{}")
+        have = set(os.listdir(_path("spool")))
+    except (sqlite3.Error, ValueError, OSError):
+        return {}
+    return {n: t for n, t in fails.items() if n in have} if isinstance(fails, dict) else {}
+
+
 def _failed(con, name):
-    """Drains gave up on it (unopenable for an hour) but could not move it aside either."""
-    with contextlib.suppress(sqlite3.Error, ValueError):
-        first = _meta(con, "spool_fail")
-        return bool(first) and first.startswith(name + " ") and time.time() - float(first.split()[1]) > 3600
-    return False
+    """Drains gave up on it (unopenable for an hour, or not an event) but could not move it aside either."""
+    t = _fails(con).get(name)
+    return t is not None and (t == 0 or time.time() - t > 3600)
 
 
 def _failing_for(con, name):
     """Seconds since opening this file first failed, counted by drains, not by the file's age."""
-    with contextlib.suppress(sqlite3.Error):
-        first = _meta(con, "spool_fail")
-        if not first or not first.startswith(name + " "):
-            _set_meta(con, spool_fail=f"{name} {time.time()}")
-            return 0
-        return time.time() - float(first.split()[1])
-    return 0
+    fails = _fails(con)
+    if name not in fails:
+        fails[name] = time.time()
+        with contextlib.suppress(sqlite3.Error):
+            _set_meta(con, spool_fail=json.dumps(fails))
+    return time.time() - fails[name] if fails[name] else 3601
 
 
-def _set_aside(p, e):
+def _set_aside(con, p, e):
     _log(f"spool {os.path.basename(p)} set aside: {type(e).__name__}: {e}")
-    with contextlib.suppress(OSError):
+    try:
         os.replace(p, p + ".bad")
+    except OSError:  # it stays: runs must not wait for it
+        fails = _fails(con)
+        fails[os.path.basename(p)] = 0
+        with contextlib.suppress(sqlite3.Error):
+            _set_meta(con, spool_fail=json.dumps(fails))
 
 
 def _remove(p):
@@ -1260,9 +1278,9 @@ def _auto_round(con, ids):
 
 
 def run(runner=None, force=False):
-    mode = get_mode()
-    if os.environ.get(GUARD) or mode == "off":
+    if os.environ.get(GUARD) or _off():
         return "off"
+    mode = get_mode()
     with _single() as got:
         if not got:
             return "busy"
@@ -1302,7 +1320,7 @@ def run(runner=None, force=False):
             go(lambda: _step2(con, runner or claude_runner, settled))  # sent back: matched again against today's notes
         if mode == "auto" and settled:
             _auto_round(con, settled)
-        purge(con, everything=get_mode() == "off")
+        purge(con, everything=_off())  # unreadable is not off: never purge all on it
         con.close()
     return "ok"
 
@@ -1541,7 +1559,7 @@ def _ids(con, arg):
 
 def cmd_capture(a):
     if a.action in ("on", "auto", "off"):
-        if a.action != "off" and get_mode() == "off":  # a hook racing the last capture off may have left one
+        if a.action != "off" and _off():  # a hook racing the last capture off may have left one
             with contextlib.suppress(OSError):
                 for name in os.listdir(_path("spool")):
                     _remove(os.path.join(_path("spool"), name))
@@ -1596,4 +1614,4 @@ def cmd_review(a):
         sys.exit(f"mememo: {e}")
     finally:
         if a.action:  # with capture off, the messages a decided proposal needed go now
-            purge(con, everything=get_mode() == "off")
+            purge(con, everything=_off())  # unreadable is not off: never purge all on it
