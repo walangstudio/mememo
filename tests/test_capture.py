@@ -1614,7 +1614,35 @@ def test_old_spool_files_go_after_seven_days():
     old = capture.time.time() - 8 * 86400
     os.utime(p, (old, old))
     capture.purge(capture._db(limit=0))
+    assert len(os.listdir(capture._path("spool"))) == 1  # not applied yet: it still marks where its turn begins
+    capture.purge(capture._db())  # applied, then blanked with the rest
     assert os.listdir(capture._path("spool")) == []
+    assert b"zebra secret from long ago" not in raw_bytes()
+
+
+def test_a_purge_with_a_backlog_keeps_an_old_prompt_so_its_stop_finds_it():
+    now = capture.time.time()
+    con = capture._db()
+    apply_all(
+        con,
+        [
+            {**prompt_event(now - 9 * 86400, "remember zebra uses port 9"), "src": "a"},
+            stop_event(now - 9 * 86400 + 5, "original reply", "b"),
+        ],
+    )
+    first = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, status, key) values(?, 'new_fact', 'zebra port', 'waiting', 'k')",
+        (first,),
+    )
+    con.close()
+    capture._spool(prompt_event(now - 8 * 86400, "deploy zebra"))
+    p = os.path.join(capture._path("spool"), os.listdir(capture._path("spool"))[0])
+    os.utime(p, (now - 8 * 86400, now - 8 * 86400))
+    capture.purge(capture._db(limit=0))  # SessionStart drained only part of the backlog
+    capture._spool({"kind": "stop", "session": "d", "started": now - 60, "reply": "Deployed for intervening prompt."})
+    con = capture._db()
+    assert con.execute("select reply from turns where id=?", (first,)).fetchone()[0] == "original reply"
 
 
 @pytest.mark.parametrize("version", [6, 7])
@@ -2353,3 +2381,21 @@ def test_a_mode_file_busy_for_a_moment_is_read_after_it(monkeypatch):
 
     monkeypatch.setattr("builtins.open", flaky)
     assert capture.get_mode() == "review" and n[0] == 3
+
+
+def test_deciding_a_proposal_never_purges_everything_on_an_unreadable_mode_file(monkeypatch):
+    capture.set_mode("review")
+    turn("remember zebra uses port 9")
+    _unreadable_mode(monkeypatch)
+    capture.cmd_review(__import__("types").SimpleNamespace(action="reject", ids=["999"], replaces=None))
+    assert capture._db().execute("select count(*) from turns where status!='gone'").fetchone()[0] == 1
+
+
+def test_files_given_up_on_do_not_use_up_a_hooks_share(monkeypatch):
+    con = capture._db()
+    for i in range(3):
+        capture._spool(prompt_event(capture.time.time() + i, f"zebra note {i}"))
+    names = sorted(os.listdir(capture._path("spool")))
+    capture._set_meta(con, spool_fail=capture.json.dumps({n: 0 for n in names[:2]}))
+    capture._drain(con, limit=1)
+    assert [r[0] for r in con.execute("select user from turns")] == ["zebra note 2"]

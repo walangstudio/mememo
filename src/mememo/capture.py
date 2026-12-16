@@ -312,8 +312,9 @@ def _drain(con, limit=None):
         names = sorted(n for n in os.listdir(d) if n.endswith(".json"))  # a session's events: in the order made
     except FileNotFoundError:
         return
+    given_up = {n for n, t in _fails(con).items() if t == 0}  # they must not use up a hook's share
     events = []
-    for name in names[:limit]:
+    for name in [n for n in names if n not in given_up][:limit]:
         p = os.path.join(d, name)
         try:
             if not (name.split("-")[0].isascii() and name.split("-")[0].isdigit()):
@@ -436,8 +437,7 @@ def _fails(con):
 
 def _failed(con, name):
     """Drains gave up on it (unopenable for an hour, or not an event) but could not move it aside either."""
-    t = _fails(con).get(name)
-    return t is not None and (t == 0 or time.time() - t > 3600)
+    return _fails(con).get(name) == 0
 
 
 def _failing_for(con, name):
@@ -695,6 +695,10 @@ def purge(con, everything=False):
         raise
     with contextlib.suppress(OSError):  # nothing in the spool outlives the 7 days, everything goes with capture off
         for name in os.listdir(_path("spool")):
+            # an event still to apply stays: it marks where its turn begins, so its stop does not land on the turn
+            # before. Applied, it is blanked with the rest
+            if not everything and name.endswith(".json") and not _failed(con, name):
+                continue
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:
                     _remove(os.path.join(_path("spool"), name))
