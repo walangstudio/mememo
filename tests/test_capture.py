@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -1808,6 +1810,8 @@ def test_a_failed_batch_keeps_its_files_for_the_next_drain(monkeypatch):
     with pytest.raises(RuntimeError):
         capture._db()
     assert len(os.listdir(capture._path("spool"))) == 2
+    with contextlib.closing(sqlite3.connect(capture._path("capture.db"))) as raw:  # nothing half-applied
+        assert raw.execute("select (select count(*) from turns) + (select count(*) from stops)").fetchone()[0] == 0
     monkeypatch.setattr(capture, "_attach", real)
     assert [tuple(r) for r in capture._db().execute("select user, reply from turns")] == [
         ("zebra listens on port 5433", "Done.")
@@ -2130,3 +2134,100 @@ def test_a_blanked_turn_goes_after_thirty_days():
     apply_all(con, [{**prompt_event(now - 8 * 86400, "newer zebra prompt"), "src": "b"}])
     capture.purge(con)
     assert [tuple(r) for r in con.execute("select user, status from turns")] == [("", "gone")]
+
+
+def test_an_unreadable_mode_file_keeps_the_spool_for_the_next_drain(monkeypatch):
+    capture._db().close()
+    capture._spool(prompt_event(capture.time.time(), "zebra listens on port 5433"))
+    real = capture._mode_file
+    monkeypatch.setattr(
+        capture, "_mode_file", lambda strict=False: (_ for _ in ()).throw(PermissionError("busy")) if strict else real()
+    )
+    capture._db().close()
+    assert len(os.listdir(capture._path("spool"))) == 1
+    monkeypatch.setattr(capture, "_mode_file", real)
+    assert [r[0] for r in capture._db().execute("select user from turns")] == ["zebra listens on port 5433"]
+
+
+def test_a_file_no_drain_could_open_or_move_aside_stops_holding_up_the_runs(monkeypatch):
+    con = capture._db()
+    capture._spool(prompt_event(capture.time.time(), "zebra listens on port 5433"))
+    name = os.listdir(capture._path("spool"))[0]
+    assert capture._waiting(con, capture.time.time_ns() + 10**9)
+    capture._set_meta(con, spool_fail=f"{name} {capture.time.time() - 7200}")
+    real_open = open
+    monkeypatch.setattr(
+        "builtins.open",
+        lambda f, *a, **k: (
+            (_ for _ in ()).throw(PermissionError("scanner")) if str(f).endswith(name) else real_open(f, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(capture.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError("scanner")))
+    capture._db().close()
+    assert os.listdir(capture._path("spool")) == [name]
+    assert not capture._waiting(con, capture.time.time_ns() + 10**9)
+
+
+def test_a_late_stop_after_thirty_days_never_lands_on_an_older_kept_turn():
+    con, now = capture._db(), capture.time.time()
+    apply_all(
+        con,
+        [
+            {**prompt_event(now - 32 * 86400, "remember zebra uses port 9"), "src": "a"},
+            stop_event(now - 32 * 86400 + 5, "Noted.", "b"),
+        ],
+    )
+    first = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, status, key) values(?, 'new_fact', 'zebra port', 'waiting', 'k')",
+        (first,),
+    )
+    apply_all(con, [{**prompt_event(now - 31 * 86400, "deploy zebra"), "src": "c"}])
+    capture.purge(con)
+    rows = apply_all(con, [stop_event(now - 5, "Done. Deployed zebra to prod.", "d")])
+    assert rows == [("remember zebra uses port 9", "Noted.")]
+
+
+def test_a_hook_that_cannot_read_the_mode_file_still_spools(monkeypatch):
+    capture.set_mode("review")
+    real = capture._mode_file
+    monkeypatch.setattr(
+        capture,
+        "_mode_file",
+        lambda strict=False: (_ for _ in ()).throw(PermissionError("replacing")) if strict else ["off", ""],
+    )
+    capture.record_prompt({"session_id": "d", "prompt": "remember zebra uses port 9", "cwd": "."})
+    monkeypatch.setattr(capture, "_mode_file", real)
+    assert [r[0] for r in capture._db().execute("select user from turns")] == ["remember zebra uses port 9"]
+
+
+def test_a_stops_reply_text_leaves_at_seven_days():
+    con, now = capture._db(), capture.time.time()
+    marker = "zebra-reply-marker-71c0"
+    apply_all(con, [stop_event(now - 8 * 86400, f"Noted {marker}.", "b")])  # no prompt ever came
+    capture.purge(con)
+    assert marker.encode() not in raw_bytes()
+
+
+def test_a_blanked_turn_holding_a_stop_is_not_deleted_from_under_it():
+    con, now = capture._db(), capture.time.time()
+    apply_all(
+        con,
+        [
+            {**prompt_event(now - 40 * 86400, "remember zebra uses port 9"), "src": "a"},
+            stop_event(now - 40 * 86400 + 5, "Noted.", "b"),
+        ],
+    )
+    first = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, status, key) values(?, 'new_fact', 'zebra port', 'waiting', 'k')",
+        (first,),
+    )
+    apply_all(con, [{**prompt_event(now - 35 * 86400, "deploy zebra"), "src": "c"}])
+    con.execute("update turns set status='gone', user='' where src='c'")
+    con.execute("delete from items")  # nothing keeps the first turn now, so no live turn shields the gone one
+    apply_all(
+        con, [stop_event(now - 60, "Done. Deployed zebra to prod.", "d")]
+    )  # a resumed session: its prompt is late
+    capture.purge(con)
+    assert con.execute("select count(*) from turns where src='c'").fetchone()[0] == 1

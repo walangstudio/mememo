@@ -172,12 +172,30 @@ def _log(line):
         f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} capture {line}\n")
 
 
-def _mode_file():
+def _mode_file(strict=False):
+    """[mode, ns turned on]. No file is off; a file that cannot be read is off too, unless strict: then it raises."""
+    for _ in range(25):
+        try:
+            with open(_path("capture.mode"), encoding="utf-8") as f:
+                return (f.read().split() + ["", ""])[:2]
+        except FileNotFoundError:
+            return ["off", ""]
+        except PermissionError:  # Windows: set_mode is replacing it this instant
+            time.sleep(0.02)
+        except OSError:
+            break
+    if strict:
+        raise OSError("capture.mode unreadable")
+    return ["off", ""]
+
+
+def _off():
+    """Off for a hook: no file, or a file that says off. One it cannot read is spooled anyway: the drain decides."""
     try:
-        with open(_path("capture.mode"), encoding="utf-8") as f:
-            return (f.read().split() + ["", ""])[:2]
+        m = _mode_file(strict=True)[0]
     except OSError:
-        return ["off", ""]
+        return False
+    return m not in MODES or m == "off"
 
 
 def get_mode():
@@ -311,9 +329,10 @@ def _drain(con, limit=None):
         _log(f"spool waits: {e}")
         return
     try:
-        if get_mode() != "off":  # read under the write lock: capture off, which purges after it, cannot be undone
+        mode, since = _mode_file(strict=True)  # unreadable: the events wait, they are not dropped as if off
+        if mode in MODES and mode != "off":  # read under the write lock: capture off, which purges after it, sticks
             touched = set()
-            since = _on_since()
+            since = int(since) if since.isascii() and since.isdigit() else 0
             for name, e in list(events):
                 # made while capture was off: dropped with the rest. ponytail: clock resolution (15 ms on Windows)
                 # keeps an event made in the same tick as turning it on; a clock stepped back drops events until
@@ -341,9 +360,12 @@ def _drain(con, limit=None):
             for session in touched:  # once per session, not per event
                 _attach(con, session)
         con.execute("commit")
-    except BaseException:
+    except BaseException as e:
         with contextlib.suppress(sqlite3.OperationalError):  # SQLite may have rolled back itself: keep the real error
             con.execute("rollback")
+        if isinstance(e, OSError):  # capture.mode unreadable: the files stay for the next drain
+            _log(f"spool waits: {e}")
+            return
         raise
     for name, _ in events:
         _remove(os.path.join(d, name))
@@ -384,6 +406,7 @@ def _waiting(con, since_ns):
     for n in names:
         if (
             n.endswith(".json")
+            and not _failed(con, n)
             and not con.execute(
                 "select 1 from turns where src=? union all select 1 from stops where src=?", (n, n)
             ).fetchone()
@@ -392,6 +415,14 @@ def _waiting(con, since_ns):
         with contextlib.suppress(OSError):  # a hook that died mid-write leaves one for good: only a minute counts
             if n.endswith(".tmp") and time.time() - os.path.getmtime(os.path.join(_path("spool"), n)) < 60:
                 return True
+    return False
+
+
+def _failed(con, name):
+    """Drains gave up on it (unopenable for an hour) but could not move it aside either."""
+    with contextlib.suppress(sqlite3.Error, ValueError):
+        first = _meta(con, "spool_fail")
+        return bool(first) and first.startswith(name + " ") and time.time() - float(first.split()[1]) > 3600
     return False
 
 
@@ -454,7 +485,7 @@ def clean(raw):
 
 def record_prompt(data):
     made = time.time_ns()
-    if os.environ.get(GUARD) or get_mode() == "off":
+    if os.environ.get(GUARD) or _off():
         return
     typed = _typed(data.get("prompt") or "")
     text = _tidy(typed)
@@ -487,7 +518,7 @@ def _add_turn(con, e):
 
 def on_stop(data):
     made = time.time_ns()
-    if os.environ.get(GUARD) or get_mode() == "off":
+    if os.environ.get(GUARD) or _off():
         return
     reply = store.redact(plain(data.get("last_assistant_message") or ""))[-3000:]
     # the Stop hook is async: a prompt that arrived after it started belongs to the next Stop (hook.py passes the start)
@@ -548,7 +579,12 @@ def _drop_gone(con, cut):
     for (session,) in con.execute("select distinct session from turns where status='gone' and ts<?", (cut,)).fetchall():
         turns, targets = _targets(con, session)
         held = {turn for _, turn in targets}
-        gone = [(t["id"],) for t in turns if t["status"] == "gone" and t["ts"] < cut and t["id"] not in held]
+        gone, kept = [], False  # a stop after a deleted turn falls to the turn before: it must be a gone one
+        for t in turns:
+            if t["status"] != "gone":
+                kept = True
+            elif not kept and t["ts"] < cut and t["id"] not in held:
+                gone.append((t["id"],))
         n += con.executemany("delete from turns where id=?", gone).rowcount
     return n
 
