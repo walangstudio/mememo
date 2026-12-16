@@ -1629,7 +1629,7 @@ def test_a_home_from_an_earlier_version_is_upgraded(version):
 def apply_all(con, events):
     for e in events:
         put(con, e)
-    return [tuple(r) for r in con.execute("select user, reply from turns order by ts, src")]
+    return [tuple(r) for r in con.execute("select user, reply from turns where status!='gone' order by ts, src")]
 
 
 def stop_event(started, reply, src, session="d"):
@@ -1909,7 +1909,7 @@ def test_a_purge_keeps_a_fresh_reply_that_waits_for_its_late_prompt():
     capture.purge(con)
     rows = apply_all(con, [{**prompt_event(now - 5, "release zebra"), "src": "c"}])
     assert rows == [("release zebra", "Zebra is at 2.0.")]
-    assert con.execute("select count(*) from stops").fetchone()[0] == 1
+    assert [tuple(r) for r in con.execute("select user, reply from turns where status='gone'")] == [("", None)]
 
 
 def test_a_hook_that_saw_capture_on_before_an_off_and_on_adds_nothing():
@@ -1941,3 +1941,67 @@ def test_a_reply_that_moves_during_the_analysis_leaves_no_finding_on_the_old_tur
     capture.run(runner=Fake(haiku=haiku), force=True)
     first = con.execute("select id from turns where src='a'").fetchone()[0]
     assert con.execute("select count(*) from items where turn=?", (first,)).fetchone()[0] == 0
+
+
+def test_a_purged_turn_still_running_at_the_cut_takes_its_reply_with_it():
+    con, now = capture._db(), capture.time.time()
+    day = now - 86400
+    apply_all(
+        con,
+        [{**prompt_event(day - 600, "remember zebra uses port 9"), "src": "a"}, stop_event(day - 590, "Noted.", "b")],
+    )
+    apply_all(con, [{**prompt_event(day - 10, ""), "status": "skip", "src": "c"}])
+    apply_all(con, [stop_event(day + 600, "Looked at the zebra logs, nothing to change.", "d")])  # began after the cut
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 5, "zebra again"), "src": "e"}])
+    assert rows == [("remember zebra uses port 9", "Noted."), ("zebra again", None)]
+
+
+def test_a_spool_name_with_a_digit_int_cannot_read_is_set_aside():
+    with open(os.path.join(spool_dir(), "\u00b2-1.json"), "w") as f:
+        f.write('{"kind": "stop", "session": "s1", "started": 1.0, "reply": "x"}')
+    turn("zebra listens on port 5433", reply=None)
+    assert [r[0] for r in capture._db().execute("select user from turns")] == ["zebra listens on port 5433"]
+    assert os.listdir(capture._path("spool")) == ["\u00b2-1.json.bad"]
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_a_reply_stored_before_the_upgrade_stays_with_its_turn(version):
+    con, now = capture._db(), capture.time.time()
+    con.executescript(
+        "drop index turns_src; drop index turns_session; alter table turns drop column src;"
+        " alter table turns drop column reply_src; drop table stops;"
+        + (" alter table items drop column keys;" if version == 6 else "")
+        + f" pragma user_version={version};"
+    )
+    con.execute(
+        "insert into turns(session, lane, ts, user, reply, status) values('d', 'global', ?, ?, ?, 'done')",
+        (now - 100, "remember zebra uses port 9", "original reply"),
+    )
+    con.close()
+    con = capture._db()
+    apply_all(con, [stop_event(now - 9, "the next answer", "d")])  # before its prompt
+    rows = apply_all(con, [{**prompt_event(now - 10, "zebra again"), "src": "c"}])
+    assert rows == [("remember zebra uses port 9", "original reply"), ("zebra again", "the next answer")]
+
+
+def test_a_reply_waiting_days_for_its_prompt_survives_the_daily_purge():
+    con, now = capture._db(), capture.time.time()
+    apply_all(con, [{**prompt_event(now - 3 * 86400, ""), "status": "skip", "src": "a"}])
+    apply_all(con, [stop_event(now - 2 * 86400, "Noted zebra port.", "d")])
+    capture.purge(con)
+    rows = apply_all(con, [{**prompt_event(now - 2 * 86400 - 5, "remember zebra uses port 9"), "src": "c"}])
+    assert rows == [("remember zebra uses port 9", "Noted zebra port.")]
+
+
+def test_a_finding_on_a_reply_that_later_moves_goes_stale():
+    con, now = capture._db(), capture.time.time()
+    apply_all(con, [{**prompt_event(now - 50, "zebra status please"), "src": "a"}])
+    apply_all(con, [stop_event(now - 9, "Done. Pushed zebra 2.0.", "d")])
+    turn_id = con.execute("select id from turns").fetchone()[0]
+    con.execute(
+        "insert into items(turn, kind, claim, status, key) values(?, 'state_change', 'zebra 2.0 pushed', 'waiting', 'k')",
+        (turn_id,),
+    )
+    apply_all(con, [{**prompt_event(now - 10, "release zebra 2.0"), "src": "c"}])
+    assert con.execute("select status from items").fetchone()[0] == "stale"

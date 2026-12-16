@@ -67,6 +67,10 @@ MIGRATE = (
     "create unique index if not exists turns_src on turns(src)",
     "create index if not exists turns_session on turns(session, ts)",
     "create index if not exists stops_session on stops(session)",
+    # a reply stored before stops existed gets one, so a late prompt or a new stop cannot take it from its turn
+    "insert or ignore into stops(src, session, started, reply) select 'migrated-' || id, session, ts, reply"
+    " from turns where reply is not null and reply_src is null",
+    "update turns set reply_src='migrated-' || id where reply is not null and reply_src is null",
 )
 SCHEMA = """
 create table if not exists turns(id integer primary key, session text, lane text, ts real, user text, reply text,
@@ -184,7 +188,7 @@ def get_mode():
 def _on_since():
     """When capture was last turned on (ns): an event a hook made before it belongs to a time capture was off."""
     since = _mode_file()[1]
-    return int(since) if since.isdigit() else 0
+    return int(since) if since.isascii() and since.isdigit() else 0
 
 
 def set_mode(mode):
@@ -277,7 +281,7 @@ def _drain(con, limit=None):
     for name in names[:limit]:
         p = os.path.join(d, name)
         try:
-            if not name.split("-")[0].isdigit():
+            if not (name.split("-")[0].isascii() and name.split("-")[0].isdigit()):
                 raise ValueError("not a spool name")
             with open(p, encoding="utf-8") as f:
                 events.append((name, _event(json.load(f))))
@@ -303,7 +307,10 @@ def _drain(con, limit=None):
             touched = set()
             since = _on_since()
             for name, e in list(events):
-                if int(name.split("-")[0]) < since:  # made while capture was off: dropped with the rest
+                # made while capture was off: dropped with the rest. ponytail: clock resolution (15 ms on Windows)
+                # keeps an event made in the same tick as turning it on; a clock stepped back drops events until
+                # it catches up. A counter in capture.mode if either ever matters.
+                if int(name.split("-")[0]) < since:
                     continue
                 con.execute("savepoint one")
                 try:
@@ -524,8 +531,8 @@ def _targets(con, session):
 
 
 def _drop_turns(con, where, args, older):
-    """Delete turns, and the stops before older that belong to them: a stop left behind would go to the turn before.
-    A newer one only sits there until its late prompt arrives and takes it."""
+    """Delete turns, and the stops started before older that belong to them: one left behind would go to the turn
+    before. A newer one only sits there until its late prompt arrives and takes it."""
     gone = {}
     for r in con.execute(f"select id, session from turns where {where}", args):
         gone.setdefault(r["session"], set()).add(r["id"])
@@ -544,17 +551,23 @@ def _attach(con, session):
     the turn before it. Ties go by the event's own id, never by arrival. Same events, same result."""
     turns, targets = _targets(con, session)
     best = {turn: stop for stop, turn in targets}  # the latest stop of a turn wins
+    started = {stop["src"]: stop["started"] for stop, _ in targets}
     for t in turns:
         stop = best.get(t["id"])
-        if stop is None:
-            if t["reply_src"]:  # held a reply that belongs to a later prompt: back to what its prompt alone made it
-                con.execute(
-                    "update turns set reply=null, reply_src=null, status=case when ?='' then 'skip' else status end"
-                    " where id=?",
-                    (t["user"], t["id"]),
-                )
+        if t["status"] == "gone" or (stop and t["reply_src"] == stop["src"]) or not (stop or t["reply_src"]):
             continue
-        if t["reply_src"] == stop["src"]:
+        if stop is None or started.get(t["reply_src"], 0) > stop["started"]:
+            # it held a reply that belongs to a later prompt: what was found in that reply goes with it
+            con.execute(
+                "update items set status='stale' where turn=? and kind='state_change' and status in ('new','waiting')",
+                (t["id"],),
+            )
+        if stop is None:  # back to what its prompt alone made it
+            con.execute(
+                "update turns set reply=null, reply_src=null, status=case when ?='' then 'skip' else status end"
+                " where id=?",
+                (t["user"], t["id"]),
+            )
             continue
         reply = stop["reply"]
         status, finished = t["status"], bool(DONE.search(reply))
@@ -579,12 +592,16 @@ def purge(con, everything=False):
     needed = "id not in (select turn from items where status in ('new','waiting') and turn is not null)"
     con.execute("begin immediate")  # a turn and its stops go together
     try:
-        n = _drop_turns(con, f"ts<? and {needed}", (cut,), cut)
+        fresh = time.time() - 3600  # a stop this new may still be waiting for its late prompt
+        n = _drop_turns(con, f"ts<? and {needed}", (cut,), fresh)
         n += con.execute(
             "delete from items where status in ('rejected','dropped','undone','stale') and ts<?", (cut,)
         ).rowcount
-        day = time.time() - 86400
-        n += _drop_turns(con, "status='skip' and ts<?", (day,), day)
+        # a skipped turn keeps its place, without text, until the 7 days: a stop it holds for a late prompt stays put
+        n += con.execute(
+            "update turns set reply=null, reply_src=null, status='gone' where status='skip' and ts<?",
+            (time.time() - 86400,),
+        ).rowcount
         n += con.execute(  # a turn kept for a waiting proposal keeps its reply's stop
             "delete from stops where started<? and src not in"
             " (select reply_src from turns where reply_src is not null)",
@@ -848,14 +865,20 @@ def _step1(con, runner):
         for it in out["items"]:
             try:
                 if isinstance(it, dict) and it.get("n") in by:
-                    if (
-                        it.get("kind") not in USER_KINDS
-                        and con.execute(
-                            "select reply is not ? from turns where id=?", (by[it["n"]]["reply"], it["n"])
-                        ).fetchone()[0]
-                    ):  # its reply moved to a late prompt during the call: found there, not here
-                        continue
-                    _make_item(con, by[it["n"]], it)
+                    con.execute("begin immediate")  # no drain moves the reply between the check and the insert
+                    try:
+                        if (
+                            it.get("kind") in USER_KINDS
+                            or not con.execute(
+                                "select reply is not ? from turns where id=?", (by[it["n"]]["reply"], it["n"])
+                            ).fetchone()[0]
+                        ):  # else its reply moved to a late prompt during the call: found there
+                            _make_item(con, by[it["n"]], it)
+                        con.execute("commit")
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.OperationalError):
+                            con.execute("rollback")
+                        raise
             except Exception as e:  # one odd item must not cost the rest of the batch
                 _log(f"item skipped: {type(e).__name__}: {e}")
         for r in rows:  # a reply that came during the call was not read: the turn stays, for its finished work only
