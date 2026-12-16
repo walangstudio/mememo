@@ -347,7 +347,13 @@ def _drain(con, limit=None):
         if mode in MODES and mode != "off":  # read under the write lock: capture off, which purges after it, sticks
             touched = set()
             since = int(since) if since.isascii() and since.isdigit() else 0
+            old = time.time() - 7 * 86400  # past the 7 days no text is written, however late or often it comes
             for name, e in list(events):
+                if e["kind"] == "stop" and e["started"] < old:
+                    continue  # it would only be purged
+                row = {**e, "src": name}
+                if e["kind"] == "prompt" and e["ts"] < old:
+                    row.update(user="", status="gone")  # its place in time, so no stop moves to the turn before
                 # made while capture was off: dropped with the rest. ponytail: clock resolution (15 ms on Windows)
                 # keeps an event made in the same tick as turning it on; a clock stepped back drops events until
                 # it catches up. A counter in capture.mode if either ever matters.
@@ -355,7 +361,7 @@ def _drain(con, limit=None):
                     continue
                 con.execute("savepoint one")
                 try:
-                    if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, {**e, "src": name}):
+                    if (_add_turn if e["kind"] == "prompt" else _add_reply)(con, row):
                         touched.add(e["session"])
                 except sqlite3.OperationalError:
                     raise
@@ -681,7 +687,7 @@ def purge(con, everything=False, limit=None):
         try:  # under the write lock, before the stops go: an applied file outlives its stop row, and is not pending
             pending = {n for n in os.listdir(_path("spool")) if n.endswith(".json") and not _applied(con, n)}
         except OSError:
-            pending = None  # unknown: no file goes this time
+            pending = None  # unknown: no file goes this time, unless capture is off
         if everything:  # capture off: every message goes now
             n = _drop_turns(con, needed, (), float("inf"))
         else:  # its text goes; its place in time stays while a stop belongs to it, so no stop moves to the turn before
@@ -705,8 +711,8 @@ def purge(con, everything=False, limit=None):
         raise
     fails = _fails(con)
     with contextlib.suppress(OSError):  # past 7 days a file goes; one not applied yet goes once it is, as a blank turn
-        for name in os.listdir(_path("spool")) if everything or pending is not None else ():
-            if not everything and name in pending and fails.get(name) != 0:
+        for name in os.listdir(_path("spool")):
+            if not everything and (pending is None or name in pending and fails.get(name) != 0):
                 continue  # not applied yet (busy, or a file still opening): it goes once it is
             with contextlib.suppress(OSError):  # one file in use does not keep the rest
                 if os.path.getmtime(os.path.join(_path("spool"), name)) < cut:

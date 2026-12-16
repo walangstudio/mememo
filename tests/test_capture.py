@@ -1463,6 +1463,7 @@ def test_a_held_database_loses_no_turn_and_keeps_the_prompt_fast(monkeypatch):
 
 
 REAL_CONNECT = capture.sqlite3.connect
+T0 = capture.time.time() - 3600  # inside the 7 days: a drain stores no text older than that
 
 
 def put(con, e):
@@ -1488,9 +1489,9 @@ def spooled():
 
 
 def test_an_event_applied_again_changes_nothing_even_after_later_ones():
-    capture._spool(prompt_event(5.0, "zebra uses port 9"))
-    capture._spool({"kind": "stop", "session": "d", "started": 6.0, "reply": "older answer"})
-    capture._spool({"kind": "stop", "session": "d", "started": 7.0, "reply": "Done. Pushed zebra."})
+    capture._spool(prompt_event(T0 + 5.0, "zebra uses port 9"))
+    capture._spool({"kind": "stop", "session": "d", "started": T0 + 6.0, "reply": "older answer"})
+    capture._spool({"kind": "stop", "session": "d", "started": T0 + 7.0, "reply": "Done. Pushed zebra."})
     events = spooled()
     con = capture._db()
     for e in events[:2]:  # applied, but its file could not be removed: the next drain applies it again
@@ -1500,8 +1501,8 @@ def test_an_event_applied_again_changes_nothing_even_after_later_ones():
 
 
 def test_prompts_with_the_same_time_are_two_turns():
-    capture._spool(prompt_event(5.0, "zebra uses port 9"))
-    capture._spool(prompt_event(5.0, "heron uses port 10"))
+    capture._spool(prompt_event(T0 + 5.0, "zebra uses port 9"))
+    capture._spool(prompt_event(T0 + 5.0, "heron uses port 10"))
     assert [r[0] for r in capture._db().execute("select user from turns order by id")] == [
         "zebra uses port 9",
         "heron uses port 10",
@@ -1583,8 +1584,8 @@ def test_no_reply_is_lost_whatever_order_prompts_and_stops_arrive_in():
 
 
 def test_a_spool_file_that_cannot_be_opened_yet_holds_back_the_ones_after_it(monkeypatch):
-    capture._spool(prompt_event(10.0, "first zebra prompt"))
-    capture._spool({"kind": "stop", "session": "d", "started": 11.0, "reply": "answer one"})
+    capture._spool(prompt_event(T0 + 10.0, "first zebra prompt"))
+    capture._spool({"kind": "stop", "session": "d", "started": T0 + 11.0, "reply": "answer one"})
     real, first = open, spooled()[0]["src"]
 
     def scanned(p, *a, **k):  # an antivirus scanner has the prompt open
@@ -1709,7 +1710,7 @@ def test_a_reply_taken_back_leaves_a_skipped_turn_skipped():
 
 
 def test_an_old_file_that_fails_to_open_once_is_retried_not_set_aside(monkeypatch):
-    capture._spool(prompt_event(10.0, "first zebra prompt"))
+    capture._spool(prompt_event(T0 + 10.0, "first zebra prompt"))
     name = spooled()[0]["src"]
     old = capture.time.time() - 7200
     os.utime(os.path.join(capture._path("spool"), name), (old, old))
@@ -1770,13 +1771,13 @@ def test_a_prompt_with_a_backlog_in_a_long_session_stays_fast():
     con = capture._db()
     con.execute("begin")
     for i in range(2000):
-        capture._add_turn(con, {**prompt_event(float(2 * i), f"zebra fact {i}"), "src": f"p{i:05d}"})
+        capture._add_turn(con, {**prompt_event(T0 + float(2 * i), f"zebra fact {i}"), "src": f"p{i:05d}"})
         capture._add_reply(con, stop_event(float(2 * i + 1), f"answer {i}", f"s{i:05d}"))
     capture._attach(con, "d")
     con.execute("commit")
     for i in range(25):
-        capture._spool(prompt_event(5000.0 + 2 * i, f"late zebra fact {i}"))
-        capture._spool({"kind": "stop", "session": "d", "started": 5001.0 + 2 * i, "reply": f"late answer {i}"})
+        capture._spool(prompt_event(T0 + 5000.0 + 2 * i, f"late zebra fact {i}"))
+        capture._spool({"kind": "stop", "session": "d", "started": T0 + 5001.0 + 2 * i, "reply": f"late answer {i}"})
     started = capture.time.perf_counter()
     capture._db(timeout=0, limit=50).close()
     assert capture.time.perf_counter() - started < 1
@@ -1811,8 +1812,8 @@ def test_half_an_emoji_neither_stops_capture_nor_is_lost():
 
 def test_an_event_the_database_refuses_is_set_aside_and_the_rest_stored(monkeypatch):
     capture._db().close()
-    capture._spool(prompt_event(10.0, "zebra refused prompt"))
-    capture._spool(prompt_event(20.0, "heron stored prompt"))
+    capture._spool(prompt_event(T0 + 10.0, "zebra refused prompt"))
+    capture._spool(prompt_event(T0 + 20.0, "heron stored prompt"))
     real = capture._add_turn
 
     def refuse(con, e):
@@ -1839,8 +1840,8 @@ def test_purging_a_skipped_turn_takes_its_reply_with_it(monkeypatch):
 
 def test_a_failed_batch_keeps_its_files_for_the_next_drain(monkeypatch):
     capture._db().close()
-    capture._spool(prompt_event(10.0, "zebra listens on port 5433"))
-    capture._spool({"kind": "stop", "session": "d", "started": 11.0, "reply": "Done."})
+    capture._spool(prompt_event(T0 + 10.0, "zebra listens on port 5433"))
+    capture._spool({"kind": "stop", "session": "d", "started": T0 + 11.0, "reply": "Done."})
     real = capture._attach
     monkeypatch.setattr(capture, "_attach", lambda *a: (_ for _ in ()).throw(RuntimeError("crash")))
     with pytest.raises(RuntimeError):
@@ -2406,8 +2407,8 @@ def test_files_given_up_on_do_not_use_up_a_hooks_share(monkeypatch):
 
 def test_a_file_given_up_on_is_applied_once_it_opens_and_does_not_hold_up_the_rest_meanwhile(monkeypatch):
     con = capture._db()
-    capture._spool(prompt_event(10.0, "zebra prompt a"))
-    capture._spool(prompt_event(20.0, "zebra prompt b"))
+    capture._spool(prompt_event(T0 + 10.0, "zebra prompt a"))
+    capture._spool(prompt_event(T0 + 20.0, "zebra prompt b"))
     stuck, later = sorted(os.listdir(capture._path("spool")))
     capture._set_meta(con, spool_fail=capture.json.dumps({stuck: 0}))
     real, locked = open, [True]
@@ -2421,7 +2422,7 @@ def test_a_file_given_up_on_is_applied_once_it_opens_and_does_not_hold_up_the_re
     capture._drain(con)
     assert [r[0] for r in con.execute("select user from turns")] == ["zebra prompt b"]
     locked[0] = False  # the scanner lets go
-    capture._spool({"kind": "stop", "session": "d", "started": 15.0, "reply": "the reply to a"})
+    capture._spool({"kind": "stop", "session": "d", "started": T0 + 15.0, "reply": "the reply to a"})
     capture._drain(con)
     rows = con.execute("select user, reply from turns order by ts").fetchall()
     assert [tuple(r) for r in rows] == [("zebra prompt a", "the reply to a"), ("zebra prompt b", None)]
@@ -2509,6 +2510,7 @@ def test_an_applied_reply_file_windows_would_not_remove_goes_with_its_stop_after
         os.utime(os.path.join(d, n), (1, 1))
     with capture.store._locked(d, wait=1):  # no drain here: the purge alone decides
         capture.purge(con)
+    capture._db().close()  # the next drain drops what is past the 7 days, it never stores it
     assert con.execute("select count(*) from stops").fetchone()[0] == 0
     assert os.listdir(d) == []
 
@@ -2531,6 +2533,35 @@ def test_a_purge_that_cannot_list_the_spool_once_deletes_no_pending_file(monkeyp
         capture.purge(con)
         monkeypatch.setattr(capture.os, "listdir", real)
     assert len(os.listdir(d)) == 1
+
+
+def test_a_drain_stores_no_text_from_past_the_seven_days_however_late_it_comes():
+    now = capture.time.time()
+    capture._spool(prompt_event(now - 8 * 86400, "zebra old secret prompt"))
+    capture._spool({"kind": "stop", "session": "d", "started": now - 8 * 86400 + 5, "reply": "zebra old secret reply"})
+    con = capture._db()  # say a drain that read these before a purge removed them, or one days late
+    assert [tuple(r) for r in con.execute("select user, status from turns")] == [("", "gone")]  # its place stays
+    assert con.execute("select count(*) from stops").fetchone()[0] == 0
+    assert os.listdir(capture._path("spool")) == []
+    assert b"zebra old secret" not in raw_bytes()
+
+
+def test_capture_off_empties_the_spool_even_when_listing_it_fails_once(monkeypatch):
+    capture.set_mode("review")
+    capture._spool(prompt_event(capture.time.time(), "zebra pending secret"))
+    con = capture._db(limit=0)
+    real, calls = os.listdir, []
+
+    def flaky(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise PermissionError("busy for a moment")
+        return real(path)
+
+    monkeypatch.setattr(capture.os, "listdir", flaky)
+    capture.purge(con, everything=True)
+    monkeypatch.setattr(capture.os, "listdir", real)
+    assert os.listdir(capture._path("spool")) == []
 
 
 def test_no_other_drain_applies_events_while_a_purge_decides_what_is_pending(monkeypatch):
