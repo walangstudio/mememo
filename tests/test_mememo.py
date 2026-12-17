@@ -302,6 +302,7 @@ def test_slash_command_turns_mememo_on_and_off(tmp_path, monkeypatch, capsys):
 
 def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
     cid, _ = store.add_card("global", "tools", "project", "Build with uv", "uv build")
+    store.add_card("global", "memory", "project", "A topic called memory is a note, not an index", "kept")
     store.add_card("repos/acme/app", "ci", "project", "acme app CI runs on Jenkins", "noted")
     work = tmp_path_factory.mktemp("outside")
     claude = work / "claude-memory"
@@ -317,6 +318,7 @@ def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
     assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*.md")) == [
         "Loose/hand.md",
         "dirs/proj-1234abcd/prefs.md",
+        "global/memory.md",
         "global/tools.md",
         "repos/acme/app/ci.md",
     ]
@@ -347,7 +349,7 @@ def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
     capsys.readouterr()
     cli.main(["import", str(out), "--tree"])
     said = capsys.readouterr().out
-    assert "imported 3 file(s)" in said and "skipped Loose/" in said
+    assert "imported 4 file(s)" in said and "skipped Loose/" in said
     (out / "global" / "tools.md").write_text("# Changed elsewhere")
     cli.main(["import", str(out), "--tree"])
     said = capsys.readouterr().out

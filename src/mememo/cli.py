@@ -241,13 +241,15 @@ def cmd_status(a):
             print("hook error:", e.strip())
 
 
-def _copy_md(src, dest):
-    """Copy src's .md files (not MEMORY.md) into dest; never overwrites. Returns (copied, skipped)."""
+def _copy_md(src, dest, claude=False):
+    """Copy src's .md files into dest, without Claude's MEMORY.md index; never overwrites. Returns (copied, skipped).
+    mememo's own topic 'memory' is memory.md, so only a Claude folder (claude=True) skips it in any case."""
     os.makedirs(dest, exist_ok=True)
     n = skipped = 0
     for name in sorted(os.listdir(src)):
         full = os.path.join(src, name)
-        if not name.endswith(".md") or name.lower() == "memory.md" or os.path.islink(full) or not os.path.isfile(full):
+        index_md = name.lower() == "memory.md" if claude else name == "MEMORY.md"
+        if not name.endswith(".md") or index_md or os.path.islink(full) or not os.path.isfile(full):
             continue  # a link could pull any file on the machine into memory
         target = os.path.join(dest, name)
         try:
@@ -285,7 +287,7 @@ def _md_dirs(root):
                     if any(n.endswith(".md") for n in os.listdir(os.path.join(dirpath, d))):
                         print(f"skipped {os.path.join(dirpath, d)}: deeper than a lane")
         dirs[:] = [d for d in dirs if d not in linked and depth < 3]
-        if any(n.endswith(".md") and n.lower() != "memory.md" for n in names):
+        if any(n.endswith(".md") and n != "MEMORY.md" for n in names):
             yield os.path.relpath(dirpath, root).replace(os.sep, "/"), dirpath
 
 
@@ -325,7 +327,7 @@ def cmd_import(a):
         if not store.valid_lane(_lane(a.lane)):
             sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
         dest = _lane_dir(_lane(a.lane))
-        n, skipped = _copy_md(src, dest)
+        n, skipped = _copy_md(src, dest, claude=True)
     index.sweep()
     print(f"imported {n} file(s) into {dest}" + (f", kept {skipped} existing" if skipped else ""))
 
@@ -362,7 +364,11 @@ def cmd_export(a):
             except UnicodeDecodeError:
                 sys.exit(f"mememo: {index_md} is not UTF-8; nothing exported")
         had = set(os.listdir(dest)) if os.path.isdir(dest) else set()
-        n, skipped = _copy_md(src, dest)
+        n, skipped = _copy_md(src, dest, claude=True)
+        if os.path.exists(os.path.join(src, "memory.md")):
+            print(
+                f"skipped {lane}/memory.md: a Claude folder's MEMORY.md has that name; save its notes under another topic"
+            )
         missing = [
             n
             for n in sorted(set(os.listdir(dest)) - had)
@@ -403,14 +409,11 @@ def _write_settings(path, cfg):
     os.makedirs(folder, exist_ok=True)
     if os.path.exists(real):
         while True:  # the clock can tick coarser than two quick writes
+            backup = f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}-{time.time_ns() % 10**9:09d}"
             try:
-                with (
-                    open(real, "rb") as fin,
-                    open(
-                        f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}-{time.time_ns() % 10**9:09d}", "xb"
-                    ) as fout,
-                ):
+                with open(real, "rb") as fin, open(backup, "xb") as fout:
                     shutil.copyfileobj(fin, fout)
+                shutil.copymode(real, backup)  # a 600 settings file holds secrets: so does its backup
                 break
             except FileExistsError:
                 time.sleep(0.001)
