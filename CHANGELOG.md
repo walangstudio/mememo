@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0 - 2026-12-18
+
+Take memory out, bring it back, and switch mememo off.
+
+- `mememo export <folder>` copies every memory file out as plain markdown, one folder per lane. `--lane <lane>` copies one lane flat, for example back into a Claude memory folder. Existing files there are kept, and a folder inside the memory home is refused.
+- `mememo import <folder> --tree` brings a whole export back, lane folders included. Files already there are kept, so importing twice adds nothing.
+- `mememo uninstall` removes mememo's hooks from the settings file (backed up first), leaves other hooks alone and turns Claude's auto memory back on if `install` turned it off. Memory files stay; `install` turns mememo on again.
+
 ## 2.4.1 - 2026-12-18
 
 - Capture no longer starts analysing while a hook is still writing a prompt made in the same clock tick. Python 3.10 on Windows ticks in half milliseconds, so this could happen there.

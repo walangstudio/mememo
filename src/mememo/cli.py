@@ -238,22 +238,74 @@ def cmd_status(a):
             print("hook error:", e.strip())
 
 
-def cmd_import(a):
-    src = os.path.expanduser(a.src)
-    if not store.valid_lane(_lane(a.lane)):
-        sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
-    dest = os.path.join(store.mem_root(), *_lane(a.lane).split("/"))
+def _copy_md(src, dest):
+    """Copy src's .md files (not MEMORY.md) into dest; never overwrites. Returns (copied, skipped)."""
     os.makedirs(dest, exist_ok=True)
-    n = 0
+    n = skipped = 0
     for name in sorted(os.listdir(src)):
-        if not name.endswith(".md") or name == "MEMORY.md":
+        if not name.endswith(".md") or name == "MEMORY.md" or not os.path.isfile(os.path.join(src, name)):
             continue
         target = os.path.join(dest, name)
-        if not os.path.exists(target):
+        if os.path.exists(target):
+            skipped += 1
+        else:
             shutil.copy2(os.path.join(src, name), target)
             n += 1
+    return n, skipped
+
+
+def _lanes_in(root):
+    for dirpath, _, names in os.walk(root):
+        lane = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        if store.valid_lane(lane) and any(n.endswith(".md") for n in names):
+            yield lane, dirpath
+
+
+def cmd_import(a):
+    src = os.path.expanduser(a.src)
+    if not os.path.isdir(src):
+        sys.exit(f"mememo: no folder {src}")
+    if a.tree:
+        n = skipped = 0
+        for lane, d in _lanes_in(src):
+            c, s = _copy_md(d, os.path.join(store.mem_root(), *lane.split("/")))
+            n, skipped = n + c, skipped + s
+        dest = store.mem_root()
+    else:
+        if not store.valid_lane(_lane(a.lane)):
+            sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
+        dest = os.path.join(store.mem_root(), *_lane(a.lane).split("/"))
+        n, skipped = _copy_md(src, dest)
     index.sweep()
-    print(f"imported {n} file(s) into {dest}")
+    print(f"imported {n} file(s) into {dest}" + (f", kept {skipped} existing" if skipped else ""))
+
+
+def _inside(path, root):
+    root = os.path.abspath(root)
+    try:
+        return binding._same(os.path.commonpath([path, root]), root)
+    except ValueError:  # another drive
+        return False
+
+
+def cmd_export(a):
+    dest = os.path.abspath(os.path.expanduser(a.dest))
+    if _inside(dest, store.home()):
+        sys.exit(f"mememo: {dest} is inside the memory home {store.home()}; export somewhere else")
+    if a.lane:
+        lane = _lane(a.lane)
+        src = os.path.join(store.mem_root(), *lane.split("/"))
+        if not store.valid_lane(lane) or not os.path.isdir(src):
+            sys.exit(
+                f"mememo: no lane {lane!r}; 'mememo notes <lane>' or the folders under {store.mem_root()} list them"
+            )
+        n, skipped = _copy_md(src, dest)
+    else:
+        n = skipped = 0
+        for lane, d in _lanes_in(store.mem_root()):
+            c, s = _copy_md(d, os.path.join(dest, *lane.split("/")))
+            n, skipped = n + c, skipped + s
+    print(f"exported {n} file(s) to {dest}" + (f", kept {skipped} existing there" if skipped else ""))
 
 
 def cmd_restore(a):
@@ -287,14 +339,7 @@ def cmd_install(a):
     hooks = cfg.setdefault("hooks", {})
     project = not binding._same(path, binding.user_settings())
     for event, entries in hooks_config(home, project).items():
-        kept = [
-            e
-            for e in hooks.get(event, [])
-            if not any(
-                "mememo" in h.get("command", "") and "hook.py" in h.get("command", "") for h in e.get("hooks", [])
-            )
-        ]
-        hooks[event] = kept + entries
+        hooks[event] = [e for e in hooks.get(event, []) if not _is_ours(e)] + entries
     if not a.keep_auto_memory:
         cfg["autoMemoryEnabled"] = False
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -306,6 +351,40 @@ def cmd_install(a):
         f"installed mememo hooks into {path}"
         + (f" bound to {home}" if home else "")
         + ("" if a.keep_auto_memory else " (autoMemoryEnabled=false)")
+    )
+
+
+def _is_ours(entry):
+    return any("mememo" in h.get("command", "") and "hook.py" in h.get("command", "") for h in entry.get("hooks", []))
+
+
+def cmd_uninstall(a):
+    path = os.path.expanduser(a.settings)
+    if not os.path.exists(path):
+        sys.exit(f"mememo: no settings file {path}")
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    shutil.copy2(path, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}")
+    hooks = cfg.get("hooks", {})
+    removed = 0
+    for event in list(hooks):
+        kept = [e for e in hooks[event] if not _is_ours(e)]
+        removed += len(hooks[event]) - len(kept)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if "hooks" in cfg and not hooks:
+        del cfg["hooks"]
+    native = cfg.get("autoMemoryEnabled") is False
+    if native:
+        del cfg["autoMemoryEnabled"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    print(
+        f"removed {removed} mememo hook(s) from {path}"
+        + (" and turned Claude's auto memory back on" if native else "")
+        + f". Memory in {store.home()} is kept; restart sessions."
     )
 
 
@@ -379,7 +458,12 @@ def main(argv=None):
     s = sub.add_parser("import", help="copy markdown memory files (e.g. a Claude memory dir)")
     s.add_argument("src")
     s.add_argument("--lane")
+    s.add_argument("--tree", action="store_true", help="src is a whole 'mememo export': keep its lane folders")
     s.set_defaults(fn=cmd_import)
+    s = sub.add_parser("export", help="copy memory files out as plain markdown")
+    s.add_argument("dest")
+    s.add_argument("--lane", help="only this lane, flat (e.g. into a Claude memory dir); default: every lane")
+    s.set_defaults(fn=cmd_export)
     s = sub.add_parser("restore", help="restore a file from history")
     s.add_argument("path")
     s.add_argument("-n", type=int, default=-1, help="snapshot index, default latest")
@@ -391,6 +475,9 @@ def main(argv=None):
     )
     s.add_argument("--keep-auto-memory", action="store_true")
     s.set_defaults(fn=cmd_install)
+    s = sub.add_parser("uninstall", help="remove mememo hooks and turn Claude's auto memory back on")
+    s.add_argument("--settings", default="~/.claude/settings.json")
+    s.set_defaults(fn=cmd_uninstall)
     s = sub.add_parser("capture", help="automatic capture of notes from finished turns (default off)")
     s.add_argument("action", choices=["on", "auto", "off", "status", "run"])
     s.set_defaults(fn=capture.cmd_capture)
@@ -403,7 +490,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     a = p.parse_args(argv)
-    if a.fn is not cmd_install:
+    if a.fn not in (cmd_install, cmd_uninstall):
         _pick_home(a.use_home)
     a.fn(a)
 

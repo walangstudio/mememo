@@ -162,6 +162,55 @@ def test_install_is_idempotent(tmp_path):
     assert len(cfg["hooks"]["Stop"]) == 2
 
 
+def test_uninstall_restores_native_memory_and_keeps_other_hooks(tmp_path):
+    settings = tmp_path / "settings.json"
+    other = {"hooks": [{"type": "command", "command": "other"}]}
+    settings.write_text(json.dumps({"model": "x", "hooks": {"Stop": [other]}}))
+    cli.main(["install", "--settings", str(settings)])
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {"model": "x", "hooks": {"Stop": [other]}}
+    settings.write_text(json.dumps({"autoMemoryEnabled": True}))
+    cli.main(["install", "--settings", str(settings), "--keep-auto-memory"])
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {"autoMemoryEnabled": True}
+
+
+def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
+    cid, _ = store.add_card("global", "tools", "project", "Build with uv", "uv build")
+    store.add_card("repos/acme/app", "ci", "project", "acme app CI runs on Jenkins", "noted")
+    work = tmp_path_factory.mktemp("outside")
+    claude = work / "claude-memory"
+    claude.mkdir()
+    (claude / "MEMORY.md").write_text("index")
+    (claude / "prefs.md").write_text("# Prefs\n\nTabs, not spaces.")
+    cli.main(["import", str(claude), "--lane", "dirs/proj-1234abcd"])
+    out = work / "out"
+    cli.main(["export", str(out)])
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*.md")) == [
+        "dirs/proj-1234abcd/prefs.md",
+        "global/tools.md",
+        "repos/acme/app/ci.md",
+    ]
+    flat = work / "flat"
+    cli.main(["export", str(flat), "--lane", "dirs/proj-1234abcd"])
+    assert [p.name for p in flat.iterdir()] == ["prefs.md"]
+    with pytest.raises(SystemExit):
+        cli.main(["export", os.path.join(store.home(), "x")])
+    with pytest.raises(SystemExit):
+        cli.main(["export", str(flat), "--lane", "repos/no/such"])
+
+    monkeypatch.setenv("MEMEMO_HOME", str(work / "laptop"))
+    capsys.readouterr()
+    cli.main(["import", str(out), "--tree"])
+    assert "imported 3 file(s)" in capsys.readouterr().out
+    cli.main(["import", str(out), "--tree"])
+    assert "imported 0 file(s)" in capsys.readouterr().out
+    hits = search.search(swept(), "acme app CI Jenkins", semantic=False)
+    assert hits and hits[0]["claim"] == "acme app CI runs on Jenkins"
+    cli.main(["show", cid])
+    assert "uv build" in capsys.readouterr().out
+
+
 def test_heading_inside_card_body_stays_in_card():
     old, _ = store.add_card(
         "global", "tools", "project", "Install oldtool with pipx", "Run:\n# install\npipx install oldtool"
