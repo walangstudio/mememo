@@ -4,11 +4,11 @@
 
 Switch mememo on and off from Claude, and take memory out and back in as plain markdown.
 
-- `/mememo on`, `/mememo off`, `/mememo status` in Claude Code. `install` writes the command to `~/.claude/commands/mememo.md` (never over a `/mememo` of your own); `mememo on` and `mememo off` do the same from a terminal. Off removes mememo's hooks and gives Claude its own memory back; on puts them back. New sessions pick up the change.
+- `/mememo on`, `/mememo off`, `/mememo status` in Claude Code. `install` writes the command to `~/.claude/commands/mememo.md` (never over a `/mememo` of your own); `mememo on` and `mememo off` do the same from a terminal. Off removes mememo's hooks and gives Claude its own memory back; on puts them back as they were, bound to the same memory home. The command may only run mememo. New sessions pick up the change.
 - `mememo uninstall` (what off runs) takes out only mememo's hooks, keeps every other hook, also one in the same entry, and puts back the `autoMemoryEnabled` value install replaced. A value you set yourself stays. A file with no mememo hooks is left untouched. Memory files stay.
-- `mememo export <folder>` copies every memory file out as plain markdown, keeping its folder. `--lane <lane>` copies one lane flat and writes a `MEMORY.md` index, so the folder works as a Claude memory folder. Files already there are kept; a folder inside the memory home is refused.
+- `mememo export <folder>` copies every memory file out as plain markdown, keeping its folder. `--lane <lane>` copies one lane flat and lists the new files in the folder's `MEMORY.md` (made if missing), so the folder works as a Claude memory folder. Files already there are kept; a folder inside the memory home is refused.
 - `mememo import <folder> --tree` brings a whole export back. Files already there are kept, and the ones whose content differs are named so you can merge them. Folders that are not lanes are named and skipped. Linked files are never copied.
-- `install` and `uninstall` refuse a settings file they cannot read as one, read files saved with a BOM, back up before writing and replace the file in one step. `--settings` defaults to `$CLAUDE_CONFIG_DIR/settings.json` when that is set.
+- `install` and `uninstall` refuse a settings file they cannot read as one, read files saved with a BOM, back up before writing (newest five kept), replace the file in one step and keep a linked settings file linked. `--settings` defaults to `$CLAUDE_CONFIG_DIR/settings.json` when that is set.
 - Codex: not yet. Its memory and hooks are configured differently; it follows.
 
 ## 2.4.1 - 2026-12-18

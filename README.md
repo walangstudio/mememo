@@ -61,7 +61,7 @@ mememo export ~/.claude/projects/<project>/memory --lane <lane>  # one lane flat
 mememo import ~/mememo-export --tree                             # another machine or home: a whole export
 ```
 
-Export and import never overwrite a file; import names the ones that differ.
+Export and import never overwrite a file; import names the ones that differ. `dirs/<slug>` lanes hash the folder path, so on another machine they match only the same path; move notes you need there into `global` or `repos/<owner>/<repo>`.
 
 After upgrading, restart running agent sessions and let a running capture finish (`capture.lock` gone). One memory home belongs to one mememo build: don't share it between builds, or between Windows and WSL. Going back to an older build repeats notes already shown once.
 

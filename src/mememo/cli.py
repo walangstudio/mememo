@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 
 from . import __version__, binding, capture, index, live, notes, search, store, vectors
@@ -250,7 +251,12 @@ def _copy_md(src, dest):
         target = os.path.join(dest, name)
         try:
             with open(full, "rb") as fin, open(target, "xb") as fout:
-                shutil.copyfileobj(fin, fout)
+                try:
+                    shutil.copyfileobj(fin, fout)
+                except OSError:
+                    fout.close()
+                    os.remove(target)  # a half-written copy would read as "differs" forever
+                    raise
         except FileExistsError:
             skipped += 1
             if os.path.islink(target) or not filecmp.cmp(full, target, shallow=False):
@@ -265,7 +271,14 @@ def _md_dirs(root):
     """(relative folder, folder) for each folder with memory files; links and junctions are not followed."""
     for dirpath, dirs, names in os.walk(root):
         real = os.path.realpath(dirpath)
-        dirs[:] = [d for d in dirs if binding._same(os.path.realpath(os.path.join(dirpath, d)), os.path.join(real, d))]
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        linked = [
+            d for d in dirs if not binding._same(os.path.realpath(os.path.join(dirpath, d)), os.path.join(real, d))
+        ]
+        for d in linked:
+            print(f"skipped linked folder {os.path.join(dirpath, d)}")
+        dirs[:] = [d for d in dirs if d not in linked and depth < 3]  # lanes are at most 3 deep
         if any(n.endswith(".md") and n != "MEMORY.md" for n in names):
             yield os.path.relpath(dirpath, root).replace(os.sep, "/"), dirpath
 
@@ -277,6 +290,13 @@ def _lanes_in(root):
     for rel, _ in other:
         print(f"skipped {rel}/: not a lane (global, repos/<owner>/<repo>, dirs/<slug>)")
     return lanes
+
+
+def _lane_dir(lane):
+    target = os.path.join(store.mem_root(), *lane.split("/"))
+    if not _inside(target, store.mem_root()):  # realpath resolves a linked parent even before the folder exists
+        sys.exit(f"mememo: {target} leads outside {store.mem_root()}")
+    return target
 
 
 def cmd_import(a):
@@ -291,17 +311,14 @@ def cmd_import(a):
             sys.exit(f"mememo: no lane folders (global, repos/<owner>/<repo>, dirs/<slug>) in {src}")
         n = skipped = 0
         for lane, d in lanes:
-            target = os.path.join(store.mem_root(), *lane.split("/"))
-            os.makedirs(target, exist_ok=True)
-            if not _inside(os.path.realpath(target), os.path.realpath(store.mem_root())):
-                sys.exit(f"mememo: {target} leads outside {store.mem_root()}")
+            target = _lane_dir(lane)
             c, s = _copy_md(d, target)
             n, skipped = n + c, skipped + s
         dest = store.mem_root()
     else:
         if not store.valid_lane(_lane(a.lane)):
             sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
-        dest = os.path.join(store.mem_root(), *_lane(a.lane).split("/"))
+        dest = _lane_dir(_lane(a.lane))
         n, skipped = _copy_md(src, dest)
     index.sweep()
     print(f"imported {n} file(s) into {dest}" + (f", kept {skipped} existing" if skipped else ""))
@@ -326,13 +343,24 @@ def cmd_export(a):
             sys.exit(
                 f"mememo: no lane {lane!r}; 'mememo notes <lane>' or the folders under {store.mem_root()} list them"
             )
+        had = set(os.listdir(dest)) if os.path.isdir(dest) else set()
         n, skipped = _copy_md(src, dest)
-        index_md = os.path.join(dest, "MEMORY.md")
-        if not os.path.exists(index_md):  # Claude's auto memory reads topic files through this index
-            with open(index_md, "w", encoding="utf-8") as f:
-                for name in sorted(os.listdir(dest)):
-                    if name.endswith(".md") and name != "MEMORY.md":
-                        f.write(f"- [{name[:-3]}]({name})\n")
+        index_md = os.path.join(dest, "MEMORY.md")  # Claude's auto memory finds topic files through this index
+        if os.path.islink(index_md):
+            sys.exit(f"mememo: {index_md} is a link; add the files to it by hand")
+        listed = ""
+        if os.path.exists(index_md):
+            with open(index_md, encoding="utf-8", errors="replace") as f:
+                listed = f.read()
+        missing = [
+            n
+            for n in sorted(set(os.listdir(dest)) - had)
+            if n.endswith(".md") and n != "MEMORY.md" and f"({n})" not in listed
+        ]
+        if missing:
+            with open(index_md, "a", encoding="utf-8") as f:
+                f.write("" if not listed or listed.endswith("\n") else "\n")
+                f.writelines(f"- [{n[:-3]}]({n})\n" for n in missing)
     else:
         n = skipped = 0
         for rel, d in _md_dirs(store.mem_root()):  # everything the index reads, lane or not
@@ -359,19 +387,38 @@ def hooks_config(home=None, project=False):
 
 
 def _write_settings(path, cfg):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    if os.path.exists(path):
-        shutil.copy2(path, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}-{time.time_ns() % 10**9:09d}")
-    tmp = f"{path}.mememo-tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+    real = os.path.realpath(path)  # a dotfiles link keeps pointing at the file it links
+    folder = os.path.dirname(real) or "."
+    os.makedirs(folder, exist_ok=True)
+    if os.path.exists(real):
+        shutil.copy2(real, f"{path}.mememo-backup-{time.strftime('%Y%m%d%H%M%S')}-{time.time_ns() % 10**9:09d}")
+        old = sorted(
+            n
+            for n in os.listdir(os.path.dirname(path) or ".")
+            if n.startswith(os.path.basename(path) + ".mememo-backup-")
+        )
+        for n in old[:-5]:  # backups can hold secrets: keep the newest five
+            os.remove(os.path.join(os.path.dirname(path) or ".", n))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".mememo-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        if os.path.exists(real):
+            shutil.copymode(real, tmp)
+        os.replace(tmp, real)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _read_settings(path):
-    with open(path, encoding="utf-8-sig") as f:
-        cfg = json.load(f)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    except ValueError:  # empty, broken or UTF-16
+        cfg = None
     hooks = cfg.get("hooks", {}) if isinstance(cfg, dict) else None
     if not isinstance(hooks, dict) or not all(
         isinstance(v, list) and all(isinstance(e, dict) and isinstance(e.get("hooks", []), list) for e in v)
@@ -384,12 +431,12 @@ def _read_settings(path):
 SLASH = """---
 description: Turn mememo on (its own memory) or off (Claude's native memory)
 argument-hint: on | off | status
-allowed-tools: Bash
+allowed-tools: Bash({cmd} slash:*)
 ---
 <!-- written by mememo install -->
-Run this with the Bash tool and show its output. With no argument use status.
+Run this with the Bash tool exactly as written and show its output.
 
-{cmd} $ARGUMENTS
+{cmd} slash $ARGUMENTS
 
 After on or off, tell the user it takes effect in sessions started from now on.
 """
@@ -398,7 +445,7 @@ After on or off, tell the user it takes effect in sessions started from now on.
 def _write_slash():
     path = os.path.join(os.path.dirname(binding.user_settings()), "commands", "mememo.md")
     if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             if "written by mememo install" not in f.read():
                 return  # the user's own /mememo
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -406,8 +453,36 @@ def _write_slash():
         f.write(SLASH.format(cmd=search.cli_command()))
 
 
+def _sidecar(path):
+    """What uninstall needs to put back, and what 'on' needs to restore."""
+    try:
+        with open(f"{path}.mememo-state", encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_sidecar(path, state):
+    if state:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(f"{path}.mememo-state", "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(f"{path}.mememo-state")
+
+
 def cmd_install(a):
     path = os.path.expanduser(a.settings or binding.user_settings())
+    state = _sidecar(path)
+    if a.cmd == "on":  # off then on changes nothing: same home, same auto memory choice
+        try:
+            found = binding._installed(path, None) if os.path.exists(path) else None
+        except ValueError as e:
+            sys.exit(f"mememo: {e}")
+        a.home = found[0] if found else state.get("home")
+        a.keep_auto_memory = bool(found) or bool(state.get("kept_auto_memory"))
     try:
         home = binding.check(binding.clean(a.home)) if a.home else None
     except ValueError as e:
@@ -418,13 +493,12 @@ def cmd_install(a):
     for event, entries in hooks_config(home, project).items():
         hooks[event] = _without_ours(hooks.get(event, [])) + entries
     before = cfg.get("autoMemoryEnabled")
-    turned_off = not a.keep_auto_memory and before is not False
-    if turned_off:
+    state = {k: v for k, v in state.items() if k == "auto_memory_before"}
+    if not a.keep_auto_memory and before is not False:
         cfg["autoMemoryEnabled"] = False
+        state["auto_memory_before"] = before  # uninstall puts back only what install changed
+    _save_sidecar(path, state)  # before the settings: a crash between leaves a way back
     _write_settings(path, cfg)
-    if turned_off:  # uninstall puts back what was there, and only if install turned it off
-        with open(f"{path}.mememo-auto-off", "w", encoding="utf-8") as f:
-            json.dump({"autoMemoryEnabled": before}, f)
     if home:
         binding.remember_home(home)
     if not project and not home:
@@ -437,8 +511,8 @@ def cmd_install(a):
 
 
 def _ours(hook):
-    cmd = hook.get("command") or ""
-    return "mememo" in cmd and "hook.py" in cmd
+    cmd = hook.get("command")
+    return isinstance(cmd, str) and "mememo" in cmd and "hook.py" in cmd
 
 
 def _without_ours(entries):
@@ -456,6 +530,7 @@ def cmd_uninstall(a):
     if not os.path.exists(path):
         sys.exit(f"mememo: no settings file {path}")
     cfg = _read_settings(path)
+    found = binding._installed(path, None)
     hooks = cfg.get("hooks", {})
     removed = 0
     for event in list(hooks):
@@ -467,11 +542,10 @@ def cmd_uninstall(a):
             del hooks[event]
     if "hooks" in cfg and not hooks:
         del cfg["hooks"]
-    marker = f"{path}.mememo-auto-off"
-    native = os.path.exists(marker) and cfg.get("autoMemoryEnabled") is False
+    state = _sidecar(path)
+    native = "auto_memory_before" in state and cfg.get("autoMemoryEnabled") is False
     if native:
-        with open(marker, encoding="utf-8") as f:
-            before = json.load(f).get("autoMemoryEnabled")
+        before = state["auto_memory_before"]
         if before is None:
             del cfg["autoMemoryEnabled"]
         else:
@@ -479,13 +553,28 @@ def cmd_uninstall(a):
     if not removed and not native:
         sys.exit(f"mememo: no mememo hooks in {path}; nothing changed")
     _write_settings(path, cfg)
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(marker)
+    back = {"home": found[0]} if found and found[0] else {}  # what 'on' restores
+    if "auto_memory_before" not in state:
+        back["kept_auto_memory"] = True
+    _save_sidecar(path, back)
     print(
         f"removed {removed} mememo hook(s) from {path}"
         + (" and turned Claude's auto memory back on" if native else "")
         + ". Memory files are kept; restart sessions."
     )
+
+
+def cmd_slash(a):
+    if a.action == "status":
+        try:
+            found = binding._installed(binding.user_settings(), None)
+        except (OSError, ValueError):
+            found = None
+        print(f"mememo is {'on' if found else 'off'} for new sessions ({binding.user_settings()})")
+        _pick_home(None)
+        return cmd_status(a)
+    a.cmd, a.settings, a.home, a.keep_auto_memory = a.action, None, None, False
+    (cmd_install if a.action == "on" else cmd_uninstall)(a)
 
 
 def _pick_home(explicit):
@@ -575,6 +664,9 @@ def main(argv=None):
     )
     s.add_argument("--keep-auto-memory", action="store_true")
     s.set_defaults(fn=cmd_install)
+    s = sub.add_parser("slash", help="what the /mememo command runs")
+    s.add_argument("action", nargs="?", default="status", choices=("on", "off", "status"))
+    s.set_defaults(fn=cmd_slash)
     s = sub.add_parser("on", help="mememo memory on: install into the user's Claude settings")
     s.set_defaults(fn=cmd_install, settings=None, home=None, keep_auto_memory=False)
     s = sub.add_parser("off", help="mememo off, Claude's native memory back on (uninstall from the user's settings)")
@@ -594,7 +686,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     a = p.parse_args(argv)
-    if a.fn not in (cmd_install, cmd_uninstall):
+    if a.fn not in (cmd_install, cmd_uninstall, cmd_slash):
         _pick_home(a.use_home)
     a.fn(a)
 

@@ -193,14 +193,54 @@ def test_uninstall_restores_native_memory_and_keeps_other_hooks(tmp_path):
     assert settings.read_text() == untouched
 
 
+def test_off_then_on_keeps_the_home_and_auto_memory_choice(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    settings = tmp_path / "claude" / "settings.json"
+    work = tmp_path / "work-mem"
+    work.mkdir()
+    cli.main(["install", "--home", str(work), "--keep-auto-memory"])
+    first = json.loads(settings.read_text())
+    cli.main(["off"])
+    assert json.loads(settings.read_text()) == {}
+    cli.main(["on"])
+    assert json.loads(settings.read_text()) == first
+    cli.main(["on"])  # on while on changes nothing
+    assert json.loads(settings.read_text()) == first
+
+
+def test_settings_link_and_mode_survive(tmp_path):
+    real = tmp_path / "dotfiles" / "settings.json"
+    real.parent.mkdir()
+    real.write_text("{}")
+    link = tmp_path / "settings.json"
+    try:
+        os.symlink(real, link)
+    except OSError:
+        pytest.skip("no symlink rights")
+    cli.main(["install", "--settings", str(link)])
+    assert os.path.islink(link) and "hook.py" in real.read_text()
+    for _ in range(7):
+        cli.main(["install", "--settings", str(link)])
+    assert len([p for p in tmp_path.iterdir() if ".mememo-backup-" in p.name]) == 5
+
+
 def test_install_refuses_a_malformed_settings_file(tmp_path):
     settings = tmp_path / "settings.json"
-    for bad in ('{"hooks": null}', '{"hooks": {"Stop": [1]}}', '{"hooks": {"Stop": [{"hooks": null}]}}', "[]"):
+    bads = ['{"hooks": null}', '{"hooks": {"Stop": [1]}}', '{"hooks": {"Stop": [{"hooks": null}]}}', "[]", "", "{"]
+    for bad in bads:
         settings.write_text(bad)
         for cmd in ("install", "uninstall"):
             with pytest.raises(SystemExit):
                 cli.main([cmd, "--settings", str(settings)])
             assert settings.read_text() == bad
+    settings.write_text('{"hooks": {}}', encoding="utf-16")
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--settings", str(settings)])
+    odd = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": 7}]}]}}
+    settings.write_text(json.dumps(odd))
+    cli.main(["install", "--settings", str(settings)])
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == odd
 
 
 def test_slash_command_turns_mememo_on_and_off(tmp_path, monkeypatch, capsys):
@@ -208,12 +248,18 @@ def test_slash_command_turns_mememo_on_and_off(tmp_path, monkeypatch, capsys):
     settings = tmp_path / "claude" / "settings.json"
     cli.main(["on"])
     slash = (tmp_path / "claude" / "commands" / "mememo.md").read_text()
-    assert "hook.py" in slash and "$ARGUMENTS" in slash
+    assert 'hook.py" slash $ARGUMENTS' in slash and "allowed-tools: Bash(" in slash
+    capsys.readouterr()
+    cli.main(["slash"])  # no argument: status, never hook mode waiting on stdin
+    assert "mememo is on" in capsys.readouterr().out
     assert json.loads(settings.read_text())["autoMemoryEnabled"] is False
     cli.main(["off"])
     assert json.loads(settings.read_text()) == {}
     assert "auto memory back on" in capsys.readouterr().out
     assert (tmp_path / "claude" / "commands" / "mememo.md").exists()  # so /mememo on still works
+    cli.main(["slash", "on"])
+    cli.main(["slash", "off"])
+    assert json.loads(settings.read_text()) == {}
     own = tmp_path / "claude" / "commands" / "mememo.md"
     own.write_text("my own command")
     cli.main(["on"])
@@ -244,6 +290,10 @@ def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
     cli.main(["export", str(flat), "--lane", "dirs/proj-1234abcd"])
     assert sorted(p.name for p in flat.iterdir()) == ["MEMORY.md", "prefs.md"]
     assert (flat / "MEMORY.md").read_text() == "- [prefs](prefs.md)\n"
+    cli.main(["export", str(claude), "--lane", "global"])  # a Claude memory folder with its own index
+    assert (claude / "MEMORY.md").read_text() == "index\n- [tools](tools.md)\n"
+    cli.main(["export", str(claude), "--lane", "global"])
+    assert (claude / "MEMORY.md").read_text() == "index\n- [tools](tools.md)\n"
     with pytest.raises(SystemExit):
         cli.main(["export", os.path.join(store.home(), "x")])
     with pytest.raises(SystemExit):
