@@ -45,17 +45,23 @@ mememo install                                       # hooks into ~/.claude/sett
 
 `install` backs up the settings file and wires hooks to the base interpreter directly (`pythonw.exe -I -S .../hook.py`). The injected save protocol gives the agent the same fast path for CLI calls (`python.exe -I -S .../hook.py add ...`); the `mememo` launcher works for humans but can take seconds per call on Windows.
 
-Switch off and back:
+Switch off and back, in Claude Code or a terminal:
 
 ```
-mememo uninstall                                   # hooks out, Claude's auto memory back on; memory kept
-mememo export ~/mememo-export                      # every lane as plain markdown
-mememo export ~/.claude/projects/<project>/memory --lane <lane>   # one lane, flat, as Claude memory files
-mememo import ~/mememo-export --tree               # on another machine or home: bring a whole export in
-mememo install                                     # on again
+/mememo off            # or: mememo off. Hooks out, Claude's own memory back; memory files kept
+/mememo on             # or: mememo on
+/mememo status
 ```
 
-Export and import never overwrite a file that is already there.
+The change applies to sessions started afterwards. Move memory as plain markdown:
+
+```
+mememo export ~/mememo-export                                    # every memory file, folders kept
+mememo export ~/.claude/projects/<project>/memory --lane <lane>  # one lane flat, with a MEMORY.md index
+mememo import ~/mememo-export --tree                             # another machine or home: a whole export
+```
+
+Export and import never overwrite a file; import names the ones that differ.
 
 After upgrading, restart running agent sessions and let a running capture finish (`capture.lock` gone). One memory home belongs to one mememo build: don't share it between builds, or between Windows and WSL. Going back to an older build repeats notes already shown once.
 

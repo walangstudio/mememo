@@ -167,12 +167,57 @@ def test_uninstall_restores_native_memory_and_keeps_other_hooks(tmp_path):
     other = {"hooks": [{"type": "command", "command": "other"}]}
     settings.write_text(json.dumps({"model": "x", "hooks": {"Stop": [other]}}))
     cli.main(["install", "--settings", str(settings)])
+    cli.main(["install", "--settings", str(settings)])
     cli.main(["uninstall", "--settings", str(settings)])
     assert json.loads(settings.read_text()) == {"model": "x", "hooks": {"Stop": [other]}}
-    settings.write_text(json.dumps({"autoMemoryEnabled": True}))
+    for before in ({"autoMemoryEnabled": True}, {"autoMemoryEnabled": False}):
+        settings.write_text(json.dumps(before))
+        cli.main(["install", "--settings", str(settings), "--keep-auto-memory"])
+        cli.main(["uninstall", "--settings", str(settings)])
+        assert json.loads(settings.read_text()) == before
+        cli.main(["install", "--settings", str(settings)])
+        cli.main(["uninstall", "--settings", str(settings)])
+        assert json.loads(settings.read_text()) == before  # off before mememo stays off
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}))
     cli.main(["install", "--settings", str(settings), "--keep-auto-memory"])
+    cfg = json.loads(settings.read_text())
+    shared = cfg["hooks"]["Stop"].pop()["hooks"] + cfg["hooks"]["Stop"][0]["hooks"]  # one entry, both hooks
+    cfg["hooks"]["Stop"] = [{"hooks": shared}]
+    settings.write_text("\ufeff" + json.dumps(cfg), encoding="utf-8")  # PowerShell writes a BOM
     cli.main(["uninstall", "--settings", str(settings)])
-    assert json.loads(settings.read_text()) == {"autoMemoryEnabled": True}
+    assert json.loads(settings.read_text())["hooks"]["Stop"] == [{"hooks": [{"type": "command", "command": "mine"}]}]
+    untouched = json.dumps({"autoMemoryEnabled": False, "hooks": {"Stop": [other]}}, indent=2)
+    settings.write_text(untouched)
+    with pytest.raises(SystemExit):
+        cli.main(["uninstall", "--settings", str(settings)])
+    assert settings.read_text() == untouched
+
+
+def test_install_refuses_a_malformed_settings_file(tmp_path):
+    settings = tmp_path / "settings.json"
+    for bad in ('{"hooks": null}', '{"hooks": {"Stop": [1]}}', '{"hooks": {"Stop": [{"hooks": null}]}}', "[]"):
+        settings.write_text(bad)
+        for cmd in ("install", "uninstall"):
+            with pytest.raises(SystemExit):
+                cli.main([cmd, "--settings", str(settings)])
+            assert settings.read_text() == bad
+
+
+def test_slash_command_turns_mememo_on_and_off(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    settings = tmp_path / "claude" / "settings.json"
+    cli.main(["on"])
+    slash = (tmp_path / "claude" / "commands" / "mememo.md").read_text()
+    assert "hook.py" in slash and "$ARGUMENTS" in slash
+    assert json.loads(settings.read_text())["autoMemoryEnabled"] is False
+    cli.main(["off"])
+    assert json.loads(settings.read_text()) == {}
+    assert "auto memory back on" in capsys.readouterr().out
+    assert (tmp_path / "claude" / "commands" / "mememo.md").exists()  # so /mememo on still works
+    own = tmp_path / "claude" / "commands" / "mememo.md"
+    own.write_text("my own command")
+    cli.main(["on"])
+    assert own.read_text() == "my own command"
 
 
 def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
@@ -184,27 +229,46 @@ def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
     (claude / "MEMORY.md").write_text("index")
     (claude / "prefs.md").write_text("# Prefs\n\nTabs, not spaces.")
     cli.main(["import", str(claude), "--lane", "dirs/proj-1234abcd"])
+    os.makedirs(os.path.join(store.mem_root(), "Loose"))
+    with open(os.path.join(store.mem_root(), "Loose", "hand.md"), "w") as f:
+        f.write("# Hand made\n\nkept by export")
     out = work / "out"
     cli.main(["export", str(out)])
     assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*.md")) == [
+        "Loose/hand.md",
         "dirs/proj-1234abcd/prefs.md",
         "global/tools.md",
         "repos/acme/app/ci.md",
     ]
     flat = work / "flat"
     cli.main(["export", str(flat), "--lane", "dirs/proj-1234abcd"])
-    assert [p.name for p in flat.iterdir()] == ["prefs.md"]
+    assert sorted(p.name for p in flat.iterdir()) == ["MEMORY.md", "prefs.md"]
+    assert (flat / "MEMORY.md").read_text() == "- [prefs](prefs.md)\n"
     with pytest.raises(SystemExit):
         cli.main(["export", os.path.join(store.home(), "x")])
     with pytest.raises(SystemExit):
         cli.main(["export", str(flat), "--lane", "repos/no/such"])
+    with pytest.raises(SystemExit):
+        cli.main(["import", str(out), "--tree", "--lane", "global"])
+    with pytest.raises(SystemExit):
+        cli.main(["import", str(flat), "--tree"])  # one lane's files, not an export
+    secret = work / "secret.txt"
+    secret.write_text("private")
+    try:
+        os.symlink(secret, out / "global" / "linked.md")
+    except OSError:
+        pass  # no symlink rights on this Windows account
 
     monkeypatch.setenv("MEMEMO_HOME", str(work / "laptop"))
     capsys.readouterr()
     cli.main(["import", str(out), "--tree"])
-    assert "imported 3 file(s)" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "imported 3 file(s)" in said and "skipped Loose/" in said
+    (out / "global" / "tools.md").write_text("# Changed elsewhere")
     cli.main(["import", str(out), "--tree"])
-    assert "imported 0 file(s)" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "imported 0 file(s)" in said and said.count("differs from") == 1 and "tools.md" in said
+    assert not os.path.lexists(os.path.join(store.mem_root(), "global", "linked.md"))
     hits = search.search(swept(), "acme app CI Jenkins", semantic=False)
     assert hits and hits[0]["claim"] == "acme app CI runs on Jenkins"
     cli.main(["show", cid])
