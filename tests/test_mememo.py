@@ -208,7 +208,41 @@ def test_off_then_on_keeps_the_home_and_auto_memory_choice(tmp_path, monkeypatch
     assert json.loads(settings.read_text()) == first
 
 
-def test_settings_link_and_mode_survive(tmp_path):
+def test_off_after_a_2_4_0_install_gives_native_memory_back(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    cfg = {"hooks": cli.hooks_config(), "autoMemoryEnabled": False}  # what 2.4.0 wrote, with no state file
+    settings.write_text(json.dumps(cfg))
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {}
+    settings.write_text(json.dumps(cfg))
+    cli.main(["install", "--settings", str(settings)])  # upgrading over it keeps the same way back
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {}
+
+
+def test_a_failed_write_during_on_keeps_the_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    work = tmp_path / "work-mem"
+    work.mkdir()
+    cli.main(["install", "--home", str(work)])
+    cli.main(["off"])
+    real = cli._write_settings
+
+    def full_disk(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_write_settings", full_disk)
+    with pytest.raises(OSError):
+        cli.main(["on"])
+    monkeypatch.setattr(cli, "_write_settings", real)
+    cli.main(["on"])
+    from mememo import binding
+
+    home = binding._installed(str(tmp_path / "claude" / "settings.json"), None)[0]
+    assert binding._same(home, work)
+
+
+def test_settings_link_survives_and_backups_stay_five(tmp_path):
     real = tmp_path / "dotfiles" / "settings.json"
     real.parent.mkdir()
     real.write_text("{}")
