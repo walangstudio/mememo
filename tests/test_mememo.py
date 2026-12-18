@@ -162,6 +162,205 @@ def test_install_is_idempotent(tmp_path):
     assert len(cfg["hooks"]["Stop"]) == 2
 
 
+def test_uninstall_restores_native_memory_and_keeps_other_hooks(tmp_path):
+    settings = tmp_path / "settings.json"
+    other = {"hooks": [{"type": "command", "command": "other"}]}
+    settings.write_text(json.dumps({"model": "x", "hooks": {"Stop": [other]}}))
+    cli.main(["install", "--settings", str(settings)])
+    cli.main(["install", "--settings", str(settings)])
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {"model": "x", "hooks": {"Stop": [other]}}
+    for before in ({"autoMemoryEnabled": True}, {"autoMemoryEnabled": False}):
+        settings.write_text(json.dumps(before))
+        cli.main(["install", "--settings", str(settings), "--keep-auto-memory"])
+        cli.main(["uninstall", "--settings", str(settings)])
+        assert json.loads(settings.read_text()) == before
+        cli.main(["install", "--settings", str(settings)])
+        cli.main(["uninstall", "--settings", str(settings)])
+        assert json.loads(settings.read_text()) == before  # off before mememo stays off
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}))
+    cli.main(["install", "--settings", str(settings), "--keep-auto-memory"])
+    cfg = json.loads(settings.read_text())
+    shared = cfg["hooks"]["Stop"].pop()["hooks"] + cfg["hooks"]["Stop"][0]["hooks"]  # one entry, both hooks
+    cfg["hooks"]["Stop"] = [{"hooks": shared}]
+    settings.write_text("\ufeff" + json.dumps(cfg), encoding="utf-8")  # PowerShell writes a BOM
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text())["hooks"]["Stop"] == [{"hooks": [{"type": "command", "command": "mine"}]}]
+    untouched = json.dumps({"autoMemoryEnabled": False, "hooks": {"Stop": [other]}}, indent=2)
+    settings.write_text(untouched)
+    with pytest.raises(SystemExit):
+        cli.main(["uninstall", "--settings", str(settings)])
+    assert settings.read_text() == untouched
+
+
+def test_off_then_on_keeps_the_home_and_auto_memory_choice(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    settings = tmp_path / "claude" / "settings.json"
+    work = tmp_path / "work-mem"
+    work.mkdir()
+    cli.main(["install", "--home", str(work), "--keep-auto-memory"])
+    first = json.loads(settings.read_text())
+    cli.main(["off"])
+    assert json.loads(settings.read_text()) == {}
+    cli.main(["on"])
+    assert json.loads(settings.read_text()) == first
+    cli.main(["on"])  # on while on changes nothing
+    assert json.loads(settings.read_text()) == first
+
+
+def test_off_after_a_2_4_0_install_gives_native_memory_back(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    cfg = {"hooks": cli.hooks_config(), "autoMemoryEnabled": False}  # what 2.4.0 wrote, with no state file
+    settings.write_text(json.dumps(cfg))
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {}
+    settings.write_text(json.dumps(cfg))
+    cli.main(["install", "--settings", str(settings)])  # upgrading over it keeps the same way back
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == {}
+
+
+def test_a_failed_write_during_on_keeps_the_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    work = tmp_path / "work-mem"
+    work.mkdir()
+    cli.main(["install", "--home", str(work)])
+    cli.main(["off"])
+    real = cli._write_settings
+
+    def full_disk(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_write_settings", full_disk)
+    with pytest.raises(OSError):
+        cli.main(["on"])
+    monkeypatch.setattr(cli, "_write_settings", real)
+    cli.main(["on"])
+    from mememo import binding
+
+    home = binding._installed(str(tmp_path / "claude" / "settings.json"), None)[0]
+    assert binding._same(home, work)
+
+
+def test_settings_link_survives_and_backups_stay_five(tmp_path):
+    real = tmp_path / "dotfiles" / "settings.json"
+    real.parent.mkdir()
+    real.write_text("{}")
+    link = tmp_path / "settings.json"
+    try:
+        os.symlink(real, link)
+    except OSError:
+        pytest.skip("no symlink rights")
+    cli.main(["install", "--settings", str(link)])
+    assert os.path.islink(link) and "hook.py" in real.read_text()
+    for _ in range(7):
+        cli.main(["install", "--settings", str(link)])
+    assert len([p for p in tmp_path.iterdir() if ".mememo-backup-" in p.name]) == 5
+
+
+def test_install_refuses_a_malformed_settings_file(tmp_path):
+    settings = tmp_path / "settings.json"
+    bads = ['{"hooks": null}', '{"hooks": {"Stop": [1]}}', '{"hooks": {"Stop": [{"hooks": null}]}}', "[]", "", "{"]
+    for bad in bads:
+        settings.write_text(bad)
+        for cmd in ("install", "uninstall"):
+            with pytest.raises(SystemExit):
+                cli.main([cmd, "--settings", str(settings)])
+            assert settings.read_text() == bad
+    settings.write_text('{"hooks": {}}', encoding="utf-16")
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--settings", str(settings)])
+    odd = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": 7}]}]}}
+    settings.write_text(json.dumps(odd))
+    cli.main(["install", "--settings", str(settings)])
+    cli.main(["uninstall", "--settings", str(settings)])
+    assert json.loads(settings.read_text()) == odd
+
+
+def test_slash_command_turns_mememo_on_and_off(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    settings = tmp_path / "claude" / "settings.json"
+    cli.main(["on"])
+    slash = (tmp_path / "claude" / "commands" / "mememo.md").read_text()
+    assert 'hook.py" slash $ARGUMENTS' in slash and "allowed-tools: Bash(" in slash
+    capsys.readouterr()
+    cli.main(["slash"])  # no argument: status, never hook mode waiting on stdin
+    assert "mememo is on" in capsys.readouterr().out
+    assert json.loads(settings.read_text())["autoMemoryEnabled"] is False
+    cli.main(["off"])
+    assert json.loads(settings.read_text()) == {}
+    assert "auto memory back on" in capsys.readouterr().out
+    assert (tmp_path / "claude" / "commands" / "mememo.md").exists()  # so /mememo on still works
+    cli.main(["slash", "on"])
+    cli.main(["slash", "off"])
+    assert json.loads(settings.read_text()) == {}
+    own = tmp_path / "claude" / "commands" / "mememo.md"
+    own.write_text("my own command")
+    cli.main(["on"])
+    assert own.read_text() == "my own command"
+
+
+def test_export_import_round_trip(tmp_path_factory, monkeypatch, capsys):
+    cid, _ = store.add_card("global", "tools", "project", "Build with uv", "uv build")
+    store.add_card("global", "memory", "project", "A topic called memory is a note, not an index", "kept")
+    store.add_card("repos/acme/app", "ci", "project", "acme app CI runs on Jenkins", "noted")
+    work = tmp_path_factory.mktemp("outside")
+    claude = work / "claude-memory"
+    claude.mkdir()
+    (claude / "MEMORY.md").write_text("index")
+    (claude / "prefs.md").write_text("# Prefs\n\nTabs, not spaces.")
+    cli.main(["import", str(claude), "--lane", "dirs/proj-1234abcd"])
+    os.makedirs(os.path.join(store.mem_root(), "Loose"))
+    with open(os.path.join(store.mem_root(), "Loose", "hand.md"), "w") as f:
+        f.write("# Hand made\n\nkept by export")
+    out = work / "out"
+    cli.main(["export", str(out)])
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*.md")) == [
+        "Loose/hand.md",
+        "dirs/proj-1234abcd/prefs.md",
+        "global/memory.md",
+        "global/tools.md",
+        "repos/acme/app/ci.md",
+    ]
+    flat = work / "flat"
+    cli.main(["export", str(flat), "--lane", "dirs/proj-1234abcd"])
+    assert sorted(p.name for p in flat.iterdir()) == ["MEMORY.md", "prefs.md"]
+    assert (flat / "MEMORY.md").read_text() == "- [prefs](prefs.md)\n"
+    cli.main(["export", str(claude), "--lane", "global"])  # a Claude memory folder with its own index
+    assert (claude / "MEMORY.md").read_text() == "index\n- [tools](tools.md)\n"
+    cli.main(["export", str(claude), "--lane", "global"])
+    assert (claude / "MEMORY.md").read_text() == "index\n- [tools](tools.md)\n"
+    with pytest.raises(SystemExit):
+        cli.main(["export", os.path.join(store.home(), "x")])
+    with pytest.raises(SystemExit):
+        cli.main(["export", str(flat), "--lane", "repos/no/such"])
+    with pytest.raises(SystemExit):
+        cli.main(["import", str(out), "--tree", "--lane", "global"])
+    with pytest.raises(SystemExit):
+        cli.main(["import", str(flat), "--tree"])  # one lane's files, not an export
+    secret = work / "secret.txt"
+    secret.write_text("private")
+    try:
+        os.symlink(secret, out / "global" / "linked.md")
+    except OSError:
+        pass  # no symlink rights on this Windows account
+
+    monkeypatch.setenv("MEMEMO_HOME", str(work / "laptop"))
+    capsys.readouterr()
+    cli.main(["import", str(out), "--tree"])
+    said = capsys.readouterr().out
+    assert "imported 4 file(s)" in said and "skipped Loose/" in said
+    (out / "global" / "tools.md").write_text("# Changed elsewhere")
+    cli.main(["import", str(out), "--tree"])
+    said = capsys.readouterr().out
+    assert "imported 0 file(s)" in said and said.count("differs from") == 1 and "tools.md" in said
+    assert not os.path.lexists(os.path.join(store.mem_root(), "global", "linked.md"))
+    hits = search.search(swept(), "acme app CI Jenkins", semantic=False)
+    assert hits and hits[0]["claim"] == "acme app CI runs on Jenkins"
+    cli.main(["show", cid])
+    assert "uv build" in capsys.readouterr().out
+
+
 def test_heading_inside_card_body_stays_in_card():
     old, _ = store.add_card(
         "global", "tools", "project", "Install oldtool with pipx", "Run:\n# install\npipx install oldtool"
