@@ -361,8 +361,16 @@ def reindex():
     except sqlite3.DatabaseError:
         pass
     for suffix in ("", "-wal", "-shm"):
-        if os.path.exists(db_path() + suffix):
-            os.remove(db_path() + suffix)
+        for wait in range(50):  # the vectors server reads the -shm header for a moment every poll; Windows says busy
+            try:
+                os.remove(db_path() + suffix)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if wait == 49:
+                    raise
+                time.sleep(0.02)
     return sweep()
 
 

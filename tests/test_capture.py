@@ -1895,6 +1895,14 @@ def test_a_run_waits_for_a_prompt_a_hook_is_still_writing_but_not_for_a_dead_one
     assert capture.run(runner=Fake()) != "spool"
 
 
+def test_a_prompt_written_in_the_same_clock_tick_as_the_run_is_still_waited_for(monkeypatch):
+    capture._db().close()
+    now = capture.time.time_ns()  # Python 3.10 on Windows ticks in half milliseconds or more
+    open(os.path.join(spool_dir(), f"{now:020d}-1.tmp"), "w").close()
+    monkeypatch.setattr(capture.time, "time_ns", lambda: now)
+    assert capture.run(runner=Fake()) == "spool"
+
+
 def test_a_run_does_not_wait_for_a_file_already_applied_that_cannot_be_removed(monkeypatch):
     capture._db().close()
     monkeypatch.setattr(capture, "_remove", lambda p: None)  # Windows refused both remove and emptying

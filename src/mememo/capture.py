@@ -421,7 +421,8 @@ def _waiting(con, since_ns):
     # made before capture was last turned on, or past the 7 days: dropped or stored blank, never waited for
     on = f"{max(_on_since(), time.time_ns() - 7 * 86400 * 10**9):020d}"
     try:
-        names = [n for n in os.listdir(_path("spool")) if on <= n < f"{since_ns:020d}"]
+        # one made in the same clock tick may be older: Python 3.10 on Windows ticks in half milliseconds
+        names = [n for n in os.listdir(_path("spool")) if on <= n < f"{since_ns + 1:020d}"]
     except OSError:
         return False
     fails = _fails(con)
