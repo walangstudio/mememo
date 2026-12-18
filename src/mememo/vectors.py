@@ -312,13 +312,21 @@ class Server:
             return self.encode(text, query)
 
     def _sig(self):
-        out = []
+        """What changes when the index does. A -wal that is missing or empty counts as absent: merely opening the
+        database to read creates and removes it, which must not look like a change. A commit shows in the wal-index
+        header (-shm) after the -wal bytes (and their stat) already changed, so that header is part of it."""
+        path, out = index.db_path(), []
         for suffix in ("", "-wal"):
             try:
-                st = os.stat(index.db_path() + suffix)
-                out.append((st.st_mtime_ns, st.st_size))
+                st = os.stat(path + suffix)
+                out.append((st.st_mtime_ns, st.st_size) if st.st_size or not suffix else None)
             except OSError:
                 out.append(None)
+        try:
+            with open(path + "-shm", "rb") as f:
+                out.append(f.read(48) if out[1] else None)
+        except OSError:
+            out.append(None)
         return out
 
     def _connect(self):

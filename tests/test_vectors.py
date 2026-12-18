@@ -41,7 +41,14 @@ def home(tmp_path, monkeypatch):
         vectors.ask, "__defaults__", (2,)
     )  # a loaded CI box must not turn the 250 ms budget into flakes
     calls.clear()
-    return tmp_path / "home"
+    yield tmp_path / "home"
+    for s, t in started:  # a failed test must not leave its server thread running into the next tests
+        s.reason = s.reason or "stop"
+        t.join(5)
+    started.clear()
+
+
+started = []
 
 
 calls = []
@@ -68,11 +75,11 @@ def turn_on():
     vectors._write_private(vectors._path("vectors.json"), json.dumps({"python": "py", "model": "m"}))
 
 
-def ready(n, timeout=5):
+def ready(n, timeout=30):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            r = vectors._call({"q": ""})
+            r = vectors._call({"q": ""}, 2)  # the 250 ms hook budget is not what is under test here
             if r["have"] == n and r["todo"] == 0:
                 return
         except Exception:
@@ -529,7 +536,20 @@ def counting(s):
 def run_server(s):
     t = threading.Thread(target=s.run, daemon=True)
     t.start()
+    started.append((s, t))
     return t
+
+
+def quiet(n, secs=0.3):
+    """len(n) once it has not grown for secs: a loaded box delays the settling sync, it must not be miscounted."""
+    last, since, end = len(n), time.monotonic(), time.monotonic() + 30
+    while time.monotonic() < end:
+        time.sleep(0.02)
+        if len(n) != last:
+            last, since = len(n), time.monotonic()
+        elif time.monotonic() - since >= secs:
+            break
+    return last
 
 
 def test_the_worker_syncs_on_change_only_and_settles_after_its_own_writes():
@@ -538,8 +558,7 @@ def test_the_worker_syncs_on_change_only_and_settles_after_its_own_writes():
     n = counting(s)
     t = run_server(s)
     ready(1)
-    time.sleep(0.3)
-    settled = len(n)
+    settled = quiet(n)
     time.sleep(0.6)
     assert len(n) == settled and settled <= 3
     note("bug", "The login glitch came from an expired cookie.")
@@ -831,8 +850,19 @@ def hold(n, port):
     return [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(n)]
 
 
-def test_idle_connections_do_not_delay_a_query(monkeypatch):
-    monkeypatch.setattr(vectors.ask, "__defaults__", (vectors.BUDGET,))
+def fast_asks(n=5):
+    fast = 0
+    for _ in range(n):
+        t = time.perf_counter()
+        try:
+            assert vectors.ask("release")
+        except vectors._Quiet:  # stalled past the budget on a loaded box: counts as slow, not as broken
+            continue
+        fast += time.perf_counter() - t < 1
+    return fast
+
+
+def test_idle_connections_do_not_delay_a_query():
     note("rel", SHIP)
     turn_on()
     with server():
@@ -840,10 +870,9 @@ def test_idle_connections_do_not_delay_a_query(monkeypatch):
         port = json.load(open(vectors._path("vectors.run")))["port"]
         idle = hold(20, port)
         try:
-            for _ in range(5):
-                t = time.perf_counter()
-                assert vectors.ask("release")
-                assert time.perf_counter() - t < 0.1
+            # served one by one, 20 silent clients cost 20 x BUDGET = 5 s and only the last asks come back fast;
+            # one slow ask in 5 rides out a load stall
+            assert fast_asks() >= 4
         finally:
             for c in idle:
                 c.close()

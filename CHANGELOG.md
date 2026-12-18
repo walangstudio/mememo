@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.1 - 2026-12-18
+
+- Capture no longer starts analysing while a hook is still writing a prompt made in the same clock tick. Python 3.10 on Windows ticks in half milliseconds, so this could happen there.
+- With vectors on, a read that only opens the index no longer counts as a change, so the worker stops re-syncing after its own writes. A commit seen in the -shm header before the -wal settles is no longer missed.
+- Replacing a damaged index waits briefly for files Windows reports busy instead of failing.
+
 ## 2.4.0 - 2026-12-16
 
 Recall finds the right note more often and never shows less than 2.3.0 did.
