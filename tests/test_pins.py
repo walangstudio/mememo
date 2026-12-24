@@ -300,3 +300,16 @@ def test_a_pin_with_a_body_still_tells_the_prompt_that_pins_apply():
     start()
     text, _ = hook._prompt({"cwd": "C:/", "session_id": "s", "prompt": "can we ship the quokka build today"})
     assert "pinned notes from session start still apply" in text
+
+
+def test_review_fixes_undo_link_lines_and_links(tmp_path):
+    add("--claim", "Release 1.2 is current.", "--pin", "--keys", "release, current")
+    add("--claim", "Release 1.3 is current.", "--keys", "release, current")  # same slot: takes the pin
+    new = pinned()[0][0]
+    con = index.connect()
+    old_id = con.execute("select card_id from chunks where claim like 'Release 1.2%'").fetchone()[0]
+    con.close()
+    cli.main(["supersede", "--undo", new, old_id])
+    assert [c for _, _, _, c in pinned()] == ["Release 1.2 is current."]
+    (tmp_path / "MEMORY.md").write_text("- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n", encoding="utf-8")
+    assert cli._memory_facts(str(tmp_path / "MEMORY.md")) == []

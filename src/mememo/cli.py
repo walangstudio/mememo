@@ -159,16 +159,21 @@ def cmd_supersede(a):
                 f"mememo: {a.new} is already replaced by one of those; undo that first: supersede --undo <new> <old>"
             )
     pin = room = not a.undo and index.pinned_among(con, old) and not index.pinned_among(con, [a.new])
+    unpin = a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new])  # the pin goes back
     try:
         with store._locked(store.adding()):  # the room check and the pin it decides on stay together
             if pin:
                 index.sweep(con)  # pins another process added since
             room = pin and search.pin_room(con, row[1], row[2], old)
             store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo, room)
+            if unpin:
+                store.set_pin(os.path.join(store.mem_root(), *row[0].split("/")), a.new, False)
     except (ValueError, OSError) as e:
         sys.exit(f"mememo: {e}")
     if room:
         print(f"{a.new} takes the pin of what it replaces")
+    if unpin:
+        print(f"{a.new} unpinned: the pinned note it replaced is live again")
     elif pin:
         print(f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one, then pin {a.new}")
     index.sweep(con)
@@ -391,7 +396,9 @@ def _lane_dir(lane):
     return target
 
 
-_LINK_ONLY = re.compile(r"^\[[^\]]*\]\([^)]*\.md\)\s*(?:[-:]\s*.*)?$")  # "[Title](file.md) - hook": an index line
+_LINK_ONLY = re.compile(
+    r"^\[[^\]]*\]\([^)]*\.md\)\s*(?:[-:\u2013\u2014]\s*.*)?$"
+)  # "[Title](file.md) - hook": an index line
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 
@@ -447,7 +454,7 @@ def _memory_facts(path):
 
 def _import_facts(src, lane):
     path = next((os.path.join(src, n) for n in os.listdir(src) if n.lower() == "memory.md"), None)
-    if not path:
+    if not path or os.path.islink(path) or not os.path.isfile(path):  # a link could pull in any file on the machine
         return
     facts = _memory_facts(path)
     added = pinned = secret = 0
@@ -474,7 +481,7 @@ def _import_facts(src, lane):
                 pins.add(i)
         ids = set()
         for i, (type_, date, claim) in enumerate(new):
-            at = time.mktime(time.strptime(date, "%Y-%m-%d")) + 43200
+            at = min(time.mktime(time.strptime(date, "%Y-%m-%d")) + 43200, time.time())  # noon, never ahead
             pin = i in pins
             ids.add(store.add_card(lane, "memory-md", type_, claim, "", src=os.path.basename(path), at=at, pin=pin)[0])
             added, pinned = added + 1, pinned + pin
