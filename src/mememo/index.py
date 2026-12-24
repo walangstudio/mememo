@@ -63,6 +63,8 @@ def connect(readonly=False):
         con.executescript(SCHEMA)
         if "keys" not in _columns(con, "chunks") or "keys" in _columns(con, "fts") or not _triggered(con):
             _add_keys(con)
+        if "pinned" not in _columns(con, "chunks"):
+            _add_pinned(con)
         con.execute(FTS)
     except sqlite3.Error:
         con.close()  # Windows cannot delete a damaged file that is still open
@@ -104,6 +106,40 @@ def _add_keys(con):
     except BaseException:
         con.execute("rollback")
         raise
+
+
+def _add_pinned(con):
+    """An index from before pins: files written since get their pins on the next sweep that reads them."""
+    con.execute("begin immediate")
+    try:
+        if "pinned" not in _columns(con, "chunks"):  # another process may have done it while this one waited
+            con.execute("alter table chunks add column pinned int default 0")
+            con.execute("pragma user_version=0")  # pins already in files are read again
+        con.execute("commit")
+    except BaseException:
+        con.execute("rollback")
+        raise
+
+
+def pins(con, lane):
+    """[(card id, type, date, claim)] of live pinned cards in lane and global: rules first, then newest first."""
+    if "pinned" not in _columns(con, "chunks"):  # a read-only index from before pins
+        return []
+    return con.execute(
+        "select card_id, type, max(date), claim from chunks where pinned=1 and current=1 and superseded=0"
+        " and card_id is not null and lane in (?, 'global') group by card_id"
+        " order by type in ('feedback', 'user') desc, max(date) desc, card_id desc",
+        (lane,),
+    ).fetchall()
+
+
+def pinned_among(con, refs):
+    """Is any of these card ids pinned? A note that replaces a pinned one takes its pin."""
+    ids = [r for r in refs if r.startswith("m-")]
+    if not ids or "pinned" not in _columns(con, "chunks"):
+        return False
+    q = f"select 1 from chunks where pinned=1 and current=1 and card_id in ({','.join('?' * len(ids))})"
+    return con.execute(q, ids).fetchone() is not None
 
 
 def same_slot(con, lane, type_, keys):
@@ -238,13 +274,13 @@ def _index_file(con, rel, text, now, mtime, redate=False):
             if not redate:  # unchanged text cannot become newer
                 written = min(written, row[1]) if written and row[1] else row[1]
             con.execute(
-                "update chunks set current=1, last_seen=?, type=?, date=?, keys=? where id=?",
-                (now, kind, written, keys or "", row[0]),
+                "update chunks set current=1, last_seen=?, type=?, date=?, keys=?, pinned=? where id=?",
+                (now, kind, written, keys or "", int(c["pin"]), row[0]),
             )
             continue
         cur = con.execute(
-            "insert into chunks(sha,path,lane,type,card_id,supersedes,date,src,claim,body,first_seen,last_seen,keys)"
-            " values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "insert into chunks(sha,path,lane,type,card_id,supersedes,date,src,claim,body,first_seen,last_seen,keys,"
+            "pinned) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 csha,
                 rel,
@@ -259,6 +295,7 @@ def _index_file(con, rel, text, now, mtime, redate=False):
                 now,
                 now,
                 keys or "",  # never null here: null is a row another build (origin/main) wrote without reading keys
+                int(c["pin"]),
             ),
         )
         con.execute("insert into fts(rowid, claim, body) values(?,?,?)", (cur.lastrowid, claim, body))

@@ -22,6 +22,9 @@ look see try go going run check fix make add update change find work working wor
 _NONWORD = re.compile(r"[^a-z0-9]+")
 MAX_TERMS = 12
 BUDGET_CHARS = 3200  # ~800 tokens
+SESSION_CHARS = 9500  # Claude Code (2.1.358) replaces hook context over 10000 chars with a 2 KB preview: stay under
+PIN_CHARS = 6000  # pinned notes at session start, ~1.5k tokens: about 45 one-line facts with dates; first in line
+STALE_DAYS = 14  # a pinned fact this old is marked for checking; rules do not age
 HEADER = (
     "Auto-recalled from mememo memory. Each note was true on its date, not necessarily today. If notes disagree, the "
     "newest date wins. Before stating a version, branch, PR or release as current, check the repo; if you cannot, "
@@ -30,6 +33,10 @@ HEADER = (
 NOTHING = (
     "<mememo-recall>\nMemory has nothing on this prompt. If it asks for a remembered fact, the answer is UNKNOWN unless"
     " the code or the user says otherwise.\n</mememo-recall>"
+)
+NOTHING_PINNED = (
+    "<mememo-recall>\nNo other note matches this prompt. The pinned notes from session start still apply; beyond"
+    " them, a remembered fact is UNKNOWN unless the code or the user says otherwise.\n</mememo-recall>"
 )
 # A question about where something stands now: the newest note is the answer, not the best-worded one.
 _STATE = re.compile(
@@ -49,12 +56,33 @@ def is_state(prompt):
     return bool(_STATE.search(prompt)) and len(terms(prompt, _STATE_WORDS)) <= 4
 
 
-def terms(prompt, skip=frozenset()):
+RARE_DOCS = 3  # a word at most this many notes have counts twice: it names the subject
+
+
+def terms(prompt, skip=frozenset(), con=None, counts=None):
+    """The prompt's words to search on. A long prompt keeps its MAX_TERMS rarest words that some note has (with con),
+    so pasted text cannot push the one telling word out; without con, the longest."""
     words = re.findall(r"[a-z0-9]+", prompt.lower())
     out = list(dict.fromkeys(w for w in words if w not in STOP and w not in skip and len(w) > 1))
+    if len(out) > 80:  # ponytail: a big paste is counted on its last 40 words (the question) and its 40 longest
+        out = list(dict.fromkeys(out[-40:] + sorted(out, key=len, reverse=True)[:40]))
+    df = {}
+    if con is not None and len(out) > MAX_TERMS:  # short prompts: counting doubled false hits on bench/recall.py
+        try:
+            fts = index.fts(con)
+            df = {
+                t: con.execute(f"select count(*) from {fts} where {fts} match ?", (f'"{t}"',)).fetchone()[0]
+                for t in out
+            }
+        except sqlite3.Error:
+            df = {}
+        if counts is not None:
+            counts.update(df)
     if len(out) > MAX_TERMS:
-        # ponytail: longest terms as a rarity proxy; switch to fts5vocab doc counts if long prompts rank badly
-        out = sorted(out, key=len, reverse=True)[:MAX_TERMS]
+        if df:  # a word no note has cannot find one, and would only lower every note's share of matched words
+            out = sorted([t for t in out if df[t]] or out, key=lambda t: (df[t], -len(t)))[:MAX_TERMS]
+        else:
+            out = sorted(out, key=len, reverse=True)[:MAX_TERMS]
     return out
 
 
@@ -236,7 +264,7 @@ def _blend(con, rows, ts, vec, lane, skip, where, keys):
     hits = []
     for r in rows:
         c = cos.get(r[0])
-        if r[4] and r[4] == skip:
+        if r[4] and r[4] in skip:
             continue
         if not ts:
             if c is None or c < COS_MIN or r[2] not in (lane, store.GLOBAL):
@@ -258,12 +286,13 @@ def _blend(con, rows, ts, vec, lane, skip, where, keys):
 def search(
     con, prompt, lane=None, k=6, include_old=False, state=None, skip=None, semantic=True, unknown=False, _main=None
 ):
-    """state: newest first instead of best match (default: decided from the prompt). skip: card id to leave out.
+    """state: newest first instead of best match (default: decided from the prompt). skip: card id(s) to leave out.
     semantic: also ask the vector process (if `mememo vectors on`); a state question only when its own path found nothing.
     unknown: a prompt, not a lookup: a name it writes mid-sentence whose every note only names it, each by meaning too
     far off, gets the rules alone. _main: a list that gets what origin/main's pipeline alone returns.
     Each hit main returns carries "main", its place there, so recall_block can show it as main does.
     """
+    skip = {skip} if isinstance(skip, str) else set(skip or ())
     state = is_state(prompt) if state is None else state
     vec, fallback, kept = None, False, []
     if state and semantic and not include_old:  # the newest-note path stays; only an empty answer may ask by meaning
@@ -275,7 +304,9 @@ def search(
                 _main += main
             return kept
         state, fallback = False, True
-    ts = terms(prompt, _STATE_WORDS if state or fallback else frozenset())
+    df = {}
+    ts = terms(prompt, _STATE_WORDS if state or fallback else frozenset(), con, df)
+    rare = [t for t in ts if 0 < df.get(t, 0) <= RARE_DOCS]  # long prompts only: a name few notes have counts twice
     if vec is None and ts and semantic and not state and not include_old:
         vec = vectors.lookup(prompt)
     where = "and c.current=1 and c.superseded=0"
@@ -284,6 +315,9 @@ def search(
             "and (c.current=1 or not exists (select 1 from chunks n where n.card_id=c.card_id and n.current=1"
             " and n.claim=c.claim and n.body=c.body))"
         )
+    hide = sorted(i for i in skip if re.fullmatch(r"m-[0-9a-z]+", i))  # left out before any limit; ids, never text
+    if hide:
+        where += f" and coalesce(c.card_id, '') not in ({', '.join(repr(i) for i in hide)})"
     if not (ts or state and lane or fallback):
         return []
     keyed = index.fts(con)
@@ -326,11 +360,12 @@ def search(
             return prefer(hits, _take(hits, k)) if own else _take(hits, k)
         hits = []
         for r in rows:
-            if r[4] and r[4] == skip:
+            if r[4] and r[4] in skip:
                 continue
-            if ts and not _relevant(
-                _matched(ts, f"{r[1]} {_text(r, own)}" if state else _text(r, own)), len(ts), r[11]
-            ):
+            text = f"{r[1]} {_text(r, own)}" if state else _text(r, own)
+            # a rare word in the claim or keys names the subject: it counts twice, never alone
+            m = _matched(ts, text)
+            if ts and not _relevant(m + (m > 1) * _matched(rare, f"{r[6]} {r[10] or ''}"), len(ts), r[11]):
                 continue
             mult = 1.5 if lane and r[2] == lane else 1.2 if r[2] == store.GLOBAL else 1.0
             hits.append({**dict(zip(_KEYS, r)), "score": r[11] * mult})
@@ -438,8 +473,9 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, ag
 PROTOCOL = """Persistent memory is mememo (replaces auto memory; MEMORY.md is unused). Current lane: {lane}.
 Notes arrive per prompt in <mememo-recall>. Explicit lookup: `{cmd} search "<query>"`; full file or card: `{cmd} show <card id or path>`. No shell tool: never write a command or tool call as text; answer from the notes or say UNKNOWN.
 Save durable knowledge (corrections, preferences, decisions, non-obvious outcomes, project state) via Bash (PowerShell: prefix `& `):
-  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a question may use>" [--lane global (user-wide)|here (project)] [--supersedes <card id or path>] [--src <file or commit>]
+  {cmd} add --type feedback|user|project|reference --topic <slug> --claim "<one factual sentence>" --body "<verbatim: exact commands, paths, versions, why>" --keys "<subject>, <attribute>, <words a question may use>" [--lane global (user-wide)|here (project)] [--supersedes <card id or path>] [--src <file or commit>] [--pin]
 Body: only what was said or seen (quote the user, exact values).
+--pin: loaded every session. Pin never-break rules and current state (release, dates, branches); a --supersedes version takes the pin. Say you searched only after running search; cite the id.
 Search first; for an older version's card pass --supersedes <its id, else path; comma-separated> and copy its still-true facts (superseded ones leave recall). Reusing the first two keys `search` shows on a non-rule card of your type and lane whose body only restates its claim replaces it (--no-supersede keeps both); a side note gets its own attribute. If add lists one yours replaces, run `{cmd} supersede <new id> <old id or path>`. Never delete memory files or store secrets."""
 
 
@@ -456,7 +492,70 @@ def cli_command(home=None):
     return f'"{base_python()}" -I -S "{hook}"' + (f' --home "{home}"' if home else binding.argument())
 
 
-def digest(con, lane, budget=8000):
+_VALUE = re.compile(r"\S*\d\S*")
+
+
+def shape(claim):
+    """A claim with its values (anything holding a digit) blanked: "svc1 port is 5433" and "... is 6543" match.
+    For `status` only: ids hold digits too ("ticket ABC-123" and "ABC-456"), so it never hides a note."""
+    return " ".join(_VALUE.sub("#", claim.lower()).split())
+
+
+def pins_used(con, lane, replaced=()):
+    """Chars the pins shown with lane take; a global pin shows in every lane, so global counts its fullest lane."""
+    lanes = [lane]
+    if lane == store.GLOBAL:
+        lanes += [r[0] for r in con.execute("select distinct lane from chunks where pinned=1 and current=1")]
+    return max(
+        sum(len(f"- [{t} {d or 'undated'}] {c} ({i})") + 24 for i, t, d, c in index.pins(con, x) if i not in replaced)
+        for x in lanes
+    )
+
+
+def pin_room(con, lane, claim, replaced=()):
+    """Does one more pinned line fit, counting the pins it replaces as gone?"""
+    return pins_used(con, lane, replaced) + pin_cost(claim) <= PIN_CHARS
+
+
+def pin_cost(claim):
+    """What one more pinned line can take: "- [project 2026-12-25] ", " (check: 999 days old)", " (m-...)", newline."""
+    return len(claim) + 76
+
+
+def pinned_block(con, lane, today=None):
+    """Every live pinned note of lane and global, whole claim and date, rules first: what must load every session."""
+    rows = index.pins(con, lane)
+    if not rows:
+        return "", set()
+    today = datetime.date.fromisoformat(today) if today else datetime.date.today()
+    lines, used, ids = [], 0, set()
+    for n, (cid, type_, date, claim) in enumerate(rows):
+        age = ""
+        if type_ not in _RULES and date:
+            try:
+                days = (today - datetime.date.fromisoformat(date[:10])).days
+                age = f" (check: {days} days old)" if days > STALE_DAYS else ""
+            except ValueError:
+                pass
+        line = f"- [{type_} {date or 'undated'}] {claim}{age} ({cid})"
+        if used + len(line) + 1 > PIN_CHARS:
+            lines.append(
+                f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them with notes --pinned)"
+            )
+            break
+        lines.append(line)
+        ids.add(cid)
+        used += len(line) + 1
+    head = "<mememo-pinned>\nPinned notes: rules that always apply and the current state. Newest date wins."
+    return "\n".join([head, *lines, "</mememo-pinned>"]), ids
+
+
+def digest(con, lane, budget=8000, shown=None):
+    """shown: a set that gets the ids of the pinned notes it shows."""
+    pinned, pin_ids = pinned_block(con, lane)
+    if shown is not None:
+        shown |= pin_ids
+    budget = min(budget, SESSION_CHARS - len(pinned) - 400)  # 400: room for the capture notice
     head = f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cli_command())}\nMemory index (rules first, then this lane, then recent):"
     # A file's description is its first claim; show its newest live card unless its prose is newer, and nothing once every note in it is replaced.
     rows = con.execute(
@@ -481,13 +580,14 @@ def digest(con, lane, budget=8000):
         used += len(line) + 1
     # A small memory is shown whole, every live note, like a native memory file; search matters once it outgrows that.
     notes = con.execute(
-        "select path, type, date, claim from chunks where current=1 and superseded=0 and lane in (?, 'global')"
+        "select path, type, date, claim, card_id from chunks where current=1 and superseded=0 and lane in (?, 'global')"
         " and card_id is not null order by date desc, card_id desc",
         (lane,),
     ).fetchall()
     shown = {(r[0], r[3]) for r in rows}
-    whole = list(dict.fromkeys(f"- [{t} {d or 'undated'}] {c}" for p, t, d, c in notes if (p, c) not in shown))
+    notes = [n for n in notes if n[4] not in pin_ids]
+    whole = list(dict.fromkeys(f"- [{t} {d or 'undated'}] {c}" for p, t, d, c, _ in notes if (p, c) not in shown))
     title = "All other live notes (newest first):"
     if whole and not cut and used + len(title) + 1 + sum(len(x) + 1 for x in whole) <= budget:
         lines += [title, *whole]
-    return "\n".join([head, *lines, "</mememo>"])
+    return "\n".join(filter(None, [pinned, "\n".join([head, *lines, "</mememo>"])]))

@@ -219,7 +219,7 @@ Memory kept serving branch and release state that had changed. Volatile facts ar
 - Work and personal memory are separate homes, bound per settings file. Completed in 2.3.0 (`binding.py`).
 - Jira, Confluence and Bitbucket PRs come through the agent's own MCP integrations, not through mememo.
 
-## 14. Revision 2026-12-24: real-work field test (status: not started)
+## 14. Revision 2026-12-24: real-work field test (status: completed in 2.6.0, except `import --replace` and Codex)
 
 Field test (22 real ops questions, fresh and long chats, 44 answers per setup, one Sonnet run): native as-is 28 correct / 7 outdated-or-forbidden, mememo as-is 32 / 6, native organized 38 / 0, mememo organized 32 / 3. "Organized" = ~70 dated current facts at the top of MEMORY.md. Failures: a never-break rule not applied to a differently worded prompt, the current release never saved, old and new notes both live, hundreds of notes. Reviewed by Fable and astra (both APPROVE WITH CHANGES); their corrections are folded in.
 

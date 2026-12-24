@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.6.0 - 2026-12-25
+
+Pinned notes: rules and current facts that load at every session start, whatever the prompt says. From a real-work field test where a curated MEMORY.md beat mememo because a rule worded unlike the question never surfaced.
+
+- `add --pin`, `mememo pin <id> [--undo]`, `notes --pinned`. Pinned notes open the session-start context (`<mememo-pinned>`), rules first, then facts newest first, with dates and ids. A fact older than 14 days is marked `(check: N days old)`.
+- A note that replaces a pinned one (`--supersedes`, `supersede`, same keys, or capture) takes its pin, in the same write as the link.
+- Pins of a lane and global share 6000 chars. Past that `add --pin` saves the note unpinned and says so. Session start as a whole stays under 9500 chars: Claude Code 2.1.358 shows hook context over 10000 chars only as a 2 KB preview, which would hide every note.
+- Recall leaves out pinned notes session start showed, before ranking, so they take no place. Pins cut at session start, or pinned later, are recalled as usual; a pinned card with a body still brings it.
+- `import <folder> --facts` turns MEMORY.md list items into dated notes, pinned while the budget lasts: wrapped lines joined, code, comments and index links skipped, items under a rules heading saved as rules, a leading date kept (never later than the file). Idempotent.
+- `status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
+- A prompt over 12 words searches on its rarest words that some note has, so a pasted log cannot push the telling name out.
+- Field bench (`bench/field.py`, no model): 70 facts plus 5 rules worded unlike their questions, short and long-paste questions: native organized 145/145, mememo 2.5 141/145, mememo with pins 145/145. At 300 facts native's 200-line cap drops facts: 408/605, mememo with pins 605/605. History notes never marked as replaced still arrive beside the current one (dated); `status` lists them to supersede.
+
 ## 2.5.0 - 2026-12-18
 
 Switch mememo on and off from Claude, and take memory out and back in as plain markdown.

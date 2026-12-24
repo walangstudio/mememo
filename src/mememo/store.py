@@ -242,6 +242,7 @@ def chunks(path, text):
                 "src": fields.get("src"),
                 "keys": clean_keys(fields.get("keys")),
                 "type": next((t for t in TYPES if t == (fields.get("type") or "").casefold()), None),
+                "pin": fields.get("pin") == "yes",
             }
             for part in _pack(rest, 1400):
                 yield {"claim": heading, "body": part, **card}
@@ -258,6 +259,7 @@ def chunks(path, text):
                 "supersedes": None,
                 "src": None,
                 "keys": None,
+                "pin": False,
                 "heading": heading,
             }
 
@@ -328,9 +330,10 @@ def slot(keys):
     return tuple(ks[:2]) if len(ks) >= 2 else None
 
 
-def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None, keys=None):
+def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None, keys=None, pin=False):
     """Append a card to <lane>/<topic>.md, creating it with frontmatter. at: when it was said, default now.
-    keys: search words beside the claim, the first two its subject and attribute. Returns (card_id, path)."""
+    keys: search words beside the claim, the first two its subject and attribute. pin: loaded at every session start.
+    Returns (card_id, path)."""
     claim = " ".join(claim.split())
     keys = clean_keys(keys)
     if not claim:
@@ -352,6 +355,7 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
     meta += f" | supersedes: {supersedes}" if supersedes else ""
     meta += f" | src: {src}" if src else ""
     meta += f" | keys: {keys}" if keys else ""
+    meta += " | pin: yes" if pin else ""
     with _locked(path):
         new = not os.path.exists(path)
         if not new:  # a card of another type than its file says so, or the index takes the file's type for it
@@ -366,8 +370,8 @@ def add_card(lane, topic, type_, claim, body, supersedes=None, src=None, at=None
     return cid, path
 
 
-def link_supersedes(path, card_id, old, undo=False):
-    """Add refs to an existing card's supersedes field, or remove them."""
+def _edit_meta(path, card_id, edit):
+    """Rewrite one card's id line with edit(line) -> line, atomically under the file's lock."""
     if not os.path.exists(path):  # no lock file for a note file that is gone
         raise ValueError(f"no card {card_id} in {path}")
     with _locked(path):
@@ -378,21 +382,39 @@ def link_supersedes(path, card_id, old, undo=False):
             if not m or m.group(1) != card_id or not i or not _HEAD.match(lines[i - 1].rstrip()):
                 continue
             meta = line.rstrip("\r\n")
-            found = re.search(r"\s*\|\s*supersedes:\s*([^|]*?)\s*(?=\||$)", meta)
-            have = refs(found.group(1)) if found else []
-            missing = [r for r in old if r not in have]
-            if undo and missing:
-                raise ValueError(f"{card_id} does not supersede {', '.join(missing)}")
-            keep = [r for r in have if r not in old] if undo else list(dict.fromkeys(have + old))
-            field = f" | supersedes: {', '.join(keep)}" if keep else ""
-            rest = meta[: found.start()] + field + (" " + meta[found.end() :]).rstrip() if found else meta + field
-            lines[i] = rest + line[len(meta) :]
+            lines[i] = edit(meta) + line[len(meta) :]
             tmp = f"{path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as f:
                 f.write("".join(lines))
             os.replace(tmp, path)
             return
     raise ValueError(f"no card {card_id} in {path}")
+
+
+def link_supersedes(path, card_id, old, undo=False, pin=False):
+    """Add refs to an existing card's supersedes field, or remove them; pin: also pin it, in the same write."""
+
+    def edit(meta):
+        found = re.search(r"\s*\|\s*supersedes:\s*([^|]*?)\s*(?=\||$)", meta)
+        have = refs(found.group(1)) if found else []
+        missing = [r for r in old if r not in have]
+        if undo and missing:
+            raise ValueError(f"{card_id} does not supersede {', '.join(missing)}")
+        keep = [r for r in have if r not in old] if undo else list(dict.fromkeys(have + old))
+        field = f" | supersedes: {', '.join(keep)}" if keep else ""
+        meta = meta[: found.start()] + field + (" " + meta[found.end() :]).rstrip() if found else meta + field
+        return _pinned(meta) if pin else meta
+
+    _edit_meta(path, card_id, edit)
+
+
+def _pinned(meta, on=True):
+    return re.sub(r"\s*\|\s*pin:\s*[^|]*", "", meta).rstrip() + (" | pin: yes" if on else "")
+
+
+def set_pin(path, card_id, on=True):
+    """Pin a card (loaded at every session start) or unpin it."""
+    _edit_meta(path, card_id, lambda meta: _pinned(meta, on))
 
 
 def adding():

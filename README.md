@@ -6,6 +6,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 
 - **Never forgets.** Markdown files are the source of truth. Edits are snapshotted to `history/`, superseded and deleted facts stay searchable (`--all`) and restorable.
 - **No hallucinated recall.** Memories are stored verbatim, never summarized. Every recalled note carries its card id, date and path, and the block tells the model to say "don't know" when memory is silent.
+- **Pinned rules and current facts.** Pinned notes load at every session start and after compaction, whatever the prompt says, so a rule worded unlike the question still applies. `import --facts` turns a curated MEMORY.md into dated pins.
 - **Latest wins.** Ask for a version or status and the newest note comes first. Each note shows its age, and replaced notes drop out of recall and the session index.
 - **Checks the remote.** Ask whether something is pushed, or which version a repo is on, and mememo reads its branches and tags live and puts them above the notes. If the remote cannot be reached, it says when it last looked. Only https and ssh origins without a password in the address are asked.
 - **Finds notes asked with other words (optional).** A small local model matches by meaning: 34 of 44 reworded questions found in the top five on a real memory, against 12 with keywords. Very loose rewording still misses, because the cut-off favours silence over wrong notes.
@@ -17,7 +18,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 
 | Event | What mememo does |
 |---|---|
-| SessionStart | Sweeps changed files into the index, injects the save protocol plus a budgeted index (rules first, then this project, then recent) |
+| SessionStart | Sweeps changed files into the index, injects every pinned note (`<mememo-pinned>`, up to 6000 chars, rules first, then current facts newest first), then the save protocol plus a budgeted index (rules first, then this project, then recent), all under 9500 chars: Claude Code shows a hook's context over 10000 chars only as a 2 KB preview |
 | UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes plus at most 2 a sharper search adds (top 3 with verbatim body), skips notes already shown this session (except for state questions). When no note clears the relevance gate it injects one line: memory has nothing, so a remembered fact is UNKNOWN unless the code or the user says otherwise. When a question names something mid-sentence ("Heron Analytics") and every match only names it and is, by vector search, far from it in meaning, it gets only the matching rules, or that line when no rule matches. Without vectors nothing is held back. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
 | Stop (async) | Sweeps files the agent edited. With capture on, starts a background run when enough turns wait |
 
@@ -32,6 +33,25 @@ User said on 2026-09-25: "the lighthouse staging database moved again, now to po
 `keys` (from `add --keys`) are searched like the claim, and shown by `search` but not in the injected notes: the subject, the attribute, and words a later question may use that the claim lacks. A question that names a two-word name ("Heron Analytics") gets the notes that name it first and its sibling ("Heron ERP") last; it still gets every note it would get without the name. A new card whose first two keys match a live card of the same type in the same lane supersedes it automatically when that card is not a rule and its body adds nothing to its claim (empty, or a quote or restatement of it); `add` prints what it linked and lists any other match as a possible older version, `--no-supersede` keeps both, and capture does the same with the keys its model proposes, never hiding a card newer than what was said. A card of another type than its file carries `type:` in its header.
 
 Plain markdown (for example imported Claude topic files) works too: it is chunked by paragraph.
+
+## Pinned notes
+
+Search finds a note only when the prompt's words (or meaning, with vectors) reach it. Rules that must never break and the current state (release and its dates, branches, environments, finished investigations) should not depend on that: pin them, and they load at every session start and after every compaction, like the top of a well-kept MEMORY.md.
+
+```
+mememo add --type feedback --topic rules --claim "Never query prod during a release" --pin
+mememo pin m-... [--undo]
+mememo notes --pinned
+mememo import ~/.claude/projects/<project>/memory --facts   # MEMORY.md's list items as dated, pinned notes
+```
+
+- A note that replaces a pinned one (`--supersedes`, `supersede`, same keys, or capture) takes its pin when the budget has room, and says so when it has not.
+- Pins of this lane and global share 6000 chars (~1.5k tokens, about 45 one-line facts). Over that, `add --pin` saves the note unpinned and says so; pins added past it by hand are cut at session start with a line saying how many, and are recalled per prompt like any note.
+- A pinned fact older than 14 days is marked `(check: N days old)`; rules are not.
+- Per-prompt recall leaves out the pinned notes session start showed, before it ranks, so they take no place; a pinned card with a body still brings the body. `mememo status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
+- `--facts` reads list items and plain lines (indented or lower-case continuation lines joined), skips code, comments and index links; items under a heading naming rules, never, always, must or guardrails become rules and get pins first. A date a line starts with is its date (never later than the file); otherwise the file's.
+- A long prompt searches on its 12 rarest words that some note has, not its 12 longest, so pasted text cannot push the telling word out.
+- Keep commands that must never run (prod during a release) out of reach with a PreToolUse guard hook; memory can remind, not block.
 
 Layout under `~/.mememo` (`MEMEMO_HOME`): `memory/global/`, `memory/repos/<owner>/<repo>/`, `memory/dirs/<slug>/`, `index.db` (rebuildable), `live/` (known checkouts and last checks), `capture.db` (queued turns and proposals), `spool/` (turns not yet in `capture.db`), `history/`, `hook.log`.
 
@@ -110,13 +130,15 @@ Hooks and every command the agent is given are bound to that folder. Claude Code
 ## Commands
 
 ```
-mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--keys "subject, attribute, more words"] [--no-supersede] [--lane global|here] [--supersedes m-...,global/old.md]
+mememo add --type feedback --topic ci --claim "Run clippy before push" --body "..." [--keys "subject, attribute, more words"] [--no-supersede] [--lane global|here] [--supersedes m-...,global/old.md] [--pin]
+mememo pin m-... [--undo]   # load at every session start
 mememo supersede m-new m-old global/old.md   # a path replaces that file's prose, never its cards
 mememo search "query" [--full] [--all]
 mememo live [repo]   # branches and tags on the remote, now
 mememo notes <repo|lane> [--json] [--mentions]   # every live note about a project; --mentions: also ones that only name it in their body
+mememo notes --pinned   # pinned notes of this folder's lane and global
 mememo show m-d7eba12ad | global/ci.md
-mememo status        # counts, lane, hook p50/p95, recent hook errors
+mememo status        # counts, lane, hook p50/p95, recent hook errors, possible conflicts
 mememo sweep [--rebuild]
 mememo restore global/ci.md [-n 0]
 ```
