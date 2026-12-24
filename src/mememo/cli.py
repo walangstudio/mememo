@@ -169,12 +169,17 @@ def cmd_supersede(a):
         sys.exit(f"mememo: {e}")
     if room:
         print(f"{a.new} takes the pin of what it replaces")
-    if a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new]):  # who pinned what is the user's
-        print(f"  {a.new} and a note it no longer replaces are both pinned; if one is outdated: pin --undo <its id>")
     elif pin:
         print(f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one, then pin {a.new}")
     index.sweep(con)
     print(f"{a.new} {'no longer' if a.undo else 'now'} supersedes {', '.join(old)}")
+    if a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new]):  # which one stays is the user's
+        over = search.pins_used(con, row[1]) > search.PIN_CHARS
+        print(
+            f"  {a.new} and a note it no longer replaces are both pinned"
+            + (f", past the {search.PIN_CHARS}-char budget: session start cuts the last" if over else "")
+            + "; if one is outdated: pin --undo <its id>"
+        )
     for ref in [r for r in old if not a.undo and not r.startswith("m-")]:
         hidden, live = con.execute(
             "select coalesce(sum(superseded), 0), coalesce(sum(1 - superseded), 0) from chunks"
@@ -393,7 +398,10 @@ def _lane_dir(lane):
     return target
 
 
-_LINK_ONLY = re.compile(r"(?i)^\[[^\]]*\]\([^)]*\.md(?:#[^)]*)?\)")  # "[Title](file.md) - hook": an index line
+_LINK_ONLY = re.compile(  # "[Title](file.md) - hook": an index line; "[Policy](p.md) must ..." is a fact
+    r"(?i)^\[[^\]]*\]\(\s*(?:<[^>]*\.md(?:#[^>]*)?>|[^)\s]*\.md(?:#[^)\s]*)?)(?:\s+\"[^\"]*\")?\s*\)"
+    r"\s*(?:[-:|\u2013\u2014].*)?$"
+)
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 
