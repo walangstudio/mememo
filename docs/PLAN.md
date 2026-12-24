@@ -218,3 +218,29 @@ Memory kept serving branch and release state that had changed. Volatile facts ar
 - Capture: agents do not reliably replace outdated notes themselves. Rules nominate turns, Haiku extracts, Sonnet picks the replaced note, code checks quotes and targets, the user decides. Completed in 2.3.0 (`capture.py`), off by default.
 - Work and personal memory are separate homes, bound per settings file. Completed in 2.3.0 (`binding.py`).
 - Jira, Confluence and Bitbucket PRs come through the agent's own MCP integrations, not through mememo.
+
+## 14. Revision 2026-12-24: real-work field test (status: not started)
+
+Field test (22 real ops questions, fresh and long chats, 44 answers per setup, one Sonnet run): native as-is 28 correct / 7 outdated-or-forbidden, mememo as-is 32 / 6, native organized 38 / 0, mememo organized 32 / 3. "Organized" = ~70 dated current facts at the top of MEMORY.md. Failures: a never-break rule not applied to a differently worded prompt, the current release never saved, old and new notes both live, hundreds of notes. Reviewed by Fable and astra (both APPROVE WITH CHANGES); their corrections are folded in.
+
+Facts the plan rests on (main 2a0cd33):
+- `import` skips MEMORY.md (`cli.py:251`, `cli.py:290`), so the organized facts likely never reached mememo. Prose files have no card ids or keys.
+- The digest is 8000 chars, rules first (`search.py:459`); the "all other live notes" block only shows when nothing was cut and only for cards (`search.py:482`).
+- Long prompts keep the 12 longest terms (`search.py:55`). Vector-only candidates already pass at cosine >= 0.42 with no word match (`search.py:212`, `search.py:249`).
+- Same-name import keeps the old file and warns (`cli.py:256-267`); "both live" comes from differently named files.
+- `add` already auto-supersedes same-slot non-rule cards (`cli.py:54`).
+
+Order (each step: tests, /code-review, CI, version + CHANGELOG):
+
+0. **Delivery trace first.** Extend `bench/` to score what is injected and answered, not only search hits: SessionStart, compact, long prompts, negative queries, concurrent sessions. Synthetic data shaped like the field test (300 notes, ~70 current facts, rules worded unlike prompts, stale/new pairs). Classify each miss as not saved / not retrieved / not delivered / ignored. Ask the user to check the field log: was the prod rule in the SessionStart block (then only a guard fixes it), and how were the 70 facts loaded.
+1. **Pins.** ` | pin` field on the card meta line (`store.py:351`) plus a `chunks` column (migrated like `_add_keys`). `add --pin`, `pin <id> [--undo]`, `notes --pinned`. SessionStart and compact inject live pins of this lane plus global, whole claim + date, rules first then facts newest first, before the file index, constant budget 12000 chars of rendered text. Over budget on add: save the card unpinned and say so (never lose the note). Over budget from edits/imports/races: deterministic cut at inject time plus "N pins not shown". Budget check and write under the `adding()` lock; writes reuse the temp + `os.replace` under `.klock` path. Supersede (explicit and same-slot) carries the pin. Volatile facts older than 14 days marked "check"; rules exempt. Per-prompt recall skips claims already pinned.
+2. **Save and pin protocol.** `PROTOCOL` tells the agent to `--pin` rules and current-state facts (release, dates, branches) and to refresh them at day end. Honesty line: say you searched only after running search; cite the card id or path. "Memory has nothing" must not deny pinned context (`hook.py:74`).
+3. **MEMORY.md import.** `import` offers MEMORY.md fact lines as dated, pinned cards (keys from the line). Opt-in `import --replace` replaces a file imported earlier into the same lane (snapshot via `_snapshot`, atomic), refuses files holding cards (`add` appends to `<topic>.md`, `store.py:345`), and handles case-insensitive names.
+4. **Long prompts.** Rarest 12 terms by fts5vocab document frequency, dropping zero-frequency terms, stem-aware; retune `_relevant` (`search.py:73-75`) in the same change. Measure p95/p99 with `bench/hook_latency.py`; no prompt-time scans. Bounded segment fallback only if the bench still fails.
+5. **Possible conflicts.** `status` lists live cards of the same lane and type sharing subject+attribute keys with different claims ("possible conflict"). Diagnostics only; nothing per prompt. Qualify "newest date wins" in `HEADER`.
+
+Separate release: Codex (`feat/codex-hooks`, uncommitted: preserve before rebasing; binding and home precedence are Claude-specific, `binding.py:42`; verify Codex event and output contracts, compact, on/off).
+
+Out of scope: blocking commands (e.g. no prod during a release) belongs in a PreToolUse guard, not memory; README says so. No scheduler for daily refresh.
+
+Done when: on the synthetic bench, mememo with pins matches native organized and gives 0 outdated or forbidden answers over repeated paired runs; the user re-runs the field test at work.
