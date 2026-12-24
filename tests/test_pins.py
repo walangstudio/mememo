@@ -310,6 +310,9 @@ def test_review_fixes_undo_link_lines_and_links(tmp_path):
     old_id = con.execute("select card_id from chunks where claim like 'Release 1.2%'").fetchone()[0]
     con.close()
     cli.main(["supersede", "--undo", new, old_id])
-    assert [c for _, _, _, c in pinned()] == ["Release 1.2 is current."]
-    (tmp_path / "MEMORY.md").write_text("- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n", encoding="utf-8")
+    assert len(pinned()) == 2  # pins are the user's to drop; the command says which
+    (tmp_path / "MEMORY.md").write_text(
+        "- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n- [Deploy](Deploy.MD#steps) | how we ship\n",
+        encoding="utf-8",
+    )
     assert cli._memory_facts(str(tmp_path / "MEMORY.md")) == []

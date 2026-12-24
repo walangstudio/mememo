@@ -159,21 +159,18 @@ def cmd_supersede(a):
                 f"mememo: {a.new} is already replaced by one of those; undo that first: supersede --undo <new> <old>"
             )
     pin = room = not a.undo and index.pinned_among(con, old) and not index.pinned_among(con, [a.new])
-    unpin = a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new])  # the pin goes back
     try:
         with store._locked(store.adding()):  # the room check and the pin it decides on stay together
             if pin:
                 index.sweep(con)  # pins another process added since
             room = pin and search.pin_room(con, row[1], row[2], old)
             store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo, room)
-            if unpin:
-                store.set_pin(os.path.join(store.mem_root(), *row[0].split("/")), a.new, False)
     except (ValueError, OSError) as e:
         sys.exit(f"mememo: {e}")
     if room:
         print(f"{a.new} takes the pin of what it replaces")
-    if unpin:
-        print(f"{a.new} unpinned: the pinned note it replaced is live again")
+    if a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new]):  # who pinned what is the user's
+        print(f"  {a.new} and a note it no longer replaces are both pinned; if one is outdated: pin --undo <its id>")
     elif pin:
         print(f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one, then pin {a.new}")
     index.sweep(con)
@@ -396,9 +393,7 @@ def _lane_dir(lane):
     return target
 
 
-_LINK_ONLY = re.compile(
-    r"^\[[^\]]*\]\([^)]*\.md\)\s*(?:[-:\u2013\u2014]\s*.*)?$"
-)  # "[Title](file.md) - hook": an index line
+_LINK_ONLY = re.compile(r"(?i)^\[[^\]]*\]\([^)]*\.md(?:#[^)]*)?\)")  # "[Title](file.md) - hook": an index line
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 
