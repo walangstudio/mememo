@@ -398,10 +398,8 @@ def _lane_dir(lane):
     return target
 
 
-_LINK_ONLY = re.compile(  # "[Title](file.md) - hook": an index line; "[Policy](p.md) must ..." is a fact
-    r"(?i)^\[[^\]]*\]\(\s*(?:<[^>]*\.md(?:#[^>]*)?>|[^)\s]*\.md(?:#[^)\s]*)?)(?:\s+\"[^\"]*\")?\s*\)"
-    r"\s*(?:[-:|\u2013\u2014].*)?$"
-)
+# "[Title](file.md) - hook": an index entry. Whatever follows the link, the linked topic file is imported on its own.
+_LINK_ONLY = re.compile(r"(?i)^\[[^\]]*\]\(\s*<?[^)>]*\.md(?:#[^)>]*)?>?(?:\s+\"[^\"]*\")?\s*\)")
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 

@@ -8,6 +8,7 @@ import time
 
 from . import search, store
 
+LOCAL_TIMEOUT = 1  # seconds for a read of the local clone
 TIMEOUT = 6  # seconds for the remote; the agent kills the hook at 10, and the notes must still get out
 MAX_AGE = 120  # seconds a check is reused, so follow-up questions do not wait again
 # Questions about pushes and merges, not orders: "commit and push" must not wait for a remote.
@@ -132,7 +133,7 @@ def _plain(path):
     return not store.read_text(os.path.join(dirs[1], "objects/info/alternates")).strip()
 
 
-def _git(path, *args, stdin=None, timeout=1, remote=None):
+def _git(path, *args, stdin=None, timeout=None, remote=None):
     """git's stdout, or None. Output goes to a file: a killed git can leave ssh holding a pipe open.
 
     With remote=(ssh command or None) git runs in an empty folder outside any repository, so only the user's own
@@ -141,6 +142,7 @@ def _git(path, *args, stdin=None, timeout=1, remote=None):
     import shutil
     import subprocess
 
+    timeout = timeout or LOCAL_TIMEOUT
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") or k.upper() in _KEEP}
     env |= {
         "GIT_NO_LAZY_FETCH": "1",

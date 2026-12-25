@@ -313,11 +313,8 @@ def test_review_fixes_undo_link_lines_and_links(tmp_path):
     assert len(pinned()) == 2  # pins are the user's to drop; the command says which
     (tmp_path / "MEMORY.md").write_text(
         "- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n- [Deploy](Deploy.MD#steps) | how we ship\n"
-        '- [Ops](<ops notes.md> "Ops") - pager\n',
+        '- [Ops](<ops notes.md> "Ops") - pager\n- [Deploy notes](deploy notes.md) - how we ship\n'
+        "- [Shell](shell.md), [Deploy](deploy.md)\n- [Policy](policy.md) must be followed\n",  # its file is imported
         encoding="utf-8",
     )
     assert cli._memory_facts(str(tmp_path / "MEMORY.md")) == []
-    (tmp_path / "MEMORY.md").write_text(
-        "- [Release policy](release.md) must be followed on Fridays\n", encoding="utf-8"
-    )
-    assert len(cli._memory_facts(str(tmp_path / "MEMORY.md"))) == 1
