@@ -109,8 +109,8 @@ def test_an_old_pinned_fact_is_marked_for_checking_but_a_rule_is_not():
     index.sweep(con)
     block, _ = search.pinned_block(con, store.GLOBAL, today="2026-12-24")
     con.close()
-    assert "Release 0.8 is current. (check: 53 days old)" in block
-    assert "Never skip the checklist. (m-old2)" in block
+    assert "Release 0.8 is current. (2026-11-01, check: 53 days old)" in block
+    assert "- Never skip the checklist.\n" in block  # ids cost room: search shows them
 
 
 def test_an_index_from_before_pins_gets_its_pins_on_the_next_sweep():
@@ -272,7 +272,7 @@ def test_memory_md_import_round_two_cases(tmp_path, monkeypatch):
     assert "The deploy bot posts in the release channel and tags the on-call engineer." in claims
     assert not any("kubectl" in c for c in claims)
     assert "DB: Postgres 16 on port 5433" in claims and "2026-12-10 shipped release 2.5" in claims
-    monkeypatch.setattr(search, "PIN_CHARS", 120)  # room for one: the rule, though it comes last
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 60)  # room for one: the rule, though it comes last
     cli.main(["import", str(tmp_path), "--facts"])
     assert [c for _, _, _, c in pinned()] == ["Always ask before touching billing"]
 

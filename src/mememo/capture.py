@@ -1421,7 +1421,7 @@ def apply(con, iid, replaces=None):
                 src=src,
                 at=said,
                 keys=r["keys"],
-                pin=index.pinned_among(ix, targets) and search.pin_room(ix, r["lane"], r["claim"], targets),
+                pin=index.pinned_among(ix, targets) and search.pin_room(ix, r["lane"], r["claim"], targets, r["type"]),
             )
             rel = os.path.relpath(path, store.mem_root()).replace(os.sep, "/")
         _finish(con, iid, cid, rel)

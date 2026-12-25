@@ -23,7 +23,7 @@ _NONWORD = re.compile(r"[^a-z0-9]+")
 MAX_TERMS = 12
 BUDGET_CHARS = 3200  # ~800 tokens
 SESSION_CHARS = 9500  # Claude Code (2.1.358) replaces hook context over 10000 chars with a 2 KB preview: stay under
-PIN_CHARS = 6000  # pinned notes at session start, ~1.5k tokens: about 45 one-line facts with dates; first in line
+PIN_CHARS = 6500  # pinned notes at session start, ~1.6k tokens: about 50 one-line facts with dates; first in line
 STALE_DAYS = 14  # a pinned fact this old is marked for checking; rules do not age
 HEADER = (
     "Auto-recalled from mememo memory. Each note was true on its date, not necessarily today. If notes disagree, the "
@@ -501,53 +501,64 @@ def shape(claim):
     return " ".join(_VALUE.sub("#", claim.lower()).split())
 
 
+def _pin_line(type_, date, claim, age=""):
+    """A rule is its claim; a fact carries its date (and age), since the newest date wins."""
+    if type_ in _RULES:
+        return f"- {claim}"
+    return f"- {claim} ({', '.join(filter(None, [date or 'undated', age]))})"
+
+
+_PIN_HEADS = 180  # the block's tags, its two section titles and the line saying what was cut
+
+
 def pins_used(con, lane, replaced=()):
     """Chars the pins shown with lane take; a global pin shows in every lane, so global counts its fullest lane."""
     lanes = [lane]
     if lane == store.GLOBAL:
         lanes += [r[0] for r in con.execute("select distinct lane from chunks where pinned=1 and current=1")]
-    return max(
-        sum(len(f"- [{t} {d or 'undated'}] {c} ({i})") + 24 for i, t, d, c in index.pins(con, x) if i not in replaced)
-        for x in lanes
+    return _PIN_HEADS + max(
+        sum(pin_cost(c, t) for i, t, d, c in index.pins(con, x) if i not in replaced) for x in lanes
     )
 
 
-def pin_room(con, lane, claim, replaced=()):
+def pin_room(con, lane, claim, replaced=(), type_="project"):
     """Does one more pinned line fit, counting the pins it replaces as gone?"""
-    return pins_used(con, lane, replaced) + pin_cost(claim) <= PIN_CHARS
+    return pins_used(con, lane, replaced) + pin_cost(claim, type_) <= PIN_CHARS
 
 
-def pin_cost(claim):
-    """What one more pinned line can take: "- [project 2026-12-25] ", " (check: 999 days old)", " (m-...)", newline."""
-    return len(claim) + 76
+def pin_cost(claim, type_="project"):
+    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old)", newline."""
+    return len(claim) + (3 if type_ in _RULES else 37)
 
 
 def pinned_block(con, lane, today=None):
-    """Every live pinned note of lane and global, whole claim and date, rules first: what must load every session."""
+    """Every live pinned note of lane and global, rules first, then facts newest first: what must load every session."""
     rows = index.pins(con, lane)
     if not rows:
         return "", set()
     today = datetime.date.fromisoformat(today) if today else datetime.date.today()
-    lines, used, ids = [], 0, set()
+    rules, facts, used, ids = [], [], 0, set()
     for n, (cid, type_, date, claim) in enumerate(rows):
         age = ""
         if type_ not in _RULES and date:
             try:
                 days = (today - datetime.date.fromisoformat(date[:10])).days
-                age = f" (check: {days} days old)" if days > STALE_DAYS else ""
+                age = f"check: {days} days old" if days > STALE_DAYS else ""
             except ValueError:
                 pass
-        line = f"- [{type_} {date or 'undated'}] {claim}{age} ({cid})"
-        if used + len(line) + 1 > PIN_CHARS:
-            lines.append(
-                f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them with notes --pinned)"
+        line = _pin_line(type_, date, claim, age)
+        if used + len(line) + 1 > PIN_CHARS - _PIN_HEADS:
+            facts.append(
+                f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them: notes --pinned)"
             )
             break
-        lines.append(line)
+        (rules if type_ in _RULES else facts).append(line)
         ids.add(cid)
         used += len(line) + 1
-    head = "<mememo-pinned>\nPinned notes: rules that always apply and the current state. Newest date wins."
-    return "\n".join([head, *lines, "</mememo-pinned>"]), ids
+    out = ["<mememo-pinned>"]
+    out += ["Rules that always apply:", *rules] if rules else []
+    out += ["Current state, newest first (the newest date wins):", *facts] if facts else []
+    return "\n".join([*out, "</mememo-pinned>"]), ids
 
 
 def digest(con, lane, budget=8000, shown=None):

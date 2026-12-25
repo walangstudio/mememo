@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.6.1 - unreleased
+
+- Pinned block is compact: rules are bare lines, facts carry only their date, ids dropped (`search` shows them). Pins share 6500 chars; at 130-char claims that holds 37 notes where 2.6.0 held 29.
+
 ## 2.6.0 - 2026-12-25
 
 Pinned notes: rules and current facts that load at every session start, whatever the prompt says. From a real-work field test where a curated MEMORY.md beat mememo because a rule worded unlike the question never surfaced.
