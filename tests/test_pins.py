@@ -330,7 +330,7 @@ def test_review_fixes_undo_link_lines_and_links(tmp_path):
     ]
 
 
-def test_an_index_line_counts_only_for_a_topic_file_the_import_brought_in(tmp_path, capsys):
+def test_an_index_line_points_at_a_topic_file_however_its_link_is_written(tmp_path, capsys):
     src = tmp_path / "claude"
     src.mkdir()
     (src / "deploy notes.md").write_text("how we ship", encoding="utf-8")
@@ -343,7 +343,8 @@ def test_an_index_line_counts_only_for_a_topic_file_the_import_brought_in(tmp_pa
     lane = store.mem_root() + "/global"
     os.makedirs(lane, exist_ok=True)
     with open(lane + "/policy.md", "w", encoding="utf-8") as f:
-        f.write("old policy")  # kept as it is: the import does not bring the new one in
-    cli.main(["import", str(src), "--facts", "--lane", "global"])
-    assert "differs" in capsys.readouterr().out
-    assert [c for _, _, _, c in pinned()] == ["[Policy](policy.md) must be followed"]
+        f.write("old policy")  # kept: import names it to merge by hand; its index line stays a pointer
+    for _ in range(2):  # idempotent
+        cli.main(["import", str(src), "--facts", "--lane", "global"])
+        assert "differs" in capsys.readouterr().out
+    assert pinned() == []

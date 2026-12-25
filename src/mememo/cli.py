@@ -333,10 +333,9 @@ def cmd_status(a):
             print("hook error:", e.strip())
 
 
-def _copy_md(src, dest, claude=False, have=None):
+def _copy_md(src, dest, claude=False):
     """Copy src's .md files into dest, without Claude's MEMORY.md index; never overwrites. Returns (copied, skipped).
-    mememo's own topic 'memory' is memory.md, so only a Claude folder (claude=True) skips it in any case.
-    have: a set that gets the names now in dest as they are in src (copied, or there already, the same)."""
+    mememo's own topic 'memory' is memory.md, so only a Claude folder (claude=True) skips it in any case."""
     os.makedirs(dest, exist_ok=True)
     n = skipped = 0
     for name in sorted(os.listdir(src)):
@@ -357,13 +356,9 @@ def _copy_md(src, dest, claude=False, have=None):
             skipped += 1
             if os.path.islink(target) or not filecmp.cmp(full, target, shallow=False):
                 print(f"kept {target}: differs from {full}; merge it by hand")
-            elif have is not None:
-                have.add(name)
             continue
         shutil.copystat(full, target)
         n += 1
-        if have is not None:
-            have.add(name)
     return n, skipped
 
 
@@ -408,7 +403,7 @@ _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\
 
 
 def _index_entry(line, topics):
-    """ "[Title](topic.md) - hook" pointing at a topic file the import brought in (topics): the line only points."""
+    """ "[Title](topic.md) - hook" pointing at one of the folder's topic files: the line only points at it."""
     m = _LINK.match(line)
     name = urllib.parse.unquote((m[1] or m[2] or "").split("#")[0]).strip() if m else ""
     name = name[2:] if name.startswith("./") else name
@@ -419,7 +414,7 @@ _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 
 
-def _memory_facts(path, topics=None):
+def _memory_facts(path):
     """[(type, date, line)] of MEMORY.md's fact lines: list items and plain lines, not headings, code, or index lines
     pointing at a topic file the import copies.
     An indented line, or one in lower case right below a fact, belongs to it; an indented one below nothing is dropped. Under a
@@ -428,9 +423,8 @@ def _memory_facts(path, topics=None):
     with open(path, encoding="utf-8-sig", errors="replace") as f:
         text = store.parse_frontmatter(f.read())[1]
     day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
-    if topics is None:  # the folder's own topic files
-        folder = os.path.dirname(path)
-        topics = {n for n in os.listdir(folder) if n.endswith(".md") and not os.path.islink(os.path.join(folder, n))}
+    folder = os.path.dirname(path)  # its topic files: import copies them, or names the ones that differ
+    topics = {n for n in os.listdir(folder) if n.endswith(".md") and not os.path.islink(os.path.join(folder, n))}
     out, rule_level, fence, comment, open_fact = [], 0, "", False, False  # rule_level: rules heading depth, or 0
     for raw in text.splitlines():
         line = raw.strip()
@@ -476,11 +470,11 @@ def _memory_facts(path, topics=None):
     return out
 
 
-def _import_facts(src, lane, topics=None):
+def _import_facts(src, lane):
     path = next((os.path.join(src, n) for n in os.listdir(src) if n.lower() == "memory.md"), None)
     if not path or os.path.islink(path) or not os.path.isfile(path):  # a link could pull in any file on the machine
         return
-    facts = _memory_facts(path, topics)
+    facts = _memory_facts(path)
     added = pinned = secret = 0
     with store._locked(store.adding()):
         con = index.connect()
@@ -544,10 +538,9 @@ def cmd_import(a):
         if not store.valid_lane(_lane(a.lane)):
             sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
         dest = _lane_dir(_lane(a.lane))
-        topics = set()
-        n, skipped = _copy_md(src, dest, claude=True, have=topics)
+        n, skipped = _copy_md(src, dest, claude=True)
         if a.facts:
-            _import_facts(src, _lane(a.lane), topics)
+            _import_facts(src, _lane(a.lane))
         elif any(n.lower() == "memory.md" for n in os.listdir(src)):
             print("MEMORY.md not imported: add --facts to save its fact lines as pinned notes")
     index.sweep()
