@@ -1597,7 +1597,8 @@ def test_a_note_with_the_asked_word_in_another_form_is_no_near_miss(monkeypatch)
 
 
 def test_the_session_protocol_is_no_longer_than_mains():
-    assert len(search.PROTOCOL) <= 1329 and search.PROTOCOL.count("{cmd}") <= 4  # main lists no fewer notes
+    # main lists no fewer notes; 2.6 adds the pin and searched-only-when-run lines (197 chars)
+    assert len(search.PROTOCOL) <= 1526 and search.PROTOCOL.count("{cmd}") <= 4
 
 
 def test_keys_come_back_when_another_build_indexed_the_file_without_them():

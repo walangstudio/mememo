@@ -25,10 +25,19 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def tick():
+    """Real events are seconds apart; Windows' time.time() is coarse, and a tie would put a reply on the next prompt."""
+    t = capture.time.time()
+    while capture.time.time() == t:
+        pass
+
+
 def turn(user, reply="ok", sid="s1"):
     capture.record_prompt({"session_id": sid, "cwd": os.getcwd(), "prompt": user})
+    tick()
     if reply is not None:
         capture.on_stop({"session_id": sid, "last_assistant_message": reply})
+        tick()
 
 
 class Fake:
@@ -1431,29 +1440,31 @@ def held_db(seconds):
     import sqlite3
 
     capture._db().close()
-    ready = threading.Event()
+    ready, release = threading.Event(), threading.Event()
 
     def hold():
         con = sqlite3.connect(capture._path("capture.db"), isolation_level=None)
         con.execute("begin exclusive")
         ready.set()
-        capture.time.sleep(seconds)
+        release.wait(seconds)  # or until the test lets go: a loaded box must not end the hold mid-test
         con.execute("commit")
         con.close()
 
     t = threading.Thread(target=hold)
+    t.release = release
     t.start()
     assert ready.wait(5)
     return t
 
 
 def test_a_held_database_loses_no_turn_and_keeps_the_prompt_fast(monkeypatch):
-    t = held_db(1.5)
+    t = held_db(30)
     started = capture.time.perf_counter()
     for i in range(20):
         turn(f"remember swarm fact {i} uses port {9000 + i}", reply=f"Done. Committed fix {i}.", sid=f"s{i}")
     assert capture.time.perf_counter() - started < 1.5  # nothing waited on the lock
     assert len([n for n in os.listdir(capture._path("spool")) if n.endswith(".json")]) == 40
+    t.release.set()
     t.join()
     rows = capture._db().execute("select session, user, reply from turns order by id").fetchall()
     assert [tuple(r) for r in rows] == [
@@ -1604,7 +1615,8 @@ def test_a_prompt_drains_a_bounded_backlog():
     for i in range(60):
         capture._spool(prompt_event(T0 + i, f"zebra fact {i}", session=f"b{i}"))
     capture.record_prompt({"session_id": "x", "cwd": os.getcwd(), "prompt": "one more zebra fact on port 5"})
-    assert capture._db(timeout=0, limit=0).execute("select count(*) from turns").fetchone()[0] == 50
+    # at most 50: a file a scanner holds open stops the drain early, on purpose, so order holds
+    assert capture._db(timeout=0, limit=0).execute("select count(*) from turns").fetchone()[0] <= 50
     assert capture._db().execute("select count(*) from turns").fetchone()[0] == 61
 
 
@@ -2679,3 +2691,15 @@ def test_a_run_does_not_wait_for_an_event_from_before_capture_was_turned_on(monk
     capture._db().close()
     assert len(os.listdir(capture._path("spool"))) == 1
     assert capture.run(runner=Fake()) != "spool"
+
+
+def test_events_made_in_one_clock_tick_are_all_kept(monkeypatch):
+    tick = capture.time.time_ns()
+    with monkeypatch.context() as m:
+        m.setattr(capture.time, "time_ns", lambda: tick)  # a coarse clock: every event in one tick
+        for i in range(5):
+            capture._spool(prompt_event(T0 + i, f"zebra tick {i}", session=f"t{i}"))
+    names = sorted(os.listdir(capture._path("spool")))
+    assert len(names) == 5 and all(n.endswith(".json") for n in names) and names[0].endswith(f"{os.getpid()}.json")
+    rows = capture._db().execute("select user from turns order by id").fetchall()
+    assert [r[0] for r in rows] == [f"zebra tick {i}" for i in range(5)]

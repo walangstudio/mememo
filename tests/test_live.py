@@ -16,7 +16,7 @@ from mememo import cli, live, store  # noqa: E402
 LANE = "repos/acme/rocket"
 LOCAL_HOOK = (
     "import runpy, sys; src = sys.argv[1]; sys.path.insert(0, src); from mememo import live;"
-    " live.ALLOW_LOCAL_REMOTE = True; live.TIMEOUT = 120; sys.argv = ['hook.py'];"
+    " live.ALLOW_LOCAL_REMOTE = True; live.TIMEOUT = 120; live.LOCAL_TIMEOUT = 120; sys.argv = ['hook.py'];"
     " runpy.run_path(src + '/mememo/hook.py', run_name='__main__')"
 )
 
@@ -40,6 +40,7 @@ def rocket(tmp_path, monkeypatch):
     monkeypatch.setenv("MEMEMO_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(live, "ALLOW_LOCAL_REMOTE", True)
     monkeypatch.setattr(live, "TIMEOUT", 120)  # git on a loaded box must not turn a local remote into "unreachable"
+    monkeypatch.setattr(live, "LOCAL_TIMEOUT", 120)  # nor the local clone into "could not be read"
     remote, clone = tmp_path / "acme" / "rocket.git", tmp_path / "work" / "rocket"
     remote.mkdir(parents=True)
     clone.mkdir(parents=True)

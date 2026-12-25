@@ -290,17 +290,29 @@ def _db(timeout=5, limit=None):
     return con
 
 
+_USED = set()  # spool names this process has used: a hook process lives for one event or a few
+
+
 def _spool(event, made=None):
     """Hooks never wait on capture.db: each event is one file, renamed into place whole, applied by the next _db().
     Named by made, when its hook saw capture on, so a capture off and on while it was writing still drops it."""
     d = _path("spool")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    name = os.path.join(d, f"{made or time.time_ns():020d}-{os.getpid()}")
-    with open(os.open(name + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+    n = made or time.time_ns()
+    # Windows clocks tick in coarse steps: one process can make two events in one tick (the pid keeps processes apart).
+    # A name is used once, ever: the drain skips a name it applied before (src), so a reused one would be lost. The
+    # later event keeps its time and gets "~k", which sorts after the first.
+    name, k = f"{n:020d}-{os.getpid()}", 0
+    while name in _USED:
+        k += 1
+        name = f"{n:020d}-{os.getpid()}~{k:04d}"
+    _USED.add(name)
+    base = os.path.join(d, name)
+    with open(os.open(base + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
         json.dump(event, f)  # the owner only, like capture.db
         f.flush()
         os.fsync(f.fileno())  # never an empty event after a power cut: a lost prompt would hand its reply to the last
-    os.replace(name + ".tmp", name + ".json")
+    os.replace(base + ".tmp", base + ".json")
 
 
 def _drain(con, limit=None):
@@ -1409,6 +1421,7 @@ def apply(con, iid, replaces=None):
                 src=src,
                 at=said,
                 keys=r["keys"],
+                pin=index.pinned_among(ix, targets) and search.pin_room(ix, r["lane"], r["claim"], targets),
             )
             rel = os.path.relpath(path, store.mem_root()).replace(os.sep, "/")
         _finish(con, iid, cid, rel)

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import datetime
 import filecmp
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import urllib.parse
 
 from . import __version__, binding, capture, index, live, notes, search, store, vectors
 
@@ -42,10 +44,11 @@ def cmd_add(a):
     body = sys.stdin.read() if a.body == "-" else a.body or ""
     refs = store.refs(a.supersedes)
     check = refs or (store.slot(a.keys) and not a.no_supersede)
+    pinning = {"pin": False, "full": False}
 
     def save(slot):
-        same = []
-        if refs or slot:
+        same, con = [], None
+        if refs or slot or a.pin:
             try:
                 con = index.connect()
                 index.sweep(con)
@@ -56,17 +59,32 @@ def cmd_add(a):
                 print(f"mememo: could not check older versions ({e})", file=sys.stderr)
         # Only a card with nothing beyond its claim goes unasked, and never a rule: the rest is the agent's call.
         auto = [x for x in same if x[3] and a.type not in search._RULES]
-        old = ", ".join(refs + [x[0] for x in auto])
-        return *store.add_card(_lane(a.lane), a.topic, a.type, a.claim, body, old, a.src, keys=a.keys), same, auto
+        gone = refs + [x[0] for x in auto]
+        try:
+            pin = a.pin or (con is not None and index.pinned_among(con, gone))
+            if pin and con is not None and not search.pin_room(con, _lane(a.lane), a.claim, gone):
+                pin, pinning["full"] = False, True  # the note matters more than its pin
+        except sqlite3.Error:
+            pin = a.pin
+        pinning["pin"] = pin
+        if con is not None:
+            con.close()
+        return (
+            *store.add_card(
+                _lane(a.lane), a.topic, a.type, a.claim, body, ", ".join(gone), a.src, keys=a.keys, pin=pin
+            ),
+            same,
+            auto,
+        )
 
     try:
-        if check:  # the slow part, before the lock: the sweep under it only reads what changed since
+        if check or a.pin:  # the slow part, before the lock: the sweep under it only reads what changed since
             index.sweep()
     except sqlite3.Error:
         pass
     with contextlib.ExitStack() as held:
         slot = check and not a.no_supersede
-        if check:
+        if check or a.pin:
             try:
                 held.enter_context(store._locked(store.adding()))  # the next add sees this card before its own check
             except TimeoutError as e:  # another add holds the lock: the note matters more than the same-slot check
@@ -79,7 +97,11 @@ def cmd_add(a):
             cid, path, same, auto = save(slot)
         except (ValueError, TimeoutError) as e:
             sys.exit(f"mememo: {e}")
-    print(f"saved {cid} -> {path}")
+    print(f"saved {cid} -> {path}" + (" (pinned)" if pinning["pin"] else ""))
+    if pinning["full"]:
+        print(
+            f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one (pin --undo <id>), then pin {cid}"
+        )
     for ref, date, claim, _ in auto:
         print(f"  supersedes {ref} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")
     if auto:
@@ -125,7 +147,7 @@ def _replaces(con, start, target):
 def cmd_supersede(a):
     con = index.connect()
     index.sweep(con)
-    row = con.execute("select path from chunks where card_id=? and current=1", (a.new,)).fetchone()
+    row = con.execute("select path, lane, claim from chunks where card_id=? and current=1", (a.new,)).fetchone()
     if not row:
         sys.exit(f"mememo: no card {a.new}")
     old = store.refs(",".join(a.old))
@@ -137,12 +159,28 @@ def cmd_supersede(a):
             sys.exit(
                 f"mememo: {a.new} is already replaced by one of those; undo that first: supersede --undo <new> <old>"
             )
+    pin = room = not a.undo and index.pinned_among(con, old) and not index.pinned_among(con, [a.new])
     try:
-        store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo)
+        with store._locked(store.adding()):  # the room check and the pin it decides on stay together
+            if pin:
+                index.sweep(con)  # pins another process added since
+            room = pin and search.pin_room(con, row[1], row[2], old)
+            store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo, room)
     except (ValueError, OSError) as e:
         sys.exit(f"mememo: {e}")
+    if room:
+        print(f"{a.new} takes the pin of what it replaces")
+    elif pin:
+        print(f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one, then pin {a.new}")
     index.sweep(con)
     print(f"{a.new} {'no longer' if a.undo else 'now'} supersedes {', '.join(old)}")
+    if a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new]):  # which one stays is the user's
+        over = search.pins_used(con, row[1]) > search.PIN_CHARS
+        print(
+            f"  {a.new} and a note it no longer replaces are both pinned"
+            + (f", past the {search.PIN_CHARS}-char budget: session start cuts the last" if over else "")
+            + "; if one is outdated: pin --undo <its id>"
+        )
     for ref in [r for r in old if not a.undo and not r.startswith("m-")]:
         hidden, live = con.execute(
             "select coalesce(sum(superseded), 0), coalesce(sum(1 - superseded), 0) from chunks"
@@ -150,6 +188,25 @@ def cmd_supersede(a):
             (ref,),
         ).fetchone()
         print(f"  {ref}: {hidden} prose note(s) hidden, {live} dated later and still live; its cards are untouched")
+
+
+def cmd_pin(a):
+    with store._locked(store.adding()):  # the room check and the pin it decides on stay together
+        con = index.connect()
+        index.sweep(con)
+        row = con.execute(
+            "select path, lane, claim from chunks where card_id=? and current=1 and superseded=0", (a.id,)
+        ).fetchone()
+        if not row:
+            sys.exit(f"mememo: no live card {a.id}")
+        if not a.undo and not index.pinned_among(con, [a.id]) and not search.pin_room(con, row[1], row[2]):
+            sys.exit(f"mememo: pinned notes would pass {search.PIN_CHARS} chars; unpin one first (pin --undo <id>)")
+        try:
+            store.set_pin(os.path.join(store.mem_root(), *row[0].split("/")), a.id, not a.undo)
+        except (ValueError, OSError) as e:
+            sys.exit(f"mememo: {e}")
+        index.sweep(con)
+    print(f"{a.id} {'unpinned' if a.undo else 'pinned: loaded at every session start'}")
 
 
 def cmd_search(a):
@@ -180,6 +237,15 @@ def cmd_live(a):
 def cmd_notes(a):
     con = index.connect()
     index.sweep(con)
+    if a.pinned:
+        rows = index.pins(con, store.lane_for(os.getcwd()))
+        if not rows:
+            print("no pinned notes here")
+        for cid, type_, date, claim in rows:
+            print(f"[{cid} {type_} {date or 'undated'}] {claim}")
+        return
+    if not a.repo:
+        sys.exit("mememo: notes needs a repo or lane, or --pinned")
     found = notes.collect(con, a.repo, a.mentions)
     if a.json:
         print(json.dumps(found, ensure_ascii=False, indent=2))
@@ -217,6 +283,26 @@ def cmd_sweep(a):
     print(f"{index.reindex() if a.rebuild else index.sweep()} file(s) changed")
 
 
+def _possible_conflicts(con):
+    """[(older, newer)] live cards of one lane and type with the same first two keys, or whose claims match once
+    values are blanked (search.shape)."""
+    groups = {}
+    for cid, lane, type_, date, claim, keys in con.execute(
+        "select distinct card_id, lane, type, date, claim, keys from chunks where current=1 and superseded=0"
+        " and card_id is not null order by date, card_id"
+    ):
+        slot = store.slot(keys)
+        for g in ([("keys", *slot)] if slot else []) + [("shape", search.shape(claim))] * any(map(str.isdigit, claim)):
+            groups.setdefault((lane, type_, *g), {}).setdefault(cid, (cid, date, claim))
+    out = {}
+    for cards in groups.values():
+        cards = list(cards.values())
+        for older in cards[:-1]:
+            if older[2] != cards[-1][2]:
+                out[older[0], cards[-1][0]] = (older, cards[-1])
+    return list(out.values())
+
+
 def cmd_status(a):
     con = index.connect()
     index.sweep(con)
@@ -227,6 +313,12 @@ def cmd_status(a):
         f"  superseded {q('select count(*) from chunks where superseded=1')}  old {q('select count(*) from chunks where current=0')}"
     )
     print(f"lane here: {store.lane_for(os.getcwd())}  sqlite {sqlite3.sqlite_version}")
+    conflicts = _possible_conflicts(con)
+    if conflicts:
+        print(f"possible conflicts: {len(conflicts)} pair(s) of live notes that differ only in their values")
+        for (a1, d1, c1), (a2, d2, c2) in conflicts[:10]:
+            print(f"  {a1} {d1 or 'undated'} {c1[:100]}\n  {a2} {d2 or 'undated'} {c2[:100]}")
+        print(f"  if the newer replaces the older: {search.cli_command()} supersede <newer id> <older id>")
     log = os.path.join(store.home(), "hook.log")
     if os.path.exists(log):
         with open(log, encoding="utf-8") as f:
@@ -307,10 +399,129 @@ def _lane_dir(lane):
     return target
 
 
+_LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")  # [Title](target "title")
+
+
+def _index_entry(line, topics):
+    """ "[Title](topic.md) - hook" pointing at one of the folder's topic files: the line only points at it."""
+    m = _LINK.match(line)
+    name = urllib.parse.unquote((m[1] or m[2] or "").split("#")[0]).strip() if m else ""
+    name = name[2:] if name.startswith("./") else name
+    return "/" not in name and "\\" not in name and name.lower() in {t.lower() for t in topics}
+
+
+_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
+
+
+def _memory_facts(path):
+    """[(type, date, line)] of MEMORY.md's fact lines: list items and plain lines, not headings, code, or index lines
+    pointing at a topic file the import copies.
+    An indented line, or one in lower case right below a fact, belongs to it; an indented one below nothing is dropped. Under a
+    heading that names rules they are rules (feedback). The date is a date the line starts with, never later than the
+    file's own; else the file's."""
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        text = store.parse_frontmatter(f.read())[1]
+    day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+    folder = os.path.dirname(path)  # its topic files: import copies them, or names the ones that differ
+    topics = {n for n in os.listdir(folder) if n.endswith(".md") and not os.path.islink(os.path.join(folder, n))}
+    out, rule_level, fence, comment, open_fact = [], 0, "", False, False  # rule_level: rules heading depth, or 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        nested = raw[:1] in (" ", "\t")
+        prev, open_fact = open_fact, False
+        if not fence:
+            if comment:
+                comment, line = "-->" not in line, line.partition("-->")[2].strip()
+            line = re.sub(r"<!--.*?-->", "", line).strip()
+            if "<!--" in line:
+                line, comment = line.partition("<!--")[0].strip(), True
+        mark = re.match(r"(`{3,}|~{3,})[^`]*$", line)
+        if mark and (not fence or line.startswith(fence) and not line.strip(fence[0])):
+            fence = "" if fence else mark[1]  # closed only by the same character, at least as long, alone
+            continue
+        head = re.match(r"^(#{1,6})\s+(.*)", line)
+        if head and not fence:
+            level = len(head[1])
+            if not rule_level or level <= rule_level:
+                rule_level = level if _RULE_HEAD.search(head[2]) else 0
+            continue
+        if fence or not line:
+            continue
+        joins = prev and (nested or line[:1].islower())  # a hard-wrapped sentence goes on in lower case
+        line = _BULLET.sub("", line).strip()
+        if joins:  # a wrapped, nested or hard-wrapped line: part of the entry above
+            if prev == "fact":
+                out[-1] = (*out[-1][:2], f"{out[-1][2]} {line}")
+            open_fact = prev
+            continue
+        if _index_entry(line, topics):
+            open_fact = "index"  # its wrapped lines go with it
+            continue
+        if nested or len(line) < 8 or line.startswith(("|", ">")):
+            continue
+        lead = index._LOG_DAY.match(line)
+        try:
+            date = min(datetime.date.fromisoformat(lead[1]).isoformat(), day) if lead else day
+        except ValueError:  # 2026-02-30
+            date = day
+        out.append(("feedback" if rule_level else "project", date, line))
+        open_fact = "fact"
+    return out
+
+
+def _import_facts(src, lane):
+    path = next((os.path.join(src, n) for n in os.listdir(src) if n.lower() == "memory.md"), None)
+    if not path or os.path.islink(path) or not os.path.isfile(path):  # a link could pull in any file on the machine
+        return
+    facts = _memory_facts(path)
+    added = pinned = secret = 0
+    with store._locked(store.adding()):
+        con = index.connect()
+        index.sweep(con)
+        have = {r[0] for r in con.execute("select claim from chunks where current=1 and lane=?", (lane,))}
+        used = search.pins_used(con, lane)
+        con.close()
+        new = []
+        for type_, date, claim in facts:
+            claim = " ".join(claim.split())
+            if claim in have:
+                continue
+            if store.find_secret(claim):
+                secret += 1
+                continue
+            have.add(claim)
+            new.append((type_, date, claim))
+        pins = set()
+        for i in sorted(range(len(new)), key=lambda i: new[i][0] != "feedback"):  # rules get the budget first
+            if used + search.pin_cost(new[i][2]) <= search.PIN_CHARS:
+                used += search.pin_cost(new[i][2])
+                pins.add(i)
+        ids = set()
+        for i, (type_, date, claim) in enumerate(new):
+            at = min(time.mktime(time.strptime(date, "%Y-%m-%d")) + 43200, time.time())  # noon, never ahead
+            pin = i in pins
+            ids.add(store.add_card(lane, "memory-md", type_, claim, "", src=os.path.basename(path), at=at, pin=pin)[0])
+            added, pinned = added + 1, pinned + pin
+    print(
+        f"MEMORY.md: {added} fact line(s) saved as notes, {pinned} pinned"
+        + (f"; {added - pinned} over the {search.PIN_CHARS}-char pin budget stay searchable" if added > pinned else "")
+        + (f"; {secret} secret-looking line(s) skipped" if secret else "")
+    )
+    con = index.connect()
+    index.sweep(con)
+    n = sum(1 for older, newer in _possible_conflicts(con) if older[0] in ids or newer[0] in ids)
+    con.close()
+    if n:
+        print(f"  {n} possible conflict(s) with older notes: see `mememo status`")
+
+
 def cmd_import(a):
     src = os.path.expanduser(a.src)
     if not os.path.isdir(src):
         sys.exit(f"mememo: no folder {src}")
+    if a.tree and a.facts:
+        sys.exit("mememo: --facts reads a Claude memory folder's MEMORY.md; drop --tree")
     if a.tree:
         if a.lane:
             sys.exit("mememo: --tree keeps the export's own lanes; drop --lane")
@@ -328,6 +539,10 @@ def cmd_import(a):
             sys.exit(f"mememo: invalid lane {_lane(a.lane)!r}: use global, repos/<owner>/<repo> or dirs/<slug>")
         dest = _lane_dir(_lane(a.lane))
         n, skipped = _copy_md(src, dest, claude=True)
+        if a.facts:
+            _import_facts(src, _lane(a.lane))
+        elif any(n.lower() == "memory.md" for n in os.listdir(src)):
+            print("MEMORY.md not imported: add --facts to save its fact lines as pinned notes")
     index.sweep()
     print(f"imported {n} file(s) into {dest}" + (f", kept {skipped} existing" if skipped else ""))
 
@@ -658,7 +873,12 @@ def main(argv=None):
     s.add_argument(
         "--no-supersede", action="store_true", help="keep live cards with the same subject and attribute keys live"
     )
+    s.add_argument("--pin", action="store_true", help="load this note at every session start")
     s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("pin", help="load a card at every session start (--undo: stop)")
+    s.add_argument("id", help="card id (m-...)")
+    s.add_argument("--undo", action="store_true")
+    s.set_defaults(fn=cmd_pin)
     s = sub.add_parser("supersede", help="mark older notes as replaced by an existing card")
     s.add_argument("new", help="card id (m-...)")
     s.add_argument("old", nargs="+", help="card ids or memory file paths")
@@ -674,8 +894,9 @@ def main(argv=None):
     s.add_argument("repo", nargs="?", help="name or owner/name of a checkout mememo has seen; default: this folder")
     s.set_defaults(fn=cmd_live)
     s = sub.add_parser("notes", help="list every live note about a repo or lane")
-    s.add_argument("repo", help="repo name, owner/name or lane")
+    s.add_argument("repo", nargs="?", help="repo name, owner/name or lane")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--pinned", action="store_true", help="the pinned notes of this folder's lane and global")
     s.add_argument("--mentions", action="store_true", help="also notes that name the repo only in their body")
     s.set_defaults(fn=cmd_notes)
     s = sub.add_parser("show", help="print a card (m-...) or memory file path")
@@ -695,6 +916,7 @@ def main(argv=None):
     s.add_argument("src")
     s.add_argument("--lane")
     s.add_argument("--tree", action="store_true", help="src is a whole 'mememo export': keep its lane folders")
+    s.add_argument("--facts", action="store_true", help="also save MEMORY.md's fact lines as dated, pinned notes")
     s.set_defaults(fn=cmd_import)
     s = sub.add_parser("export", help="copy memory files out as plain markdown")
     s.add_argument("dest")
@@ -735,7 +957,10 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.fn not in (cmd_install, cmd_uninstall, cmd_slash):
         _pick_home(a.use_home)
-    a.fn(a)
+    try:
+        a.fn(a)
+    except TimeoutError as e:  # another mememo holds the lock longer than the wait
+        sys.exit(f"mememo: {e}; try again")
 
 
 if __name__ == "__main__":

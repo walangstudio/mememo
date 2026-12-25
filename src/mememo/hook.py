@@ -67,12 +67,16 @@ def _warn(line):
 def _prompt(data):
     lane = store.lane_for(data.get("cwd"))
     con = index.connect(readonly=True)
+    prompt = data.get("prompt") or ""
+    sid = data.get("session_id") or ""
+    pinned = _pins_shown(sid) if sid else set()
     plain = []  # what origin/main's pipeline returns here
-    hits = search.search(con, data.get("prompt") or "", lane, unknown=True, _main=plain)
+    skip = set() if search.is_state(prompt) else {i for i in pinned if i[:1] != "+"}  # state: newest, pinned or not
+    hits = search.search(con, prompt, lane, unknown=True, _main=plain, skip=skip)
     con.close()
     # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
-    block = "" if hits or not search.terms(data.get("prompt") or "") else search.NOTHING
-    sid = data.get("session_id") or ""
+    nothing = search.NOTHING_PINNED if pinned else search.NOTHING
+    block = "" if hits or not search.terms(prompt) else nothing
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
     remember = sid and (hits or plain) and not search.is_state(data.get("prompt") or "")
     shown, full = [], []
@@ -106,6 +110,43 @@ def _prompt(data):
         except (OSError, UnicodeError) as e:
             _warn(f"ERROR session write {e}")
     return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
+
+
+def _pins_shown(sid):
+    """Card ids of the pinned notes this session's start showed whole: search leaves them out before it ranks, so
+    they take no place a note the agent has not seen could have. Unreadable is none: a repeat beats a miss."""
+    try:
+        with open(_seen_file(sid) + ".pins", encoding="utf-8") as f:
+            return set(f.read().split())
+    except (OSError, UnicodeError):
+        return set()
+
+
+def _bare_pins(con, ids):
+    """The pinned cards shown: bare when every chunk is only its claim (showing the claim showed all of it)."""
+    rows = con.execute(
+        f"select card_id, claim, body from chunks where current=1 and card_id in ({','.join('?' * len(ids))})",
+        list(ids),
+    ).fetchall()
+    full = {c for c, t, b in rows if not index._bare(t, b or "")}
+    return sorted({c for c, _, _ in rows} - full) + sorted("+" + c for c in full)  # "+": shown, but has a body
+
+
+def _mark_pins(sid, bare):
+    """Every session start (also after a clear or compact) writes what it showed. A pinned card with a body is not
+    listed: recall may bring the body. Pins added later, or cut at session start, are recalled as usual."""
+    if not sid:
+        return
+    path = _seen_file(sid) + ".pins"
+    if not bare and not os.path.exists(path):
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n".join(bare))
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        _warn(f"ERROR session pins {e}")
 
 
 def _live(data, lane):
@@ -158,7 +199,10 @@ def _session_start(data):
         index.sweep(con)
     except sqlite3.OperationalError as e:  # another process is writing: the index as it is beats no memory at all
         _log(f"ERROR sweep {e}")
-    ctx = search.digest(con, store.lane_for(data.get("cwd")))
+    lane = store.lane_for(data.get("cwd"))
+    pin_ids = set()
+    ctx = search.digest(con, lane, shown=pin_ids)
+    bare = _bare_pins(con, pin_ids)
     con.close()
     if vectors.config() and not vectors.alive(vectors.BUDGET):  # so the first prompt of the session already finds it
         vectors.start()
@@ -169,6 +213,7 @@ def _session_start(data):
             ctx += capture.notice()
     except Exception as e:
         _log(f"ERROR capture {type(e).__name__}: {e}")
+    _mark_pins(sid, bare if len(ctx) <= 10000 else [])  # over that the agent sees a preview: nothing was shown
     return ctx, 0
 
 
@@ -208,6 +253,8 @@ def main():
         except sqlite3.OperationalError as e:
             _log(f"ERROR sweep {e}")
         _capture("on_stop", {**data, "hook_started": started})
+    if len(ctx) > 10000:  # Claude Code would show a 2 KB preview of it instead
+        _log(f"ERROR {event} context {len(ctx)} chars is over the 10000 the agent shows")
     if ctx:
         out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}
         sys.stdout.buffer.write(json.dumps(out).encode())
