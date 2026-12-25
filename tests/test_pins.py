@@ -202,10 +202,18 @@ def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
     add("--claim", "Zebra listens on port 5433.", "--no-supersede")
     add("--claim", "Zebra listens on port 6543.", "--no-supersede")
     add("--claim", "Heron listens on port 7000.")
+    add("--claim", "Ticket ABC-123 is blocked on review.", "--no-supersede")
+    add("--claim", "Ticket ABC-456 is blocked on review.", "--no-supersede")
     capsys.readouterr()
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert "possible conflicts: 1 pair(s)" in out and "5433" in out and "6543" in out and "7000" not in out
+    assert (
+        "possible conflicts: 1 pair(s)" in out
+        and "5433" in out
+        and "6543" in out
+        and "7000" not in out
+        and "ABC-" not in out
+    )
 
 
 def test_memory_md_import_keeps_list_items_whole_and_skips_code_and_comments(tmp_path):

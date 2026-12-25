@@ -492,12 +492,12 @@ def cli_command(home=None):
     return f'"{base_python()}" -I -S "{hook}"' + (f' --home "{home}"' if home else binding.argument())
 
 
-_VALUE = re.compile(r"\S*\d\S*")
+_VALUE = re.compile(r"(?<![\w-])v?\d[\d.,:/]*(?:-\d[\d.,:/]*)*[a-z%]{0,3}(?![\w-])")
 
 
 def shape(claim):
-    """A claim with its values (anything holding a digit) blanked: "svc1 port is 5433" and "... is 6543" match.
-    For `status` only: ids hold digits too ("ticket ABC-123" and "ABC-456"), so it never hides a note."""
+    """A claim with its values (numbers, versions, dates) blanked: "svc1 port is 5433" and "... is 6543" match.
+    Names keep their digits ("svc1", "ABC-123"): two tickets are two things, not two versions of one."""
     return " ".join(_VALUE.sub("#", claim.lower()).split())
 
 

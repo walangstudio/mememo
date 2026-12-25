@@ -3,6 +3,7 @@
 ## 2.6.1 - unreleased
 
 - Pinned block is compact: rules are bare lines, facts carry only their date, ids dropped (`search` shows them). Pins share 6500 chars; at 130-char claims that holds 37 notes where 2.6.0 held 29.
+- `status` conflicts pair notes that differ only in values (numbers, versions, dates); names with digits (ticket keys, `svc1`) no longer count as values.
 
 ## 2.6.0 - 2026-12-25
 
