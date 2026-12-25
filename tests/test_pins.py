@@ -209,6 +209,7 @@ def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
 
 
 def test_memory_md_import_keeps_list_items_whole_and_skips_code_and_comments(tmp_path):
+    (tmp_path / "topic.md").write_text("x", encoding="utf-8")
     (tmp_path / "MEMORY.md").write_text(
         "# Project\n"
         "## Guardrails\n"
@@ -311,10 +312,19 @@ def test_review_fixes_undo_link_lines_and_links(tmp_path):
     con.close()
     cli.main(["supersede", "--undo", new, old_id])
     assert len(pinned()) == 2  # pins are the user's to drop; the command says which
+    for name in ("feedback_shell.md", "ops notes.md", "shell.md", "policy.md"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
     (tmp_path / "MEMORY.md").write_text(
-        "- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n- [Deploy](Deploy.MD#steps) | how we ship\n"
-        '- [Ops](<ops notes.md> "Ops") - pager\n- [Deploy notes](deploy notes.md) - how we ship\n'
-        "- [Shell](shell.md), [Deploy](deploy.md)\n- [Policy](policy.md) must be followed\n",  # its file is imported
+        "- [Shell: cmd](feedback_shell.md) \u2014 user runs cmd\n"
+        '- [Ops](<ops notes.md#pager> "Ops") - pager\n'
+        "- [Shell](shell.md), [Deploy](deploy.md)\n"
+        "- [Policy](policy.md) must be followed\nwhen deploying on fridays\n"  # its file is imported, wrap and all
+        "- [Runbook](https://wiki.example/deploy.md) must run before every deploy\n"  # nothing else brings it in
+        "- [Missing](gone.md) - still a fact\n",
         encoding="utf-8",
     )
-    assert cli._memory_facts(str(tmp_path / "MEMORY.md")) == []
+    claims = [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))]
+    assert claims == [
+        "[Runbook](https://wiki.example/deploy.md) must run before every deploy",
+        "[Missing](gone.md) - still a fact",
+    ]

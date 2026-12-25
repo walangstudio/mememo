@@ -398,14 +398,30 @@ def _lane_dir(lane):
     return target
 
 
-# "[Title](file.md) - hook": an index entry. Whatever follows the link, the linked topic file is imported on its own.
-_LINK_ONLY = re.compile(r"(?i)^\[[^\]]*\]\(\s*<?[^)>]*\.md(?:#[^)>]*)?>?(?:\s+\"[^\"]*\")?\s*\)")
+_LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")  # [Title](target "title")
+
+
+def _index_entry(line, folder):
+    """ "[Title](topic.md) - hook" whose topic file the import copies itself (_copy_md): the line only points at it."""
+    m = _LINK.match(line)
+    name = (m[1] or m[2] or "").split("#")[0].strip() if m else ""
+    full = os.path.join(folder, name)
+    return (
+        name.endswith(".md")
+        and name == os.path.basename(name)
+        and name.lower() != "memory.md"
+        and os.path.isfile(full)
+        and not os.path.islink(full)
+    )
+
+
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _RULE_HEAD = re.compile(r"(?i)\b(?:rules?|never|always|don'?t|must|guard(?:s|rails?)?)\b")
 
 
 def _memory_facts(path):
-    """[(type, date, line)] of MEMORY.md's fact lines: list items and plain lines, not headings, index links or code.
+    """[(type, date, line)] of MEMORY.md's fact lines: list items and plain lines, not headings, code, or index lines
+    pointing at a topic file the import copies.
     An indented line, or one in lower case right below a fact, belongs to it; an indented one below nothing is dropped. Under a
     heading that names rules they are rules (feedback). The date is a date the line starts with, never later than the
     file's own; else the file's."""
@@ -437,11 +453,15 @@ def _memory_facts(path):
             continue
         joins = prev and (nested or line[:1].islower())  # a hard-wrapped sentence goes on in lower case
         line = _BULLET.sub("", line).strip()
-        if joins:  # a wrapped, nested or hard-wrapped line: part of the fact above
-            out[-1] = (*out[-1][:2], f"{out[-1][2]} {line}")
-            open_fact = True
+        if joins:  # a wrapped, nested or hard-wrapped line: part of the entry above
+            if prev == "fact":
+                out[-1] = (*out[-1][:2], f"{out[-1][2]} {line}")
+            open_fact = prev
             continue
-        if nested or len(line) < 8 or _LINK_ONLY.match(line) or line.startswith(("|", ">")):
+        if _index_entry(line, os.path.dirname(path)):
+            open_fact = "index"  # its wrapped lines go with it
+            continue
+        if nested or len(line) < 8 or line.startswith(("|", ">")):
             continue
         lead = index._LOG_DAY.match(line)
         try:
@@ -449,7 +469,7 @@ def _memory_facts(path):
         except ValueError:  # 2026-02-30
             date = day
         out.append(("feedback" if rule_level else "project", date, line))
-        open_fact = True
+        open_fact = "fact"
     return out
 
 

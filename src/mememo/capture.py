@@ -295,12 +295,21 @@ def _spool(event, made=None):
     Named by made, when its hook saw capture on, so a capture off and on while it was writing still drops it."""
     d = _path("spool")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    name = os.path.join(d, f"{made or time.time_ns():020d}-{os.getpid()}")
-    with open(os.open(name + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+    n, pid = made or time.time_ns(), os.getpid()
+    tmp = os.path.join(d, f"{n:020d}-{pid}.tmp")
+    with open(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
         json.dump(event, f)  # the owner only, like capture.db
         f.flush()
         os.fsync(f.fileno())  # never an empty event after a power cut: a lost prompt would hand its reply to the last
-    os.replace(name + ".tmp", name + ".json")
+    # Windows clocks tick in coarse steps: two events of one process can share a name. A link fails where a rename
+    # would write over the first event; the next nanosecond keeps the order.
+    while True:
+        try:
+            os.link(tmp, os.path.join(d, f"{n:020d}-{pid}.json"))
+            break
+        except FileExistsError:
+            n += 1
+    os.remove(tmp)
 
 
 def _drain(con, limit=None):
