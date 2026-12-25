@@ -337,7 +337,8 @@ def test_an_index_line_points_at_a_topic_file_however_its_link_is_written(tmp_pa
     (src / "Topic.md").write_text("x", encoding="utf-8")
     (src / "policy.md").write_text("new policy", encoding="utf-8")
     (src / "MEMORY.md").write_text(
-        "- [Deploy](deploy%20notes.md) - how we ship\n- [Topic](./topic.md) - x\n- [Policy](policy.md) must be followed\n",
+        "- [Deploy](deploy%20notes.md) - how we ship\n- [Topic](./topic.md) - x\n- [Policy](policy.md) must be followed\n"
+        "- Staging lives on port 7000\n",
         encoding="utf-8",
     )
     lane = store.mem_root() + "/global"
@@ -347,4 +348,4 @@ def test_an_index_line_points_at_a_topic_file_however_its_link_is_written(tmp_pa
     for _ in range(2):  # idempotent
         cli.main(["import", str(src), "--facts", "--lane", "global"])
         assert "differs" in capsys.readouterr().out
-    assert pinned() == []
+    assert [c for _, _, _, c in pinned()] == ["Staging lives on port 7000"]  # once, after two imports

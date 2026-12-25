@@ -8,7 +8,7 @@ Pinned notes: rules and current facts that load at every session start, whatever
 - A note that replaces a pinned one (`--supersedes`, `supersede`, same keys, or capture) takes its pin, in the same write as the link.
 - Pins of a lane and global share 6000 chars. Past that `add --pin` saves the note unpinned and says so. Session start as a whole stays under 9500 chars: Claude Code 2.1.358 shows hook context over 10000 chars only as a 2 KB preview, which would hide every note.
 - Recall leaves out pinned notes session start showed, before ranking, so they take no place. Pins cut at session start, or pinned later, are recalled as usual; a pinned card with a body still brings it.
-- `import <folder> --facts` turns MEMORY.md list items into dated notes, pinned while the budget lasts: wrapped lines joined, code, comments and index links skipped, items under a rules heading saved as rules, a leading date kept (never later than the file). Idempotent.
+- `import <folder> --facts` turns MEMORY.md list items into dated notes, pinned while the budget lasts: wrapped lines joined, code, comments and index lines pointing at the folder's topic files skipped (a topic that differs is named to merge by hand), items under a rules heading saved as rules, a leading date kept (never later than the file). Idempotent.
 - `status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
 - A prompt over 12 words searches on its rarest words that some note has, so a pasted log cannot push the telling name out.
 - Capture no longer loses a turn when one process spools two events in the same clock tick (Windows clocks are coarse): the second was written over the first, or, once the first was applied, skipped as already applied.
