@@ -86,6 +86,36 @@ def terms(prompt, skip=frozenset(), con=None, counts=None):
     return out
 
 
+# Short forms people type and the words notes are written in: each matches the other.
+_SHORT = {
+    "prod": "production",
+    "db": "database",
+    "dbs": "databases",
+    "env": "environment",
+    "envs": "environments",
+    "repo": "repository",
+    "repos": "repositories",
+    "config": "configuration",
+    "msg": "message",
+    "auth": "authentication",
+    "dev": "development",
+    "perf": "performance",
+    "docs": "documentation",
+    "info": "information",
+    "admin": "administrator",
+    "app": "application",
+    "deps": "dependencies",
+    "creds": "credentials",
+    "pwd": "password",
+    "k8s": "kubernetes",
+}
+_ALIAS = {**_SHORT, **{v: k for k, v in _SHORT.items()}}
+
+
+def _forms(t):
+    return (t, _ALIAS[t]) if t in _ALIAS else (t,)
+
+
 def _stem(t):
     t = t[:-3] if len(t) > 6 and t.endswith("ing") else t  # the index matches "sampling" to "samples"
     return t[: max(4, len(t) - 2)]
@@ -94,7 +124,7 @@ def _stem(t):
 def _matched(ts, text):
     """Number of query terms present in text, matching on a stem-like prefix."""
     text = " " + _NONWORD.sub(" ", text.lower())
-    return sum(1 for t in ts if " " + _stem(t) in text)
+    return sum(1 for t in ts if any(" " + _stem(f) in text for f in _forms(t)))
 
 
 def _relevant(matched, total, score):
@@ -345,7 +375,7 @@ def search(
             rows = con.execute(
                 f"select {_COLS}, -bm25({fts}, {weights}) from {fts} join chunks c on c.id={fts}.rowid"
                 f" where {fts} match ? {where} order by {order}",
-                (" OR ".join(f'"{t}"' for t in ts),),
+                (" OR ".join(f'"{f}"' for t in ts for f in _forms(t)),),
             ).fetchall()
         elif state and lane:  # "where did we stop?" names no subject: it means this project
             rows = con.execute(
@@ -501,14 +531,31 @@ def shape(claim):
     return " ".join(_VALUE.sub("#", claim.lower()).split())
 
 
-def _pin_line(type_, date, claim, age=""):
-    """A rule is its claim; a fact carries its date (and age), since the newest date wins."""
-    if type_ in _RULES:
-        return f"- {claim}"
-    return f"- {claim} ({', '.join(filter(None, [date or 'undated', age]))})"
+def _pin_line(type_, date, claim, age="", more=None):
+    """A rule is its claim; a fact carries its date (and age), since the newest date wins. more: the id of a card with
+    detail beyond its claim, which the line points at."""
+    notes = [] if type_ in _RULES else [date or "undated", age]
+    notes.append(f"details: show {more}" if more else "")
+    notes = ", ".join(filter(None, notes))
+    return f"- {claim} ({notes})" if notes else f"- {claim}"
 
 
-_PIN_HEADS = 180  # the block's tags, its two section titles and the line saying what was cut
+_PIN_NOTE = (
+    "These hold even when a request assumes otherwise: if one conflicts with what is asked, say so before acting."
+)
+_PIN_HEADS = 180 + len(_PIN_NOTE)  # the block's tags, the note, two section titles and the line saying what was cut
+_MORE = 40  # ", details: show m-6636c8f161b10c607bbbc" with room
+
+
+def _detailed(con, ids):
+    """The ids among these whose card says more than its claim."""
+    if not ids:
+        return set()
+    rows = con.execute(
+        f"select card_id, claim, body from chunks where current=1 and card_id in ({','.join('?' * len(ids))})",
+        list(ids),
+    )
+    return {c for c, t, b in rows if not index._bare(t, b or "")}
 
 
 def pins_used(con, lane, replaced=()):
@@ -516,27 +563,32 @@ def pins_used(con, lane, replaced=()):
     lanes = [lane]
     if lane == store.GLOBAL:
         lanes += [r[0] for r in con.execute("select distinct lane from chunks where pinned=1 and current=1")]
-    return _PIN_HEADS + max(
-        sum(pin_cost(c, t) for i, t, d, c in index.pins(con, x) if i not in replaced) for x in lanes
-    )
+    used = 0
+    for x in lanes:
+        rows = [r for r in index.pins(con, x) if r[0] not in replaced]
+        more = _detailed(con, [r[0] for r in rows])
+        used = max(used, sum(pin_cost(c, t, i in more) for i, t, d, c in rows))
+    return _PIN_HEADS + used
 
 
-def pin_room(con, lane, claim, replaced=(), type_="project"):
+def pin_room(con, lane, claim, replaced=(), type_="project", more=True):
     """Does one more pinned line fit, counting the pins it replaces as gone?"""
-    return pins_used(con, lane, replaced) + pin_cost(claim, type_) <= PIN_CHARS
+    return pins_used(con, lane, replaced) + pin_cost(claim, type_, more) <= PIN_CHARS
 
 
-def pin_cost(claim, type_="project"):
-    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old)", newline."""
-    return len(claim) + (3 if type_ in _RULES else 37)
+def pin_cost(claim, type_="project", more=False):
+    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old)", details, newline."""
+    return len(claim) + (3 if type_ in _RULES else 37) + (_MORE if more else 0)
 
 
 def pinned_block(con, lane, today=None):
-    """Every live pinned note of lane and global, rules first, then facts newest first: what must load every session."""
+    """Every live pinned note of lane and global, rules first, then facts newest first: what must load every session.
+    A card with more than its claim names its id, so the detail is one `show` away."""
     rows = index.pins(con, lane)
     if not rows:
         return "", set()
     today = datetime.date.fromisoformat(today) if today else datetime.date.today()
+    more = _detailed(con, [r[0] for r in rows])
     rules, facts, used, ids = [], [], 0, set()
     for n, (cid, type_, date, claim) in enumerate(rows):
         age = ""
@@ -546,7 +598,7 @@ def pinned_block(con, lane, today=None):
                 age = f"check: {days} days old" if days > STALE_DAYS else ""
             except ValueError:
                 pass
-        line = _pin_line(type_, date, claim, age)
+        line = _pin_line(type_, date, claim, age, cid if cid in more else None)
         if used + len(line) + 1 > PIN_CHARS - _PIN_HEADS:
             facts.append(
                 f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them: notes --pinned)"
@@ -555,7 +607,7 @@ def pinned_block(con, lane, today=None):
         (rules if type_ in _RULES else facts).append(line)
         ids.add(cid)
         used += len(line) + 1
-    out = ["<mememo-pinned>"]
+    out = ["<mememo-pinned>", _PIN_NOTE]
     out += ["Rules that always apply:", *rules] if rules else []
     out += ["Current state, newest first (the newest date wins):", *facts] if facts else []
     return "\n".join([*out, "</mememo-pinned>"]), ids

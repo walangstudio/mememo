@@ -81,11 +81,11 @@ def test_pin_and_unpin_an_existing_card(capsys):
 
 
 def test_over_the_budget_a_note_is_saved_unpinned_and_the_digest_says_what_it_cut(monkeypatch, capsys):
-    monkeypatch.setattr(search, "PIN_CHARS", 300)
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 120)
     for i in range(6):
         add("--topic", "facts", "--claim", f"Fact number {i} is a current fact about service {i}.", "--pin")
     out = capsys.readouterr().out
-    assert "not pinned: pinned notes would pass 300 chars" in out
+    assert f"not pinned: pinned notes would pass {search.PIN_CHARS} chars" in out
     n = len(pinned())
     assert 0 < n < 6
     with open(store.mem_root() + "/global/facts.md", "a", encoding="utf-8") as f:  # pinned by hand past the budget
@@ -109,8 +109,37 @@ def test_an_old_pinned_fact_is_marked_for_checking_but_a_rule_is_not():
     index.sweep(con)
     block, _ = search.pinned_block(con, store.GLOBAL, today="2026-12-24")
     con.close()
-    assert "Release 0.8 is current. (2026-11-01, check: 53 days old)" in block
-    assert "- Never skip the checklist.\n" in block  # ids cost room: search shows them
+    assert "- Release 0.8 is current. (2026-11-01, check: 53 days old, details: show m-old1)\n" in block
+    assert "- Never skip the checklist. (details: show m-old2)\n" in block  # a body: its id, one show away
+    assert "if one conflicts with what is asked, say so" in block
+
+
+def test_a_pin_with_nothing_beyond_its_claim_shows_no_id():
+    add("--type", "feedback", "--topic", "rules", "--claim", "Never deploy on Fridays.", "--pin")
+    add(
+        "--topic",
+        "state",
+        "--claim",
+        "Prod is on release 4.2.",
+        "--body",
+        "Deployed by the night shift from tag r4.2.",
+        "--pin",
+    )
+    con = index.connect()
+    index.sweep(con)
+    block, _ = search.pinned_block(con, store.GLOBAL)
+    con.close()
+    assert "- Never deploy on Fridays.\n" in block
+    assert "Prod is on release 4.2. (" in block and "details: show m-" in block
+
+
+def test_a_short_form_and_its_long_form_find_each_other():
+    add("--topic", "access", "--claim", "The prod box needs the VPN up.")
+    add("--topic", "rules", "--claim", "Never touch the database during a release window.")
+    add("--topic", "noise", "--claim", "The office printer is on the third floor.")
+    con = index.connect()
+    assert "prod box" in search.search(con, "production vpn", k=3, state=False, semantic=False)[0]["claim"]
+    assert "database" in search.search(con, "db release", k=3, state=False, semantic=False)[0]["claim"]
 
 
 def test_an_index_from_before_pins_gets_its_pins_on_the_next_sweep():
