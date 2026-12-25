@@ -328,3 +328,22 @@ def test_review_fixes_undo_link_lines_and_links(tmp_path):
         "[Runbook](https://wiki.example/deploy.md) must run before every deploy",
         "[Missing](gone.md) - still a fact",
     ]
+
+
+def test_an_index_line_counts_only_for_a_topic_file_the_import_brought_in(tmp_path, capsys):
+    src = tmp_path / "claude"
+    src.mkdir()
+    (src / "deploy notes.md").write_text("how we ship", encoding="utf-8")
+    (src / "Topic.md").write_text("x", encoding="utf-8")
+    (src / "policy.md").write_text("new policy", encoding="utf-8")
+    (src / "MEMORY.md").write_text(
+        "- [Deploy](deploy%20notes.md) - how we ship\n- [Topic](./topic.md) - x\n- [Policy](policy.md) must be followed\n",
+        encoding="utf-8",
+    )
+    lane = store.mem_root() + "/global"
+    os.makedirs(lane, exist_ok=True)
+    with open(lane + "/policy.md", "w", encoding="utf-8") as f:
+        f.write("old policy")  # kept as it is: the import does not bring the new one in
+    cli.main(["import", str(src), "--facts", "--lane", "global"])
+    assert "differs" in capsys.readouterr().out
+    assert [c for _, _, _, c in pinned()] == ["[Policy](policy.md) must be followed"]

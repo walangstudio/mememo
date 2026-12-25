@@ -25,10 +25,19 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def tick():
+    """Real events are seconds apart; Windows' time.time() is coarse, and a tie would put a reply on the next prompt."""
+    t = capture.time.time()
+    while capture.time.time() == t:
+        pass
+
+
 def turn(user, reply="ok", sid="s1"):
     capture.record_prompt({"session_id": sid, "cwd": os.getcwd(), "prompt": user})
+    tick()
     if reply is not None:
         capture.on_stop({"session_id": sid, "last_assistant_message": reply})
+        tick()
 
 
 class Fake:
@@ -2691,6 +2700,6 @@ def test_events_made_in_one_clock_tick_are_all_kept(monkeypatch):
         for i in range(5):
             capture._spool(prompt_event(T0 + i, f"zebra tick {i}", session=f"t{i}"))
     names = sorted(os.listdir(capture._path("spool")))
-    assert len(names) == 5 and all(n.endswith(".json") for n in names)
+    assert len(names) == 5 and all(n.endswith(".json") for n in names) and names[0].endswith(f"{os.getpid()}.json")
     rows = capture._db().execute("select user from turns order by id").fetchall()
     assert [r[0] for r in rows] == [f"zebra tick {i}" for i in range(5)]

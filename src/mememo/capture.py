@@ -290,26 +290,29 @@ def _db(timeout=5, limit=None):
     return con
 
 
+_USED = set()  # spool names this process has used: a hook process lives for one event or a few
+
+
 def _spool(event, made=None):
     """Hooks never wait on capture.db: each event is one file, renamed into place whole, applied by the next _db().
     Named by made, when its hook saw capture on, so a capture off and on while it was writing still drops it."""
     d = _path("spool")
     os.makedirs(d, mode=0o700, exist_ok=True)
-    n, pid = made or time.time_ns(), os.getpid()
-    tmp = os.path.join(d, f"{n:020d}-{pid}.tmp")
-    with open(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+    n = made or time.time_ns()
+    # Windows clocks tick in coarse steps: one process can make two events in one tick (the pid keeps processes apart).
+    # A name is used once, ever: the drain skips a name it applied before (src), so a reused one would be lost. The
+    # later event keeps its time and gets "~k", which sorts after the first.
+    name, k = f"{n:020d}-{os.getpid()}", 0
+    while name in _USED:
+        k += 1
+        name = f"{n:020d}-{os.getpid()}~{k:04d}"
+    _USED.add(name)
+    base = os.path.join(d, name)
+    with open(os.open(base + ".tmp", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
         json.dump(event, f)  # the owner only, like capture.db
         f.flush()
         os.fsync(f.fileno())  # never an empty event after a power cut: a lost prompt would hand its reply to the last
-    # Windows clocks tick in coarse steps: two events of one process can share a name. A link fails where a rename
-    # would write over the first event; the next nanosecond keeps the order.
-    while True:
-        try:
-            os.link(tmp, os.path.join(d, f"{n:020d}-{pid}.json"))
-            break
-        except FileExistsError:
-            n += 1
-    os.remove(tmp)
+    os.replace(base + ".tmp", base + ".json")
 
 
 def _drain(con, limit=None):

@@ -11,7 +11,7 @@ Pinned notes: rules and current facts that load at every session start, whatever
 - `import <folder> --facts` turns MEMORY.md list items into dated notes, pinned while the budget lasts: wrapped lines joined, code, comments and index links skipped, items under a rules heading saved as rules, a leading date kept (never later than the file). Idempotent.
 - `status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
 - A prompt over 12 words searches on its rarest words that some note has, so a pasted log cannot push the telling name out.
-- Capture no longer loses a turn when one process spools two events in the same clock tick (Windows clocks are coarse): the second was written over the first.
+- Capture no longer loses a turn when one process spools two events in the same clock tick (Windows clocks are coarse): the second was written over the first, or, once the first was applied, skipped as already applied.
 - Field bench (`bench/field.py`, no model): 70 facts plus 5 rules worded unlike their questions, short and long-paste questions: native organized 145/145, mememo 2.5 141/145, mememo with pins 145/145. At 300 facts native's 200-line cap drops facts: 408/605, mememo with pins 605/605. History notes never marked as replaced still arrive beside the current one (dated); `status` lists them to supersede.
 
 ## 2.5.0 - 2026-12-18
