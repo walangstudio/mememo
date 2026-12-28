@@ -588,7 +588,24 @@ def pins_used(con, lane, replaced=()):
 
 def pin_room(con, lane, claim, replaced=(), type_="project", more=True, cid=_NEW_ID):
     """Does one more pinned line fit, counting the pins it replaces as gone?"""
-    return pins_used(con, lane, replaced) + pin_cost(claim, type_, more, cid) <= PIN_CHARS
+    return pins_used(con, lane, replaced) + pin_cost(claim, type_, more, cid) <= pin_limit()
+
+
+_LANE_ROOM = 120  # a lane name's length in the protocol head, at most
+
+
+def _head(lane, cmd):
+    return f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cmd)}\nMemory index (rules first, then this lane, then recent):"
+
+
+def _room(cmd):
+    return SESSION_CHARS - 230 - len(cmd) - 100  # the capture notice; the index cut line and closing tag
+
+
+def pin_limit():
+    """PIN_CHARS, less what a long install command takes: the protocol and capture notice repeat it."""
+    cmd = cli_command()
+    return max(0, min(PIN_CHARS, _room(cmd) - len(_head("x" * _LANE_ROOM, cmd))))
 
 
 def pin_cost(claim, type_="project", more=False, cid=_NEW_ID):
@@ -603,7 +620,7 @@ def pinned_block(con, lane, today=None, limit=PIN_CHARS):
     """Every live pinned note of lane and global, rules first, then facts newest first: what must load every session.
     A card with more than its claim names its id, so the detail is one `show` away."""
     rows = index.pins(con, lane)
-    if not rows:
+    if not rows or limit <= _PIN_HEADS:
         return "", set()
     today = datetime.date.fromisoformat(today) if today else datetime.date.today()
     more = _detailed(con, [r[0] for r in rows])
@@ -632,12 +649,11 @@ def pinned_block(con, lane, today=None, limit=PIN_CHARS):
 def digest(con, lane, budget=8000, shown=None):
     """shown: a set that gets the ids of the pinned notes it shows."""
     cmd = cli_command()
-    head = f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cmd)}\nMemory index (rules first, then this lane, then recent):"
-    room = SESSION_CHARS - 230 - len(cmd) - 100  # the capture notice; the cut line and closing tag
-    pinned, pin_ids = pinned_block(con, lane, limit=min(PIN_CHARS, room - len(head)))  # a long command costs pins
+    head = _head(lane, cmd)
+    pinned, pin_ids = pinned_block(con, lane, limit=pin_limit())
     if shown is not None:
         shown |= pin_ids
-    budget = min(budget, room - len(pinned))
+    budget = min(budget, _room(cmd) - len(pinned))
     # A file's description is its first claim; show its newest live card unless its prose is newer, and nothing once every note in it is replaced.
     rows = con.execute(
         "select f.path, f.lane, f.type, coalesce((select claim from chunks where path=f.path and current=1 and superseded=0"

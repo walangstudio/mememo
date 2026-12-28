@@ -231,7 +231,7 @@ def test_recall_never_hides_a_note_for_looking_like_a_pinned_one():
 
 
 def test_a_pin_cut_at_session_start_is_still_recalled(monkeypatch):
-    monkeypatch.setattr(search, "PIN_CHARS", 120)
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 100)  # room for one
     os.makedirs(store.mem_root() + "/global", exist_ok=True)
     with open(store.mem_root() + "/global/p.md", "w", encoding="utf-8") as f:
         f.write(
@@ -240,7 +240,8 @@ def test_a_pin_cut_at_session_start_is_still_recalled(monkeypatch):
             "\n## Heron listens on port 7000 in staging.\nid: m-p2 | date: 2026-12-19 | pin: yes\nx\n"
         )
     index.sweep()
-    assert "Heron" not in start().split("</mememo-pinned>")[0]
+    first = start().split("</mememo-pinned>")[0]
+    assert "Zebra" in first and "Heron" not in first
     text, _ = hook._prompt({"cwd": "C:/", "session_id": "s", "prompt": "which port does heron listen on in staging"})
     assert "7000" in text
 
@@ -261,6 +262,18 @@ def test_session_start_stays_under_the_agents_10000_char_limit(monkeypatch, cmd_
     out = start()
     assert len(out) <= search.SESSION_CHARS
     assert len(out) + 210 + len(search.cli_command()) <= 10000  # with a capture notice
+
+
+def test_with_a_long_install_path_pin_refuses_what_session_start_would_cut(monkeypatch, capsys):
+    monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * 398 + '"')
+    assert search.pin_limit() < search.PIN_CHARS
+    for i in range(60):
+        add("--topic", f"fact{i}", "--claim", f"Service {i} listens on port {7000 + i}{' and more' * 9}.", "--pin")
+    assert "not pinned" in capsys.readouterr().out
+    out = start()
+    assert "<mememo-pinned>" in out and "pinned notes not shown" not in out
+    monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * 1600 + '"')
+    assert search.pin_limit() == 0 and "<mememo-pinned>" not in start()  # no room: no block, not a bare header
 
 
 def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
