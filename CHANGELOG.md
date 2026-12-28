@@ -7,9 +7,9 @@ From a second field-test run: 2.6.0 scored 17 of 22 against 20 for an organized 
 - Pinned block is compact: rules are bare lines, facts carry their date and id (to supersede them). Pins share 6500 chars; at 130-char claims that holds 32 facts where 2.6.0 held 29.
 - A pinned note with more than its claim ends with `details: show <id>`: the detail is one command away (field test: 2 of 3 misses were in a pinned note's body).
 - The pinned block says pins hold even when a request assumes otherwise, and to say so before acting.
-- Search matches common short forms and their long forms both ways (prod/production, db/database, env, repo, config, ...), the added form as a whole word: a query's `application` does not match `apply`.
+- Search matches common short forms and their long forms both ways (prod/production, db/database, env, repo, config, ...), a short form only as a whole word, singular or plural: `app` does not match `apply`, nor `prod` `product`.
 - `status` conflicts pair notes that differ only in values (numbers, versions, dates); names with digits (ticket keys, `svc1`) no longer count as values; versions with a prefix or suffix (`r4.2`, `py3.12`, `4.2-beta`, `2.6.1-rc.2`, `1.2.3rc1`), negatives and units (`100mbps`) do.
-- Session start reserves room for the capture notice by the real length of the install command, so a long path cannot push it past 10000 chars.
+- Session start budgets by the real length of the install command (the protocol and capture notice repeat it): a long path shows fewer pins instead of passing 10000 chars.
 
 ## 2.6.0 - 2026-12-25
 

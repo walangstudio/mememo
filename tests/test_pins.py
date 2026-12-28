@@ -167,6 +167,7 @@ def test_a_short_form_and_its_long_form_find_each_other():
     assert "database" in search.search(con, "db release", k=3, state=False, semantic=False)[0]["claim"]
     assert search._matched(["application", "production"], "We apply the product roadmap") == 0  # whole words only
     assert search._matched(["app", "prod", "perf"], "We apply the product roadmap and perform") == 0
+    assert search._matched(["repos", "dbs", "message"], "The repo and the database feed the messaging queue") == 3
     add("--topic", "plans", "--claim", "The product roadmap review is on Monday.")
     found = [h["claim"] for h in search.search(con, "prod", k=3, state=False, semantic=False)]
     assert found == ["The prod box needs the VPN up."]  # not the roadmap: "production" stems to "product"
@@ -244,18 +245,22 @@ def test_a_pin_cut_at_session_start_is_still_recalled(monkeypatch):
     assert "7000" in text
 
 
-def test_session_start_stays_under_the_agents_10000_char_limit():
-    for i in range(80):
-        add(
-            "--topic",
-            "facts",
-            "--claim",
-            f"Service number {i} in the cluster listens on the port {7000 + i} today.",
-            "--pin",
-        )
+@pytest.mark.parametrize("cmd_len", [0, 400])
+def test_session_start_stays_under_the_agents_10000_char_limit(monkeypatch, cmd_len):
+    if cmd_len:  # a deep install path: the protocol repeats the command, and the capture notice adds it once more
+        monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * (cmd_len - 2) + '"')
+    os.makedirs(store.mem_root() + "/global", exist_ok=True)
+    with open(store.mem_root() + "/global/facts.md", "w", encoding="utf-8") as f:  # by hand: past the add budget
+        f.write("---\ndescription: facts\nmetadata:\n  type: project\n---\n")
+        for i in range(80):
+            f.write(
+                f"\n## Service {i} listens on port {7000 + i}{' and more' * 9}.\nid: m-{i:021x} | date: 2026-12-01 | pin: yes\n"
+            )
     for i in range(300):
         add("--topic", f"filler{i}", "--claim", f"Filler note {i} about standups, boards and backlog {i}.")
-    assert len(start()) <= search.SESSION_CHARS
+    out = start()
+    assert len(out) <= search.SESSION_CHARS
+    assert len(out) + 210 + len(search.cli_command()) <= 10000  # with a capture notice
 
 
 def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
