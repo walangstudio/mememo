@@ -18,7 +18,7 @@ Unlimited, fast, local memory for coding agents. Replaces Claude Code's `MEMORY.
 
 | Event | What mememo does |
 |---|---|
-| SessionStart | Sweeps changed files into the index, injects every pinned note (`<mememo-pinned>`, up to 6000 chars, rules first, then current facts newest first), then the save protocol plus a budgeted index (rules first, then this project, then recent), all under 9500 chars: Claude Code shows a hook's context over 10000 chars only as a 2 KB preview |
+| SessionStart | Sweeps changed files into the index, injects every pinned note (`<mememo-pinned>`, up to 6500 chars: rules as bare lines, then current facts with their dates and ids, newest first; a note with more than its claim says `details: show <id>`), then the save protocol plus a budgeted index (rules first, then this project, then recent), all under 9500 chars: Claude Code shows a hook's context over 10000 chars only as a 2 KB preview |
 | UserPromptSubmit | BM25 search over ~700-char chunks, injects up to 6 relevant notes plus at most 2 a sharper search adds (top 3 with verbatim body), skips notes already shown this session (except for state questions). When no note clears the relevance gate it injects one line: memory has nothing, so a remembered fact is UNKNOWN unless the code or the user says otherwise. When a question names something mid-sentence ("Heron Analytics") and every match only names it and is, by vector search, far from it in meaning, it gets only the matching rules, or that line when no rule matches. Without vectors nothing is held back. Adds a live `git ls-remote` summary when the prompt asks where a known repo stands |
 | Stop (async) | Sweeps files the agent edited. With capture on, starts a background run when enough turns wait |
 
@@ -46,8 +46,8 @@ mememo import ~/.claude/projects/<project>/memory --facts   # MEMORY.md's list i
 ```
 
 - A note that replaces a pinned one (`--supersedes`, `supersede`, same keys, or capture) takes its pin when the budget has room, and says so when it has not.
-- Pins of this lane and global share 6000 chars (~1.5k tokens, about 45 one-line facts). Over that, `add --pin` saves the note unpinned and says so; pins added past it by hand are cut at session start with a line saying how many, and are recalled per prompt like any note.
-- A pinned fact older than 14 days is marked `(check: N days old)`; rules are not.
+- Pins of this lane and global share 6500 chars (~1.6k tokens: about 31 facts of 130 chars, more if shorter; less with a very long install or home path, which session start repeats). Short claims fit more. Over that, `add --pin` saves the note unpinned and says so; pins added past it by hand are cut at session start with a line saying how many, and are recalled per prompt like any note.
+- A pinned fact older than 14 days is marked `check: N days old` beside its date; rules are not.
 - Per-prompt recall leaves out the pinned notes session start showed, before it ranks, so they take no place; a pinned card with a body still brings the body. `mememo status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
 - `--facts` reads list items and plain lines (indented or lower-case continuation lines joined), skips code, comments and index lines that point at one of the folder's topic files (a topic that differs from the lane's copy is named to merge by hand, its index line with it); items under a heading naming rules, never, always, must or guardrails become rules and get pins first. A date a line starts with is its date (never later than the file); otherwise the file's.
 - A long prompt searches on its 12 rarest words that some note has, not its 12 longest, so pasted text cannot push the telling word out.

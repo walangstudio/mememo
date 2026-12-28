@@ -1,6 +1,7 @@
 """Query building, BM25 ranking, and the injected blocks. Stdlib only (hook path)."""
 
 import datetime
+import functools
 import os
 import re
 import sqlite3
@@ -23,7 +24,7 @@ _NONWORD = re.compile(r"[^a-z0-9]+")
 MAX_TERMS = 12
 BUDGET_CHARS = 3200  # ~800 tokens
 SESSION_CHARS = 9500  # Claude Code (2.1.358) replaces hook context over 10000 chars with a 2 KB preview: stay under
-PIN_CHARS = 6000  # pinned notes at session start, ~1.5k tokens: about 45 one-line facts with dates; first in line
+PIN_CHARS = 6500  # pinned notes at session start, ~1.6k tokens: about 50 one-line facts with dates; first in line
 STALE_DAYS = 14  # a pinned fact this old is marked for checking; rules do not age
 HEADER = (
     "Auto-recalled from mememo memory. Each note was true on its date, not necessarily today. If notes disagree, the "
@@ -86,15 +87,56 @@ def terms(prompt, skip=frozenset(), con=None, counts=None):
     return out
 
 
+# Short forms people type and the words notes are written in: each matches the other.
+_SHORT = {
+    "prod": "production",
+    "db": "database",
+    "dbs": "databases",
+    "env": "environment",
+    "envs": "environments",
+    "repo": "repository",
+    "repos": "repositories",
+    "config": "configuration",
+    "msg": "message",
+    "auth": "authentication",
+    "dev": "development",
+    "perf": "performance",
+    "docs": "documentation",
+    "info": "information",
+    "admin": "administrator",
+    "app": "application",
+    "deps": "dependencies",
+    "creds": "credentials",
+    "pwd": "password",
+    "k8s": "kubernetes",
+}
+_ALIAS = {**_SHORT, **{v: k for k, v in _SHORT.items()}}
+
+
+def _forms(t):
+    return (t, _ALIAS[t]) if t in _ALIAS else (t,)
+
+
 def _stem(t):
     t = t[:-3] if len(t) > 6 and t.endswith("ing") else t  # the index matches "sampling" to "samples"
     return t[: max(4, len(t) - 2)]
 
 
 def _matched(ts, text):
-    """Number of query terms present in text, matching on a stem-like prefix."""
-    text = " " + _NONWORD.sub(" ", text.lower())
-    return sum(1 for t in ts if " " + _stem(t) in text)
+    """Number of query terms present in text, matching on a stem-like prefix, and with its alias; a short form only as
+    a whole word, singular or plural, since its prefix is a common word ("app" in "apply", "prod" in "product")."""
+    text = " " + _NONWORD.sub(" ", text.lower()) + " "
+    return sum(1 for t in ts if _has(t, text))
+
+
+def _has(t, text):
+    return any(_whole_short(f).search(text) if f in _SHORT else " " + _stem(f) in text for f in _forms(t))
+
+
+@functools.lru_cache(maxsize=64)
+def _whole_short(a):
+    a = a[:-1] if a.endswith("s") and a[:-1] in _SHORT else a
+    return re.compile(rf" {re.escape(a)}(?:e?s)? ")
 
 
 def _relevant(matched, total, score):
@@ -345,7 +387,7 @@ def search(
             rows = con.execute(
                 f"select {_COLS}, -bm25({fts}, {weights}) from {fts} join chunks c on c.id={fts}.rowid"
                 f" where {fts} match ? {where} order by {order}",
-                (" OR ".join(f'"{t}"' for t in ts),),
+                (" OR ".join(f'"{f}"' for t in ts for f in _forms(t)),),
             ).fetchall()
         elif state and lane:  # "where did we stop?" names no subject: it means this project
             rows = con.execute(
@@ -492,13 +534,43 @@ def cli_command(home=None):
     return f'"{base_python()}" -I -S "{hook}"' + (f' --home "{home}"' if home else binding.argument())
 
 
-_VALUE = re.compile(r"\S*\d\S*")
+_VALUE = re.compile(
+    r"(?<![\w-])-?(?:[a-z]{0,3}\d+(?:\.\d+)+(?:[-.]?[a-z]+(?:\.?\d+)?)?|v?\d+(?:[.,:/]\d+)*(?:-\d+(?:[.,:/]\d+)*)*[a-z%]{0,4})"
+    r"(?![\w-])"
+)
 
 
 def shape(claim):
-    """A claim with its values (anything holding a digit) blanked: "svc1 port is 5433" and "... is 6543" match.
-    For `status` only: ids hold digits too ("ticket ABC-123" and "ABC-456"), so it never hides a note."""
+    """A claim with its values (numbers, versions, dates) blanked: "svc1 port is 5433" and "... is 6543" match.
+    Names keep their digits ("svc1", "ABC-123"): two tickets are two things, not two versions of one."""
     return " ".join(_VALUE.sub("#", claim.lower()).split())
+
+
+def _pin_line(type_, date, claim, age="", cid="", more=False):
+    """A rule is its claim; a fact carries its date (and age), since the newest date wins, and its id, since facts get
+    superseded. more: the card has detail beyond its claim, so the line points at it."""
+    notes = [] if type_ in _RULES else [date or "undated", age, "" if more else cid]
+    notes.append(f"details: show {cid}" if more else "")
+    notes = ", ".join(filter(None, notes))
+    return f"- {claim} ({notes})" if notes else f"- {claim}"
+
+
+_PIN_NOTE = (
+    "These hold even when a request assumes otherwise: if one conflicts with what is asked, say so before acting."
+)
+_PIN_HEADS = 192 + len(_PIN_NOTE)  # the block's tags, the note, two section titles and the line saying what was cut
+_NEW_ID = "m-" + "0" * 21  # store.new_id's length, for a card not written yet
+
+
+def _detailed(con, ids):
+    """The ids among these whose card says more than its claim."""
+    if not ids:
+        return set()
+    rows = con.execute(
+        f"select card_id, claim, body from chunks where current=1 and card_id in ({','.join('?' * len(ids))})",
+        list(ids),
+    )
+    return {c for c, t, b in rows if not index._bare(t, b or "")}
 
 
 def pins_used(con, lane, replaced=()):
@@ -506,57 +578,83 @@ def pins_used(con, lane, replaced=()):
     lanes = [lane]
     if lane == store.GLOBAL:
         lanes += [r[0] for r in con.execute("select distinct lane from chunks where pinned=1 and current=1")]
-    return max(
-        sum(len(f"- [{t} {d or 'undated'}] {c} ({i})") + 24 for i, t, d, c in index.pins(con, x) if i not in replaced)
-        for x in lanes
-    )
+    used = 0
+    for x in lanes:
+        rows = [r for r in index.pins(con, x) if r[0] not in replaced]
+        more = _detailed(con, [r[0] for r in rows])
+        used = max(used, sum(pin_cost(c, t, i in more, i) for i, t, d, c in rows))
+    return _PIN_HEADS + used
 
 
-def pin_room(con, lane, claim, replaced=()):
+def pin_room(con, lane, claim, replaced=(), type_="project", more=True, cid=_NEW_ID):
     """Does one more pinned line fit, counting the pins it replaces as gone?"""
-    return pins_used(con, lane, replaced) + pin_cost(claim) <= PIN_CHARS
+    return pins_used(con, lane, replaced) + pin_cost(claim, type_, more, cid) <= pin_limit()
 
 
-def pin_cost(claim):
-    """What one more pinned line can take: "- [project 2026-12-25] ", " (check: 999 days old)", " (m-...)", newline."""
-    return len(claim) + 76
+_LANE_ROOM = 120  # a lane name's length in the protocol head, at most
 
 
-def pinned_block(con, lane, today=None):
-    """Every live pinned note of lane and global, whole claim and date, rules first: what must load every session."""
+def _head(lane, cmd):
+    return f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cmd)}\nMemory index (rules first, then this lane, then recent):"
+
+
+def _room(cmd):
+    return SESSION_CHARS - 230 - len(cmd) - 100  # the capture notice; the index cut line and closing tag
+
+
+def pin_limit():
+    """PIN_CHARS, less what a long install command takes: the protocol and capture notice repeat it. Counted with
+    --home, as a hook bound to a home writes it, so a CLI or worker run never admits a pin session start cuts."""
+    cmd = cli_command(store.home())
+    return max(0, min(PIN_CHARS, _room(cmd) - len(_head("x" * _LANE_ROOM, cmd))))
+
+
+def pin_cost(claim, type_="project", more=False, cid=_NEW_ID):
+    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 99999 days old, <id>)", details, newline."""
+    show = len("details: show ") if more else 0
+    if type_ in _RULES:
+        return len(claim) + 3 + (show + len(cid) + 3 if more else 0)
+    return len(claim) + 39 + 2 + len(cid) + show  # 39: an age up to 99999 days
+
+
+def pinned_block(con, lane, today=None, limit=PIN_CHARS):
+    """Every live pinned note of lane and global, rules first, then facts newest first: what must load every session.
+    A card with more than its claim names its id, so the detail is one `show` away."""
     rows = index.pins(con, lane)
-    if not rows:
+    if not rows or limit <= _PIN_HEADS:
         return "", set()
     today = datetime.date.fromisoformat(today) if today else datetime.date.today()
-    lines, used, ids = [], 0, set()
+    more = _detailed(con, [r[0] for r in rows])
+    rules, facts, used, ids = [], [], 0, set()
     for n, (cid, type_, date, claim) in enumerate(rows):
         age = ""
         if type_ not in _RULES and date:
             try:
                 days = (today - datetime.date.fromisoformat(date[:10])).days
-                age = f" (check: {days} days old)" if days > STALE_DAYS else ""
+                age = f"check: {days} days old" if days > STALE_DAYS else ""
             except ValueError:
                 pass
-        line = f"- [{type_} {date or 'undated'}] {claim}{age} ({cid})"
-        if used + len(line) + 1 > PIN_CHARS:
-            lines.append(
-                f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them with notes --pinned)"
-            )
+        line = _pin_line(type_, date, claim, age, cid, cid in more)
+        if used + len(line) + 1 > limit - _PIN_HEADS:
+            facts.append(f"(+{len(rows) - n} pinned notes not shown: over {limit} chars; list them: notes --pinned)")
             break
-        lines.append(line)
+        (rules if type_ in _RULES else facts).append(line)
         ids.add(cid)
         used += len(line) + 1
-    head = "<mememo-pinned>\nPinned notes: rules that always apply and the current state. Newest date wins."
-    return "\n".join([head, *lines, "</mememo-pinned>"]), ids
+    out = ["<mememo-pinned>", _PIN_NOTE]
+    out += ["Rules that always apply:", *rules] if rules else []
+    out += ["Current state, newest first (the newest date wins):", *facts] if facts else []
+    return "\n".join([*out, "</mememo-pinned>"]), ids
 
 
 def digest(con, lane, budget=8000, shown=None):
     """shown: a set that gets the ids of the pinned notes it shows."""
-    pinned, pin_ids = pinned_block(con, lane)
+    cmd = cli_command()
+    head = _head(lane, cmd)
+    pinned, pin_ids = pinned_block(con, lane, limit=min(pin_limit(), _room(cmd) - len(head)))  # a lane past _LANE_ROOM
     if shown is not None:
         shown |= pin_ids
-    budget = min(budget, SESSION_CHARS - len(pinned) - 400)  # 400: room for the capture notice
-    head = f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cli_command())}\nMemory index (rules first, then this lane, then recent):"
+    budget = min(budget, _room(cmd) - len(pinned))
     # A file's description is its first claim; show its newest live card unless its prose is newer, and nothing once every note in it is replaced.
     rows = con.execute(
         "select f.path, f.lane, f.type, coalesce((select claim from chunks where path=f.path and current=1 and superseded=0"

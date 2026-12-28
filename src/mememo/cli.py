@@ -62,7 +62,11 @@ def cmd_add(a):
         gone = refs + [x[0] for x in auto]
         try:
             pin = a.pin or (con is not None and index.pinned_among(con, gone))
-            if pin and con is not None and not search.pin_room(con, _lane(a.lane), a.claim, gone):
+            if (
+                pin
+                and con is not None
+                and not search.pin_room(con, _lane(a.lane), a.claim, gone, a.type, not index._bare(a.claim, body))
+            ):
                 pin, pinning["full"] = False, True  # the note matters more than its pin
         except sqlite3.Error:
             pin = a.pin
@@ -100,7 +104,7 @@ def cmd_add(a):
     print(f"saved {cid} -> {path}" + (" (pinned)" if pinning["pin"] else ""))
     if pinning["full"]:
         print(
-            f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one (pin --undo <id>), then pin {cid}"
+            f"  not pinned: pinned notes would pass {search.pin_limit()} chars; unpin one (pin --undo <id>), then pin {cid}"
         )
     for ref, date, claim, _ in auto:
         print(f"  supersedes {ref} {date or 'undated'} (same subject and attribute keys): {claim[:160]}")
@@ -147,7 +151,7 @@ def _replaces(con, start, target):
 def cmd_supersede(a):
     con = index.connect()
     index.sweep(con)
-    row = con.execute("select path, lane, claim from chunks where card_id=? and current=1", (a.new,)).fetchone()
+    row = con.execute("select path, lane, claim, type from chunks where card_id=? and current=1", (a.new,)).fetchone()
     if not row:
         sys.exit(f"mememo: no card {a.new}")
     old = store.refs(",".join(a.old))
@@ -164,21 +168,23 @@ def cmd_supersede(a):
         with store._locked(store.adding()):  # the room check and the pin it decides on stay together
             if pin:
                 index.sweep(con)  # pins another process added since
-            room = pin and search.pin_room(con, row[1], row[2], old)
+            room = pin and search.pin_room(
+                con, row[1], row[2], old, row[3], bool(search._detailed(con, [a.new])), a.new
+            )
             store.link_supersedes(os.path.join(store.mem_root(), *row[0].split("/")), a.new, old, a.undo, room)
     except (ValueError, OSError) as e:
         sys.exit(f"mememo: {e}")
     if room:
         print(f"{a.new} takes the pin of what it replaces")
     elif pin:
-        print(f"  not pinned: pinned notes would pass {search.PIN_CHARS} chars; unpin one, then pin {a.new}")
+        print(f"  not pinned: pinned notes would pass {search.pin_limit()} chars; unpin one, then pin {a.new}")
     index.sweep(con)
     print(f"{a.new} {'no longer' if a.undo else 'now'} supersedes {', '.join(old)}")
     if a.undo and index.pinned_among(con, old) and index.pinned_among(con, [a.new]):  # which one stays is the user's
-        over = search.pins_used(con, row[1]) > search.PIN_CHARS
+        over = search.pins_used(con, row[1]) > search.pin_limit()
         print(
             f"  {a.new} and a note it no longer replaces are both pinned"
-            + (f", past the {search.PIN_CHARS}-char budget: session start cuts the last" if over else "")
+            + (f", past the {search.pin_limit()}-char budget: session start cuts the last" if over else "")
             + "; if one is outdated: pin --undo <its id>"
         )
     for ref in [r for r in old if not a.undo and not r.startswith("m-")]:
@@ -195,12 +201,16 @@ def cmd_pin(a):
         con = index.connect()
         index.sweep(con)
         row = con.execute(
-            "select path, lane, claim from chunks where card_id=? and current=1 and superseded=0", (a.id,)
+            "select path, lane, claim, type from chunks where card_id=? and current=1 and superseded=0", (a.id,)
         ).fetchone()
         if not row:
             sys.exit(f"mememo: no live card {a.id}")
-        if not a.undo and not index.pinned_among(con, [a.id]) and not search.pin_room(con, row[1], row[2]):
-            sys.exit(f"mememo: pinned notes would pass {search.PIN_CHARS} chars; unpin one first (pin --undo <id>)")
+        if (
+            not a.undo
+            and not index.pinned_among(con, [a.id])
+            and not search.pin_room(con, row[1], row[2], (), row[3], bool(search._detailed(con, [a.id])), a.id)
+        ):
+            sys.exit(f"mememo: pinned notes would pass {search.pin_limit()} chars; unpin one first (pin --undo <id>)")
         try:
             store.set_pin(os.path.join(store.mem_root(), *row[0].split("/")), a.id, not a.undo)
         except (ValueError, OSError) as e:
@@ -494,8 +504,8 @@ def _import_facts(src, lane):
             new.append((type_, date, claim))
         pins = set()
         for i in sorted(range(len(new)), key=lambda i: new[i][0] != "feedback"):  # rules get the budget first
-            if used + search.pin_cost(new[i][2]) <= search.PIN_CHARS:
-                used += search.pin_cost(new[i][2])
+            if used + search.pin_cost(new[i][2], new[i][0]) <= search.pin_limit():
+                used += search.pin_cost(new[i][2], new[i][0])
                 pins.add(i)
         ids = set()
         for i, (type_, date, claim) in enumerate(new):
@@ -505,7 +515,11 @@ def _import_facts(src, lane):
             added, pinned = added + 1, pinned + pin
     print(
         f"MEMORY.md: {added} fact line(s) saved as notes, {pinned} pinned"
-        + (f"; {added - pinned} over the {search.PIN_CHARS}-char pin budget stay searchable" if added > pinned else "")
+        + (
+            f"; {added - pinned} over the {search.pin_limit()}-char pin budget stay searchable"
+            if added > pinned
+            else ""
+        )
         + (f"; {secret} secret-looking line(s) skipped" if secret else "")
     )
     con = index.connect()

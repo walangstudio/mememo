@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 
@@ -81,11 +82,11 @@ def test_pin_and_unpin_an_existing_card(capsys):
 
 
 def test_over_the_budget_a_note_is_saved_unpinned_and_the_digest_says_what_it_cut(monkeypatch, capsys):
-    monkeypatch.setattr(search, "PIN_CHARS", 300)
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 120)
     for i in range(6):
         add("--topic", "facts", "--claim", f"Fact number {i} is a current fact about service {i}.", "--pin")
     out = capsys.readouterr().out
-    assert "not pinned: pinned notes would pass 300 chars" in out
+    assert f"not pinned: pinned notes would pass {search.PIN_CHARS} chars" in out
     n = len(pinned())
     assert 0 < n < 6
     with open(store.mem_root() + "/global/facts.md", "a", encoding="utf-8") as f:  # pinned by hand past the budget
@@ -109,8 +110,68 @@ def test_an_old_pinned_fact_is_marked_for_checking_but_a_rule_is_not():
     index.sweep(con)
     block, _ = search.pinned_block(con, store.GLOBAL, today="2026-12-24")
     con.close()
-    assert "Release 0.8 is current. (check: 53 days old)" in block
-    assert "Never skip the checklist. (m-old2)" in block
+    assert "- Release 0.8 is current. (2026-11-01, check: 53 days old, details: show m-old1)\n" in block
+    assert "- Never skip the checklist. (details: show m-old2)\n" in block  # a body: its id, one show away
+    assert "if one conflicts with what is asked, say so" in block
+
+
+def test_a_pinned_line_never_takes_more_than_its_budgeted_cost_whatever_its_id():
+    os.makedirs(store.mem_root() + "/global", exist_ok=True)
+    long_id = "m-" + "a" * 40
+    with open(store.mem_root() + "/global/ids.md", "w", encoding="utf-8") as f:
+        f.write(
+            "---\ndescription: ids\nmetadata:\n  type: project\n---\n"
+            f"\n## Release 0.8 is current.\nid: {long_id} | date: 2020-01-01 | pin: yes\nx\n"
+            f"\n## Never skip the checklist.\nid: {long_id}b | date: 2020-01-01 | type: feedback | pin: yes\nx\n"
+            f"\n## The box runs Fedora 41.\nid: {long_id}c | date: 2020-01-01 | pin: yes\n"
+        )
+    con = index.connect()
+    index.sweep(con)
+    block, _ = search.pinned_block(con, store.GLOBAL)
+    rows = index.pins(con, store.GLOBAL)
+    more = search._detailed(con, [r[0] for r in rows])
+    con.close()
+    for cid, type_, _, claim in rows:
+        line = next(x for x in block.splitlines() if x.startswith("- " + claim))
+        assert cid in line or type_ == "feedback" and cid not in more
+        assert len(line) + 1 <= search.pin_cost(claim, type_, cid in more, cid), line
+
+
+def test_a_bare_pinned_rule_shows_no_id_but_every_fact_shows_its_id_to_supersede_it():
+    add("--type", "feedback", "--topic", "rules", "--claim", "Never deploy on Fridays.", "--pin")
+    add("--topic", "box", "--claim", "The build box runs Fedora 41.", "--pin")
+    add(
+        "--topic",
+        "state",
+        "--claim",
+        "Prod is on release 4.2.",
+        "--body",
+        "Deployed by the night shift from tag r4.2.",
+        "--pin",
+    )
+    con = index.connect()
+    index.sweep(con)
+    block, _ = search.pinned_block(con, store.GLOBAL)
+    con.close()
+    assert "- Never deploy on Fridays.\n" in block
+    assert re.search(r"\n- The build box runs Fedora 41\. \(\d{4}-\d\d-\d\d, m-\w+\)\n", block)
+    assert re.search(r"\n- Prod is on release 4\.2\. \(\d{4}-\d\d-\d\d, details: show m-\w+\)\n", block)
+
+
+def test_a_short_form_and_its_long_form_find_each_other():
+    add("--topic", "access", "--claim", "The prod box needs the VPN up.")
+    add("--topic", "rules", "--claim", "Never touch the database during a release window.")
+    add("--topic", "noise", "--claim", "The office printer is on the third floor.")
+    con = index.connect()
+    assert "prod box" in search.search(con, "production vpn", k=3, state=False, semantic=False)[0]["claim"]
+    assert "database" in search.search(con, "db release", k=3, state=False, semantic=False)[0]["claim"]
+    assert search._matched(["application", "production"], "We apply the product roadmap") == 0  # whole words only
+    assert search._matched(["app", "prod", "perf"], "We apply the product roadmap and perform") == 0
+    assert search._matched(["repos", "dbs", "message"], "The repo and the database feed the messaging queue") == 3
+    add("--topic", "plans", "--claim", "The product roadmap review is on Monday.")
+    found = [h["claim"] for h in search.search(con, "prod", k=3, state=False, semantic=False)]
+    assert found == ["The prod box needs the VPN up."]  # not the roadmap: "production" stems to "product"
+    assert search._matched(["application", "repository"], "the apps live in two repos") == 2
 
 
 def test_an_index_from_before_pins_gets_its_pins_on_the_next_sweep():
@@ -170,7 +231,7 @@ def test_recall_never_hides_a_note_for_looking_like_a_pinned_one():
 
 
 def test_a_pin_cut_at_session_start_is_still_recalled(monkeypatch):
-    monkeypatch.setattr(search, "PIN_CHARS", 120)
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 100)  # room for one
     os.makedirs(store.mem_root() + "/global", exist_ok=True)
     with open(store.mem_root() + "/global/p.md", "w", encoding="utf-8") as f:
         f.write(
@@ -179,33 +240,71 @@ def test_a_pin_cut_at_session_start_is_still_recalled(monkeypatch):
             "\n## Heron listens on port 7000 in staging.\nid: m-p2 | date: 2026-12-19 | pin: yes\nx\n"
         )
     index.sweep()
-    assert "Heron" not in start().split("</mememo-pinned>")[0]
+    first = start().split("</mememo-pinned>")[0]
+    assert "Zebra" in first and "Heron" not in first
     text, _ = hook._prompt({"cwd": "C:/", "session_id": "s", "prompt": "which port does heron listen on in staging"})
     assert "7000" in text
 
 
-def test_session_start_stays_under_the_agents_10000_char_limit():
-    for i in range(80):
-        add(
-            "--topic",
-            "facts",
-            "--claim",
-            f"Service number {i} in the cluster listens on the port {7000 + i} today.",
-            "--pin",
-        )
+@pytest.mark.parametrize("cmd_len", [0, 400])
+def test_session_start_stays_under_the_agents_10000_char_limit(monkeypatch, cmd_len):
+    if cmd_len:  # a deep install path: the protocol repeats the command, and the capture notice adds it once more
+        monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * (cmd_len - 2) + '"')
+    os.makedirs(store.mem_root() + "/global", exist_ok=True)
+    with open(store.mem_root() + "/global/facts.md", "w", encoding="utf-8") as f:  # by hand: past the add budget
+        f.write("---\ndescription: facts\nmetadata:\n  type: project\n---\n")
+        for i in range(80):
+            f.write(
+                f"\n## Service {i} listens on port {7000 + i}{' and more' * 9}.\nid: m-{i:021x} | date: 2026-12-01 | pin: yes\n"
+            )
     for i in range(300):
         add("--topic", f"filler{i}", "--claim", f"Filler note {i} about standups, boards and backlog {i}.")
-    assert len(start()) <= search.SESSION_CHARS
+    out = start()
+    assert len(out) <= search.SESSION_CHARS
+    assert len(out) + 210 + len(search.cli_command()) <= 10000  # with a capture notice
+
+
+def test_with_a_long_install_path_pin_refuses_what_session_start_would_cut(monkeypatch, capsys):
+    monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * 398 + '"')
+    assert search.pin_limit() < search.PIN_CHARS
+    for i in range(60):
+        add("--topic", f"fact{i}", "--claim", f"Service {i} listens on port {7000 + i}{' and more' * 9}.", "--pin")
+    assert "not pinned" in capsys.readouterr().out
+    out = start()
+    assert "<mememo-pinned>" in out and "pinned notes not shown" not in out
+    monkeypatch.setattr(search, "cli_command", lambda home=None: '"' + "x" * 1600 + '"')
+    assert search.pin_limit() == 0 and "<mememo-pinned>" not in start()  # no room: no block, not a bare header
 
 
 def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
     add("--claim", "Zebra listens on port 5433.", "--no-supersede")
     add("--claim", "Zebra listens on port 6543.", "--no-supersede")
     add("--claim", "Heron listens on port 7000.")
+    add("--claim", "Ticket ABC-123 is blocked on review.", "--no-supersede")
+    add("--claim", "Ticket ABC-456 is blocked on review.", "--no-supersede")
     capsys.readouterr()
     cli.main(["status"])
     out = capsys.readouterr().out
-    assert "possible conflicts: 1 pair(s)" in out and "5433" in out and "6543" in out and "7000" not in out
+    assert (
+        "possible conflicts: 1 pair(s)" in out
+        and "5433" in out
+        and "6543" in out
+        and "7000" not in out
+        and "ABC-" not in out
+    )
+    for a, b in [
+        ("tag r4.2", "tag r4.3"),
+        ("2.6.1-rc.2", "2.6.1"),
+        ("1.2.3rc1", "1.2.4.dev0"),
+        ("py3.12", "py3.13"),
+        ("4.2-beta", "4.3-rc1"),
+        ("1.2.3rc1", "1.2.4"),
+        ("100mbps", "1gbps"),
+    ]:
+        assert search.shape(f"Prod runs {a}.") == search.shape(f"Prod runs {b}."), a
+    assert search.shape("svc1 is up.") != search.shape("svc2 is up.")
+    assert search.shape("Retry limit is -1.") == search.shape("Retry limit is 2.")
+    assert search.shape("Release is 4.2.") == search.shape("Release is 5.")
 
 
 def test_memory_md_import_keeps_list_items_whole_and_skips_code_and_comments(tmp_path):
@@ -272,7 +371,7 @@ def test_memory_md_import_round_two_cases(tmp_path, monkeypatch):
     assert "The deploy bot posts in the release channel and tags the on-call engineer." in claims
     assert not any("kubectl" in c for c in claims)
     assert "DB: Postgres 16 on port 5433" in claims and "2026-12-10 shipped release 2.5" in claims
-    monkeypatch.setattr(search, "PIN_CHARS", 120)  # room for one: the rule, though it comes last
+    monkeypatch.setattr(search, "PIN_CHARS", search._PIN_HEADS + 60)  # room for one: the rule, though it comes last
     cli.main(["import", str(tmp_path), "--facts"])
     assert [c for _, _, _, c in pinned()] == ["Always ask before touching billing"]
 
