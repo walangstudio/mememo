@@ -115,6 +115,28 @@ def test_an_old_pinned_fact_is_marked_for_checking_but_a_rule_is_not():
     assert "if one conflicts with what is asked, say so" in block
 
 
+def test_a_pinned_line_never_takes_more_than_its_budgeted_cost_whatever_its_id():
+    os.makedirs(store.mem_root() + "/global", exist_ok=True)
+    long_id = "m-" + "a" * 40
+    with open(store.mem_root() + "/global/ids.md", "w", encoding="utf-8") as f:
+        f.write(
+            "---\ndescription: ids\nmetadata:\n  type: project\n---\n"
+            f"\n## Release 0.8 is current.\nid: {long_id} | date: 2020-01-01 | pin: yes\nx\n"
+            f"\n## Never skip the checklist.\nid: {long_id}b | date: 2020-01-01 | type: feedback | pin: yes\nx\n"
+            f"\n## The box runs Fedora 41.\nid: {long_id}c | date: 2020-01-01 | pin: yes\n"
+        )
+    con = index.connect()
+    index.sweep(con)
+    block, _ = search.pinned_block(con, store.GLOBAL)
+    rows = index.pins(con, store.GLOBAL)
+    more = search._detailed(con, [r[0] for r in rows])
+    con.close()
+    for cid, type_, _, claim in rows:
+        line = next(x for x in block.splitlines() if x.startswith("- " + claim))
+        assert cid in line or type_ == "feedback" and cid not in more
+        assert len(line) + 1 <= search.pin_cost(claim, type_, cid in more, cid), line
+
+
 def test_a_bare_pinned_rule_shows_no_id_but_every_fact_shows_its_id_to_supersede_it():
     add("--type", "feedback", "--topic", "rules", "--claim", "Never deploy on Fridays.", "--pin")
     add("--topic", "box", "--claim", "The build box runs Fedora 41.", "--pin")
@@ -144,6 +166,10 @@ def test_a_short_form_and_its_long_form_find_each_other():
     assert "prod box" in search.search(con, "production vpn", k=3, state=False, semantic=False)[0]["claim"]
     assert "database" in search.search(con, "db release", k=3, state=False, semantic=False)[0]["claim"]
     assert search._matched(["application", "production"], "We apply the product roadmap") == 0  # whole words only
+    assert search._matched(["app", "prod", "perf"], "We apply the product roadmap and perform") == 0
+    add("--topic", "plans", "--claim", "The product roadmap review is on Monday.")
+    found = [h["claim"] for h in search.search(con, "prod", k=3, state=False, semantic=False)]
+    assert found == ["The prod box needs the VPN up."]  # not the roadmap: "production" stems to "product"
     assert search._matched(["application", "repository"], "the apps live in two repos") == 2
 
 
@@ -250,6 +276,8 @@ def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
     )
     for a, b in [
         ("tag r4.2", "tag r4.3"),
+        ("2.6.1-rc.2", "2.6.1"),
+        ("1.2.3rc1", "1.2.4.dev0"),
         ("py3.12", "py3.13"),
         ("4.2-beta", "4.3-rc1"),
         ("1.2.3rc1", "1.2.4"),
@@ -257,6 +285,8 @@ def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
     ]:
         assert search.shape(f"Prod runs {a}.") == search.shape(f"Prod runs {b}."), a
     assert search.shape("svc1 is up.") != search.shape("svc2 is up.")
+    assert search.shape("Retry limit is -1.") == search.shape("Retry limit is 2.")
+    assert search.shape("Release is 4.2.") == search.shape("Release is 5.")
 
 
 def test_memory_md_import_keeps_list_items_whole_and_skips_code_and_comments(tmp_path):

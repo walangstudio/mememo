@@ -123,10 +123,16 @@ def _stem(t):
 
 
 def _matched(ts, text):
-    """Number of query terms present in text, matching on a stem-like prefix; an alias only as a whole word, since
-    a short one's prefix is a common word ("app" in "apply")."""
+    """Number of query terms present in text, matching on a stem-like prefix; a term with an alias, and its alias, only
+    as whole words, since a short form's prefix is a common word ("app" in "apply", "prod" in "product")."""
     text = " " + _NONWORD.sub(" ", text.lower()) + " "
-    return sum(1 for t in ts if " " + _stem(t) in text or (t in _ALIAS and _whole_alias(_ALIAS[t]).search(text)))
+    return sum(1 for t in ts if _has(t, text))
+
+
+def _has(t, text):
+    if t in _ALIAS:
+        return any(_whole_alias(f).search(text) for f in _forms(t))
+    return " " + _stem(t) in text
 
 
 @functools.lru_cache(maxsize=64)
@@ -530,7 +536,8 @@ def cli_command(home=None):
 
 
 _VALUE = re.compile(
-    r"(?<![\w-])(?:[a-z]{0,3}\d+(?:\.\d+)+(?:-?[a-z]+\d*)?|v?\d[\d.,:/]*(?:-\d[\d.,:/]*)*[a-z%]{0,4})(?![\w-])"
+    r"(?<![\w-])-?(?:[a-z]{0,3}\d+(?:\.\d+)+(?:[-.]?[a-z]+(?:\.?\d+)?)?|v?\d+(?:[.,:/]\d+)*(?:-\d+(?:[.,:/]\d+)*)*[a-z%]{0,4})"
+    r"(?![\w-])"
 )
 
 
@@ -552,10 +559,8 @@ def _pin_line(type_, date, claim, age="", cid="", more=False):
 _PIN_NOTE = (
     "These hold even when a request assumes otherwise: if one conflicts with what is asked, say so before acting."
 )
-_PIN_HEADS = 180 + len(_PIN_NOTE)  # the block's tags, the note, two section titles and the line saying what was cut
-_MORE = 40  # " (details: show m-6636c8f161b10c607bbbc)" on a rule
-_ID = 26  # ", m-6636c8f161b10c607bbbc" on a fact, with room
-_SHOW = 14  # "details: show " before a fact's id
+_PIN_HEADS = 192 + len(_PIN_NOTE)  # the block's tags, the note, two section titles and the line saying what was cut
+_NEW_ID = "m-" + "0" * 21  # store.new_id's length, for a card not written yet
 
 
 def _detailed(con, ids):
@@ -578,7 +583,7 @@ def pins_used(con, lane, replaced=()):
     for x in lanes:
         rows = [r for r in index.pins(con, x) if r[0] not in replaced]
         more = _detailed(con, [r[0] for r in rows])
-        used = max(used, sum(pin_cost(c, t, i in more) for i, t, d, c in rows))
+        used = max(used, sum(pin_cost(c, t, i in more, i) for i, t, d, c in rows))
     return _PIN_HEADS + used
 
 
@@ -587,11 +592,12 @@ def pin_room(con, lane, claim, replaced=(), type_="project", more=True):
     return pins_used(con, lane, replaced) + pin_cost(claim, type_, more) <= PIN_CHARS
 
 
-def pin_cost(claim, type_="project", more=False):
-    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old, <id>)", details, newline."""
+def pin_cost(claim, type_="project", more=False, cid=_NEW_ID):
+    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 99999 days old, <id>)", details, newline."""
+    show = len("details: show ") if more else 0
     if type_ in _RULES:
-        return len(claim) + 3 + (_MORE if more else 0)
-    return len(claim) + 37 + _ID + (_SHOW if more else 0)
+        return len(claim) + 3 + (show + len(cid) + 3 if more else 0)
+    return len(claim) + 39 + 2 + len(cid) + show  # 39: an age up to 99999 days
 
 
 def pinned_block(con, lane, today=None):
@@ -631,7 +637,7 @@ def digest(con, lane, budget=8000, shown=None):
     pinned, pin_ids = pinned_block(con, lane)
     if shown is not None:
         shown |= pin_ids
-    budget = min(budget, SESSION_CHARS - len(pinned) - 400)  # 400: room for the capture notice
+    budget = min(budget, SESSION_CHARS - len(pinned) - 230 - len(cli_command()))  # the capture notice
     head = f"<mememo>\n{PROTOCOL.format(lane=lane, cmd=cli_command())}\nMemory index (rules first, then this lane, then recent):"
     # A file's description is its first claim; show its newest live card unless its prose is newer, and nothing once every note in it is replaced.
     rows = con.execute(
