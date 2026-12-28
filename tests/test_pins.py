@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 
@@ -114,8 +115,9 @@ def test_an_old_pinned_fact_is_marked_for_checking_but_a_rule_is_not():
     assert "if one conflicts with what is asked, say so" in block
 
 
-def test_a_pin_with_nothing_beyond_its_claim_shows_no_id():
+def test_a_bare_pinned_rule_shows_no_id_but_every_fact_shows_its_id_to_supersede_it():
     add("--type", "feedback", "--topic", "rules", "--claim", "Never deploy on Fridays.", "--pin")
+    add("--topic", "box", "--claim", "The build box runs Fedora 41.", "--pin")
     add(
         "--topic",
         "state",
@@ -130,7 +132,8 @@ def test_a_pin_with_nothing_beyond_its_claim_shows_no_id():
     block, _ = search.pinned_block(con, store.GLOBAL)
     con.close()
     assert "- Never deploy on Fridays.\n" in block
-    assert "Prod is on release 4.2. (" in block and "details: show m-" in block
+    assert re.search(r"\n- The build box runs Fedora 41\. \(\d{4}-\d\d-\d\d, m-\w+\)\n", block)
+    assert re.search(r"\n- Prod is on release 4\.2\. \(\d{4}-\d\d-\d\d, details: show m-\w+\)\n", block)
 
 
 def test_a_short_form_and_its_long_form_find_each_other():
@@ -140,6 +143,8 @@ def test_a_short_form_and_its_long_form_find_each_other():
     con = index.connect()
     assert "prod box" in search.search(con, "production vpn", k=3, state=False, semantic=False)[0]["claim"]
     assert "database" in search.search(con, "db release", k=3, state=False, semantic=False)[0]["claim"]
+    assert search._matched(["application", "production"], "We apply the product roadmap") == 0  # whole words only
+    assert search._matched(["application", "repository"], "the apps live in two repos") == 2
 
 
 def test_an_index_from_before_pins_gets_its_pins_on_the_next_sweep():
@@ -243,6 +248,15 @@ def test_status_lists_live_notes_that_differ_only_in_their_values(capsys):
         and "7000" not in out
         and "ABC-" not in out
     )
+    for a, b in [
+        ("tag r4.2", "tag r4.3"),
+        ("py3.12", "py3.13"),
+        ("4.2-beta", "4.3-rc1"),
+        ("1.2.3rc1", "1.2.4"),
+        ("100mbps", "1gbps"),
+    ]:
+        assert search.shape(f"Prod runs {a}.") == search.shape(f"Prod runs {b}."), a
+    assert search.shape("svc1 is up.") != search.shape("svc2 is up.")
 
 
 def test_memory_md_import_keeps_list_items_whole_and_skips_code_and_comments(tmp_path):

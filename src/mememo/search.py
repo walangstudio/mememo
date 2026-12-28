@@ -1,6 +1,7 @@
 """Query building, BM25 ranking, and the injected blocks. Stdlib only (hook path)."""
 
 import datetime
+import functools
 import os
 import re
 import sqlite3
@@ -122,9 +123,15 @@ def _stem(t):
 
 
 def _matched(ts, text):
-    """Number of query terms present in text, matching on a stem-like prefix."""
-    text = " " + _NONWORD.sub(" ", text.lower())
-    return sum(1 for t in ts if any(" " + _stem(f) in text for f in _forms(t)))
+    """Number of query terms present in text, matching on a stem-like prefix; an alias only as a whole word, since
+    a short one's prefix is a common word ("app" in "apply")."""
+    text = " " + _NONWORD.sub(" ", text.lower()) + " "
+    return sum(1 for t in ts if " " + _stem(t) in text or (t in _ALIAS and _whole_alias(_ALIAS[t]).search(text)))
+
+
+@functools.lru_cache(maxsize=64)
+def _whole_alias(a):
+    return re.compile(rf" {re.escape(a)}(?:e?s)? ")
 
 
 def _relevant(matched, total, score):
@@ -522,7 +529,9 @@ def cli_command(home=None):
     return f'"{base_python()}" -I -S "{hook}"' + (f' --home "{home}"' if home else binding.argument())
 
 
-_VALUE = re.compile(r"(?<![\w-])v?\d[\d.,:/]*(?:-\d[\d.,:/]*)*[a-z%]{0,3}(?![\w-])")
+_VALUE = re.compile(
+    r"(?<![\w-])(?:[a-z]{0,3}\d+(?:\.\d+)+(?:-?[a-z]+\d*)?|v?\d[\d.,:/]*(?:-\d[\d.,:/]*)*[a-z%]{0,4})(?![\w-])"
+)
 
 
 def shape(claim):
@@ -531,11 +540,11 @@ def shape(claim):
     return " ".join(_VALUE.sub("#", claim.lower()).split())
 
 
-def _pin_line(type_, date, claim, age="", more=None):
-    """A rule is its claim; a fact carries its date (and age), since the newest date wins. more: the id of a card with
-    detail beyond its claim, which the line points at."""
-    notes = [] if type_ in _RULES else [date or "undated", age]
-    notes.append(f"details: show {more}" if more else "")
+def _pin_line(type_, date, claim, age="", cid="", more=False):
+    """A rule is its claim; a fact carries its date (and age), since the newest date wins, and its id, since facts get
+    superseded. more: the card has detail beyond its claim, so the line points at it."""
+    notes = [] if type_ in _RULES else [date or "undated", age, "" if more else cid]
+    notes.append(f"details: show {cid}" if more else "")
     notes = ", ".join(filter(None, notes))
     return f"- {claim} ({notes})" if notes else f"- {claim}"
 
@@ -544,7 +553,9 @@ _PIN_NOTE = (
     "These hold even when a request assumes otherwise: if one conflicts with what is asked, say so before acting."
 )
 _PIN_HEADS = 180 + len(_PIN_NOTE)  # the block's tags, the note, two section titles and the line saying what was cut
-_MORE = 40  # ", details: show m-6636c8f161b10c607bbbc" with room
+_MORE = 40  # " (details: show m-6636c8f161b10c607bbbc)" on a rule
+_ID = 26  # ", m-6636c8f161b10c607bbbc" on a fact, with room
+_SHOW = 14  # "details: show " before a fact's id
 
 
 def _detailed(con, ids):
@@ -577,8 +588,10 @@ def pin_room(con, lane, claim, replaced=(), type_="project", more=True):
 
 
 def pin_cost(claim, type_="project", more=False):
-    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old)", details, newline."""
-    return len(claim) + (3 if type_ in _RULES else 37) + (_MORE if more else 0)
+    """What a pinned line can take: "- ", for a fact " (2026-12-25, check: 999 days old, <id>)", details, newline."""
+    if type_ in _RULES:
+        return len(claim) + 3 + (_MORE if more else 0)
+    return len(claim) + 37 + _ID + (_SHOW if more else 0)
 
 
 def pinned_block(con, lane, today=None):
@@ -598,7 +611,7 @@ def pinned_block(con, lane, today=None):
                 age = f"check: {days} days old" if days > STALE_DAYS else ""
             except ValueError:
                 pass
-        line = _pin_line(type_, date, claim, age, cid if cid in more else None)
+        line = _pin_line(type_, date, claim, age, cid, cid in more)
         if used + len(line) + 1 > PIN_CHARS - _PIN_HEADS:
             facts.append(
                 f"(+{len(rows) - n} pinned notes not shown: over {PIN_CHARS} chars; list them: notes --pinned)"
