@@ -4,7 +4,7 @@
 
 From a second field-test run: 2.6.0 scored 17 of 22 against 20 for an organized MEMORY.md; this build scored 21 of 22, level with it (one run).
 
-- Pinned block is compact: rules are bare lines, facts carry their date and id (to supersede them). Pins share 6500 chars; at 130-char claims that holds 32 facts where 2.6.0 held 29.
+- Pinned block is compact: rules are bare lines, facts carry their date and id (to supersede them). Pins share 6500 chars; at 130-char claims that holds 31 facts where 2.6.0 held 29.
 - A pinned note with more than its claim ends with `details: show <id>`: the detail is one command away (field test: 2 of 3 misses were in a pinned note's body).
 - The pinned block says pins hold even when a request assumes otherwise, and to say so before acting.
 - Search matches common short forms and their long forms both ways (prod/production, db/database, env, repo, config, ...), a short form only as a whole word, singular or plural: `app` does not match `apply`, nor `prod` `product`.

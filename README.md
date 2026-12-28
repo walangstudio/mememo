@@ -46,7 +46,7 @@ mememo import ~/.claude/projects/<project>/memory --facts   # MEMORY.md's list i
 ```
 
 - A note that replaces a pinned one (`--supersedes`, `supersede`, same keys, or capture) takes its pin when the budget has room, and says so when it has not.
-- Pins of this lane and global share 6500 chars (~1.6k tokens: about 32 facts of 130 chars, more if shorter). Short claims fit more. Over that, `add --pin` saves the note unpinned and says so; pins added past it by hand are cut at session start with a line saying how many, and are recalled per prompt like any note.
+- Pins of this lane and global share 6500 chars (~1.6k tokens: about 31 facts of 130 chars, more if shorter). Short claims fit more. Over that, `add --pin` saves the note unpinned and says so; pins added past it by hand are cut at session start with a line saying how many, and are recalled per prompt like any note.
 - A pinned fact older than 14 days is marked `check: N days old` beside its date; rules are not.
 - Per-prompt recall leaves out the pinned notes session start showed, before it ranks, so they take no place; a pinned card with a body still brings the body. `mememo status` lists possible conflicts: live notes with the same first two keys, or that differ only in their values.
 - `--facts` reads list items and plain lines (indented or lower-case continuation lines joined), skips code, comments and index lines that point at one of the folder's topic files (a topic that differs from the lane's copy is named to merge by hand, its index line with it); items under a heading naming rules, never, always, must or guardrails become rules and get pins first. A date a line starts with is its date (never later than the file); otherwise the file's.

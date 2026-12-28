@@ -603,8 +603,9 @@ def _room(cmd):
 
 
 def pin_limit():
-    """PIN_CHARS, less what a long install command takes: the protocol and capture notice repeat it."""
-    cmd = cli_command()
+    """PIN_CHARS, less what a long install command takes: the protocol and capture notice repeat it. Counted with
+    --home, as a hook bound to a home writes it, so a CLI or worker run never admits a pin session start cuts."""
+    cmd = cli_command(store.home())
     return max(0, min(PIN_CHARS, _room(cmd) - len(_head("x" * _LANE_ROOM, cmd))))
 
 
@@ -650,7 +651,7 @@ def digest(con, lane, budget=8000, shown=None):
     """shown: a set that gets the ids of the pinned notes it shows."""
     cmd = cli_command()
     head = _head(lane, cmd)
-    pinned, pin_ids = pinned_block(con, lane, limit=pin_limit())
+    pinned, pin_ids = pinned_block(con, lane, limit=min(pin_limit(), _room(cmd) - len(head)))  # a lane past _LANE_ROOM
     if shown is not None:
         shown |= pin_ids
     budget = min(budget, _room(cmd) - len(pinned))
