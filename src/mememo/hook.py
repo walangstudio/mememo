@@ -73,6 +73,7 @@ def _prompt(data):
     plain = []  # what origin/main's pipeline returns here
     skip = set() if search.is_state(prompt) else {i for i in pinned if i[:1] != "+"}  # state: newest, pinned or not
     hits = search.search(con, prompt, lane, unknown=True, _main=plain, skip=skip)
+    search.focus(con, hits, prompt)
     con.close()
     # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
     nothing = search.NOTHING_PINNED if pinned else search.NOTHING
@@ -80,9 +81,11 @@ def _prompt(data):
     # A repeated "what is the latest" must not skip the newest note and answer from the older ones.
     remember = sid and (hits or plain) and not search.is_state(data.get("prompt") or "")
     shown, full = [], []
+    lv = _live(data, lane)
+    limit = search.SESSION_CHARS - len(lv) - 1  # the agent sees both; over 10000 chars only a preview
     if not remember:
-        block = block or search.recall_block(hits, shown=shown)
-        return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
+        block = block or search.recall_block(hits, shown=shown, limit=limit)
+        return "\n".join(filter(None, (lv, block))), len(shown)
     seen_path = _seen_file(sid)
     with contextlib.ExitStack() as held:  # prompts of one session run one at a time: read, plan, write
         try:
@@ -99,7 +102,7 @@ def _prompt(data):
         base = [h for h in plain if h["id"] not in marks]
         hits = [h for h in hits if "!" + h["id"] not in marks]
         again = {m[1:] for m in marks if m.startswith("~")}  # comes back only when it can now show its body
-        block = block or search.recall_block(hits, shown=shown, full=full, base=base, again=again)
+        block = block or search.recall_block(hits, shown=shown, full=full, base=base, again=again, limit=limit)
         whole = {h["id"] for h in full}
         # main marks every hit it returns; HEAD marks only what the block holds, and how
         new = [h["id"] for h in base] + [("!" if not h["body"] or h["id"] in whole else "~") + h["id"] for h in shown]
@@ -109,7 +112,7 @@ def _prompt(data):
                     f.write("".join(f"{gen}:{m}\n" for m in ([*marks, *new] if others else new)))
         except (OSError, UnicodeError) as e:
             _warn(f"ERROR session write {e}")
-    return "\n".join(filter(None, (_live(data, lane), block))), len(shown)
+    return "\n".join(filter(None, (lv, block))), len(shown)
 
 
 def _pins_shown(sid):

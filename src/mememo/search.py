@@ -467,12 +467,87 @@ def _label(h):
     return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
 
 
-def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, again=()):
+FOCUS_CHARS = 2000  # lines a shown note's file holds that best match the prompt; on top of BUDGET_CHARS
+FOCUS_LINE = 300
+FOCUS_NOTE = (
+    "Lines marked > are picked for sharing words with the prompt, not because they answer it: unless a note states the"
+    " answer outright, run a memory search before answering, or without a shell say you are not sure."
+)
+FOCUS_ROWS = 200
+FOCUS_MIN = 2  # asked words a line needs: one-word lines read as answers and stopped the lookup (59 real misses)
+
+
+def focus(con, hits, prompt):
+    """Give each hit "focus": the lines of its whole note (a card's pieces, or every section of a prose file) that match
+    the most prompt words, best first, as (line, shown): a line from a section dated other than the hit shows its own
+    date. A note's answer often sits in a section that matches fewer words than the one search picked, since the file's
+    description and title match every section alike."""
+    ts = terms(prompt, _STATE_WORDS if is_state(prompt) else frozenset(), con) if hits else []
+    if not ts:
+        return
+    seen = {}  # sections of one note share its lines: read it once
+    for h in hits:
+        key = ("card", h["card_id"]) if h.get("card_id") else ("path", h["path"])
+        if key in seen:
+            h["focus"] = [(x, _focus_line(x, d, h["date"])) for x, d in seen[key]]
+            continue
+        # ponytail: newest FOCUS_ROWS pieces of a note by date, then id; a journal of thousands of sections cost
+        # 600 ms. Scan by match if older sections matter
+        if h.get("card_id"):
+            rows = con.execute(
+                "select body, date from (select id, body, date from chunks where card_id=? and current=1 and superseded=0"
+                f" order by coalesce(date, '') desc, id desc limit {FOCUS_ROWS}) order by id",
+                (h["card_id"],),
+            )
+        else:
+            rows = con.execute(
+                "select body, date from (select id, body, date from chunks where path=? and card_id is null and current=1"
+                f" and superseded=0 order by coalesce(date, '') desc, id desc limit {FOCUS_ROWS}) order by id",
+                (h["path"],),
+            )
+        lines = {}
+        for b, d in rows:  # a line said again later carries its newest date
+            for x in (b or "").splitlines():
+                x = x.strip()
+                lines[x] = max(lines.get(x) or "", d or "") or None
+        scored = [(_matched(ts, x), i, x) for i, x in enumerate(lines) if len(x) >= 20]
+        best = sorted((s for s in scored if s[0] >= FOCUS_MIN), key=lambda s: (-s[0], s[1]))
+        seen[key] = [(x, lines[x]) for _, _, x in best]
+        h["focus"] = [(x, _focus_line(x, d, h["date"])) for x, d in seen[key]]
+
+
+def _focus_line(x, date, hit_date):
+    x = x if len(x) <= FOCUS_LINE else x[: FOCUS_LINE - 3].rsplit(" ", 1)[0] + "..."
+    return x if date == hit_date else f"({date or 'undated'}) {x}"
+
+
+def _add_focus(lines, at, room):
+    """Round robin over the shown hits, each taking its best line not in the block yet, while room lasts. Two sections
+    of one note share its lines, so the second gets the next one."""
+    room -= len(FOCUS_NOTE) + 1
+    text = "\n".join(lines)
+    left = [(j, [f for f in h.get("focus") or () if f[0] not in text]) for h, j in at]
+    given = set()
+    for _ in range(3):
+        for j, f in left:
+            while f and f[0][0] in given:
+                f.pop(0)
+            if f and len(f[0][1]) + 5 <= room:
+                x, out = f.pop(0)
+                lines[j] += "\n  > " + out
+                given.add(x)
+                room -= len(out) + 5
+    if given:
+        lines[1] += " " + FOCUS_NOTE
+
+
+def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, again=(), limit=SESSION_CHARS):
     """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
     not the ones after it. What origin/main would show of the hits it returns (marked "main") is budgeted first, as
     main shows it; the rest gets what is left. shown: a list that gets the hits put in the block; full: those with a body.
     base: what main would show from, when that is not the main-marked hits (a session that hides notes shown before).
     again: ids shown before as their claim alone; one of them main does not show here is left out unless its body fits.
+    limit: chars the whole block may take, focus lines included (the hook adds live-git output beside it).
     """
     if base is None:
         base = (
@@ -491,7 +566,7 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, ag
         used += len(entry)
     here = {h["id"] for h in hits}
     used -= sum(len(e) for i, e in planned.items() if i not in here)  # shown earlier in the session: room for the rest
-    lines = ["<mememo-recall>", HEADER]
+    lines, at = ["<mememo-recall>", HEADER], []
     for i, h in enumerate(hits):
         entry = planned.get(h["id"])
         if entry is None:
@@ -505,10 +580,12 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, ag
             entry += "\n" + h["body"]
             used += 1 + len(h["body"])
         lines.append(entry)
+        at.append((h, len(lines) - 1))
         if shown is not None:
             shown.append(h)
         if full is not None and "\n" in entry:
             full.append(h)
+    _add_focus(lines, at, min(FOCUS_CHARS, limit - len("\n".join(lines)) - len("\n</mememo-recall>")))
     return "\n".join([*lines, "</mememo-recall>"]) if len(lines) > 2 else ""
 
 

@@ -412,12 +412,40 @@ def _lane_dir(lane):
 _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")  # [Title](target "title")
 
 
-def _index_entry(line, topics):
-    """ "[Title](topic.md) - hook" pointing at one of the folder's topic files: the line only points at it."""
-    m = _LINK.match(line)
-    name = urllib.parse.unquote((m[1] or m[2] or "").split("#")[0]).strip() if m else ""
+_ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")
+# one bold span of 1-3 words, no rule word, right before the first link: "**Billing** - [x](x.md)". These are rules:
+# "**Use pnpm, never npm** - [why](x.md)", "**Never force-push** - [why](x.md)", "Use pnpm, not npm: [setup](x.md)"
+_LABEL = re.compile(r"(\*\*|__)([^*_\n]{1,60})\1\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
+_RULE_LABEL = re.compile(r"(?i)\b(?:no|not|avoid|use|prefer|only|don[\u2019']?t)\b")  # "**Use pnpm** - [why](x.md)"
+_GLUE = {
+    "and",
+    "or",
+    "also",
+    "see",
+    "plus",
+}  # all a list of links says itself; "**DB**: [db](db.md) is read-only" states
+
+
+def _topic(target, topics):
+    name = urllib.parse.unquote(target.split("#")[0]).strip()
     name = name[2:] if name.startswith("./") else name
     return "/" not in name and "\\" not in name and name.lower() in {t.lower() for t in topics}
+
+
+def _index_entry(line, topics, rules=False):
+    """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label right before a list
+    of them and nothing of its own but "and", "or", "see". Under a rules heading only the first: a rule is kept."""
+    m = _LINK.match(line)
+    if m and _topic(m[1] or m[2] or "", topics):
+        return True
+    label = None if rules else _LABEL.match(line)
+    if label and (len(re.findall(r"\w+", label[2])) > 3 or _RULE_HEAD.search(label[2]) or _RULE_LABEL.search(label[2])):
+        label = None
+    rest = line[label.end() :] if label else ""
+    links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
+    if not links or not all(_topic(x, topics) for x in links):
+        return False
+    return all(w.lower() in _GLUE for w in re.findall(r"\w+", _ANY_LINK.sub(" ", rest)))
 
 
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
@@ -465,7 +493,7 @@ def _memory_facts(path):
                 out[-1] = (*out[-1][:2], f"{out[-1][2]} {line}")
             open_fact = prev
             continue
-        if _index_entry(line, topics):
+        if _index_entry(line, topics, bool(rule_level)):
             open_fact = "index"  # its wrapped lines go with it
             continue
         if nested or len(line) < 8 or line.startswith(("|", ">")):
