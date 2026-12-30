@@ -413,7 +413,9 @@ _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\
 
 
 _ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")
-_OWN_WORDS = 5  # per link: "**Billing** - [rates](rates.md), [refunds](refunds.md)" points; a sentence states
+# a bold label right before the first link: "**Billing** - [x](x.md)". "Use pnpm, not npm: [setup](x.md)" is a rule
+_LABEL = re.compile(r"(?:\*\*[^*]+\*\*|__[^_]+__)\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
+_OWN_WORDS = 5  # per link, after the label: "[Rates](rates.md) (tiers), [Refunds](refunds.md)" still points
 
 
 def _topic(target, topics):
@@ -423,15 +425,17 @@ def _topic(target, topics):
 
 
 def _index_entry(line, topics):
-    """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label and a list of
-    them, with at most a few words of its own per link."""
+    """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label right before a list
+    of them, with at most a few words of its own per link."""
     m = _LINK.match(line)
     if m and _topic(m[1] or m[2] or "", topics):
         return True
-    links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(line)]
+    label = _LABEL.match(line)
+    rest = line[label.end() :] if label else ""
+    links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
     if not links or not all(_topic(x, topics) for x in links):
         return False
-    return len(re.findall(r"\w+", _ANY_LINK.sub(" ", line))) <= _OWN_WORDS * len(links)
+    return len(re.findall(r"\w+", _ANY_LINK.sub(" ", rest))) <= _OWN_WORDS * len(links)
 
 
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")

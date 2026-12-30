@@ -465,7 +465,7 @@ def test_recall_shows_the_matching_line_of_another_section_of_a_shown_note():
         "heron.md",
         "---\ndescription: Heron billing service\n---\n## Overview\nHeron billing runs nightly invoices for every"
         " tenant.\n\n## Retries\nWebhook retries: 5 attempts, then the job parks in the dead letter queue.\n"
-        "Unrelated line about the office printer and its toner.\n",
+        "Unrelated line about the office printer and its toner.\nInvoices for the billing desk go out monthly.\n",
     )
     hits = [h for h in search.search(con, "heron billing nightly invoices", semantic=False) if "Overview" in h["claim"]]
     assert hits  # search picked the overview; the answer sits in another section
@@ -474,6 +474,9 @@ def test_recall_shows_the_matching_line_of_another_section_of_a_shown_note():
     block = search.recall_block(hits[:1])
     assert "  > Webhook retries: 5 attempts" in block
     assert "printer" not in block  # matches no asked word
+    assert "go out monthly" not in block  # one asked word reads as an answer and stops the lookup
+    assert search.FOCUS_NOTE in block.splitlines()[1]
+    assert search.FOCUS_NOTE not in search.recall_block([{**hits[0], "focus": []}])
 
 
 def test_two_sections_of_one_note_never_repeat_a_focus_line():
@@ -482,11 +485,41 @@ def test_two_sections_of_one_note_never_repeat_a_focus_line():
         "---\ndescription: Osprey archive\n---\n## A\nOsprey archive restores run on Sunday.\n\n## B\nOsprey"
         " archive restores keep 30 days.\n\n## C\nOsprey archive restores need a ticket approved by ops.\n",
     )
-    hits = search.search(con, "osprey archive restores ticket", semantic=False)
-    search.focus(con, hits, "osprey archive restores ticket")
+    hits = search.search(con, "osprey archive restores", semantic=False)
+    assert len(hits) >= 2
+    search.focus(con, hits, "osprey archive restores")
     con.close()
     block = search.recall_block(hits)
-    assert block.count("need a ticket approved by ops") == 1
+    for line in ("run on Sunday", "keep 30 days", "need a ticket approved by ops"):
+        assert block.count(line) <= 1  # a body shown under one hit is no focus line of another
+
+
+def test_a_focus_line_from_a_section_of_another_date_carries_its_own_date():
+    con = _prose(
+        "kestrel.md",
+        "---\ndescription: Kestrel API\n---\n## 2025-01-10 Launch\nKestrel API version 1.0 went live.\n\n"
+        "## 2026-12-01 Upgrade\nKestrel API now serves every tenant from the new cluster.\n",
+    )
+    hits = [h for h in search.search(con, "kestrel api tenant cluster", semantic=False) if "Upgrade" in h["claim"]]
+    search.focus(con, hits, "kestrel api version")
+    con.close()
+    block = search.recall_block(hits[:1])
+    assert "  > (2025-01-10) Kestrel API version 1.0 went live." in block
+
+
+def test_focus_lines_keep_the_block_within_the_limit_the_hook_gives():
+    con = _prose(
+        "plover.md",
+        "---\ndescription: Plover queue\n---\n"
+        + "".join(f"## S{i}\nPlover queue worker {i} drains the retry backlog every hour.\n\n" for i in range(40)),
+    )
+    hits = search.search(con, "plover queue retry backlog worker", semantic=False)
+    search.focus(con, hits, "plover queue retry backlog worker")
+    con.close()
+    whole = search.recall_block(hits)
+    assert "  > " in whole
+    short = search.recall_block(hits, limit=len(whole) - 200)
+    assert len(short) <= len(whole) - 200
 
 
 def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path):
@@ -495,12 +528,30 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
     (tmp_path / "MEMORY.md").write_text(
         "- **Billing** \u2014 [Rates](rates.md), [Refunds](refunds.md)\n"
         "- **Deploys**: [steps](deploy.md)\n"
+        "- Never run [deploy](deploy.md) in production.\n"
+        "- Use pnpm, not npm: [setup](deploy.md)\n"
+        "- Never deploy on Fridays - [why](deploy.md)\n"
         "- **Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)\n"
         "- **Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)\n",
         encoding="utf-8",
     )
     claims = [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))]
     assert claims == [
+        "Never run [deploy](deploy.md) in production.",  # a short rule, not a label and its links
+        "Use pnpm, not npm: [setup](deploy.md)",
+        "Never deploy on Fridays - [why](deploy.md)",
         "**Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)",
         "**Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)",  # a link import brings nothing for
     ]
+
+
+def test_a_long_card_body_shown_in_full_is_not_repeated_as_a_focus_line():
+    body = "Gannet deploys need the change ticket, the runbook link and an approver from ops; " * 6
+    add("--topic", "gannet", "--claim", "Gannet deploy checklist.", "--body", body.strip())
+    con = index.connect()
+    index.sweep(con)
+    hits = search.search(con, "gannet deploys change ticket approver", semantic=False)
+    search.focus(con, hits, "gannet deploys change ticket approver")
+    con.close()
+    block = search.recall_block(hits)
+    assert body.strip()[:200] in block and "  > " not in block
