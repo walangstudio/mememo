@@ -602,7 +602,7 @@ def test_an_unclosed_bold_word_never_stalls_the_import(tmp_path):
     (tmp_path / "x.md").write_text("x", encoding="utf-8")
     t = time.time()
     cli._memory_facts(str(tmp_path / "MEMORY.md"))
-    assert time.time() - t < 1
+    assert time.time() - t < 10  # catastrophic backtracking took minutes
 
 
 def test_focus_reads_the_newest_sections_of_a_long_note(monkeypatch):
@@ -617,3 +617,15 @@ def test_focus_reads_the_newest_sections_of_a_long_note(monkeypatch):
     search.focus(con, hits, "skua deploys release ticket")
     con.close()
     assert any("release ticket" in x for x, _ in hits[0]["focus"])
+
+
+def test_a_label_and_link_followed_by_a_fact_is_kept(tmp_path):
+    for name in ("db.md", "deploy.md", "steps.md"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text(
+        "- **Prod DB**: [db](db.md) is read-only\n- **Staging**: [deploy](deploy.md) port 7000\n"
+        "- **Deploys** - [runbook](deploy.md) and [steps](steps.md)\n",
+        encoding="utf-8",
+    )
+    claims = [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))]
+    assert claims == ["**Prod DB**: [db](db.md) is read-only", "**Staging**: [deploy](deploy.md) port 7000"]

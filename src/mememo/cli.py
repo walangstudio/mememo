@@ -416,7 +416,13 @@ _ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\"
 # one bold span of 1-3 words, no rule word, right before the first link: "**Billing** - [x](x.md)". These are rules:
 # "**Use pnpm, never npm** - [why](x.md)", "**Never force-push** - [why](x.md)", "Use pnpm, not npm: [setup](x.md)"
 _LABEL = re.compile(r"(\*\*|__)([^*_\n]{1,60})\1\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
-_OWN_WORDS = 3  # per link, after the label: "[Rates](rates.md) (tiers), [Refunds](refunds.md)" still points
+_GLUE = {
+    "and",
+    "or",
+    "also",
+    "see",
+    "plus",
+}  # all a list of links says itself; "**DB**: [db](db.md) is read-only" states
 
 
 def _topic(target, topics):
@@ -427,7 +433,7 @@ def _topic(target, topics):
 
 def _index_entry(line, topics, rules=False):
     """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label right before a list
-    of them, with at most a few words of its own per link. Under a rules heading only the first: a rule is kept."""
+    of them and nothing of its own but "and", "or", "see". Under a rules heading only the first: a rule is kept."""
     m = _LINK.match(line)
     if m and _topic(m[1] or m[2] or "", topics):
         return True
@@ -438,7 +444,7 @@ def _index_entry(line, topics, rules=False):
     links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
     if not links or not all(_topic(x, topics) for x in links):
         return False
-    return len(re.findall(r"\w+", _ANY_LINK.sub(" ", rest))) <= _OWN_WORDS * len(links)
+    return all(w.lower() in _GLUE for w in re.findall(r"\w+", _ANY_LINK.sub(" ", rest)))
 
 
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")

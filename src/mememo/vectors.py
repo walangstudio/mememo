@@ -586,7 +586,14 @@ def _get_model(dest, folder=None):
 def _has_packages(python):
     try:
         r = subprocess.run(
-            [python, "-I", "-c", "import onnxruntime, tokenizers, numpy"], capture_output=True, creationflags=_NO_WINDOW
+            [
+                python,
+                "-I",
+                "-c",
+                "import onnxruntime, numpy, tokenizers; assert tokenizers.Tokenizer.encode",
+            ],  # 1.0rc: none
+            capture_output=True,
+            creationflags=_NO_WINDOW,
         )
         return r.returncode == 0
     except OSError:
