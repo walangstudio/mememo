@@ -491,16 +491,18 @@ def focus(con, hits, prompt):
         if key in seen:
             h["focus"] = [(x, _focus_line(x, d, h["date"])) for x, d in seen[key]]
             continue
-        # ponytail: first FOCUS_ROWS pieces of a note; a journal of thousands of sections cost 600 ms. Scan by match if needed
+        # ponytail: newest FOCUS_ROWS pieces of a note (new text gets new ids); a journal of thousands of sections cost
+        # 600 ms. Scan by match if older sections matter
         if h.get("card_id"):
             rows = con.execute(
-                f"select body, date from chunks where card_id=? and current=1 and superseded=0 order by id limit {FOCUS_ROWS}",
+                "select body, date from (select id, body, date from chunks where card_id=? and current=1 and superseded=0"
+                f" order by id desc limit {FOCUS_ROWS}) order by id",
                 (h["card_id"],),
             )
         else:
             rows = con.execute(
-                "select body, date from chunks where path=? and card_id is null and current=1 and superseded=0"
-                f" order by id limit {FOCUS_ROWS}",
+                "select body, date from (select id, body, date from chunks where path=? and card_id is null and current=1"
+                f" and superseded=0 order by id desc limit {FOCUS_ROWS}) order by id",
                 (h["path"],),
             )
         lines = {}

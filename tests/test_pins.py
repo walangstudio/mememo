@@ -534,6 +534,8 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "- **Deploys**: [runbook](deploy.md) must never run on Fridays.\n"
         "- **Use pnpm, never npm** \u2014 [why](deploy.md)\n"
         "- **Never** [deploy](deploy.md) on Fridays without approval\n"
+        "- **Never** run **deploy** [runbook](deploy.md)\n"
+        "- **Never force-push** - [why](deploy.md)\n"
         "- **Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)\n"
         "- **Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)\n",
         encoding="utf-8",
@@ -546,6 +548,8 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "**Deploys**: [runbook](deploy.md) must never run on Fridays.",
         "**Use pnpm, never npm** \u2014 [why](deploy.md)",
         "**Never** [deploy](deploy.md) on Fridays without approval",
+        "**Never** run **deploy** [runbook](deploy.md)",
+        "**Never force-push** - [why](deploy.md)",
         "**Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)",
         "**Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)",  # a link import brings nothing for
     ]
@@ -591,3 +595,25 @@ def test_a_one_word_prompt_gets_no_focus_lines():
     search.focus(con, hits, "auk?")
     con.close()
     assert "  > " not in search.recall_block(hits)
+
+
+def test_an_unclosed_bold_word_never_stalls_the_import(tmp_path):
+    (tmp_path / "MEMORY.md").write_text("- **" + "a" * 5000 + " [x](x.md)\n", encoding="utf-8")
+    (tmp_path / "x.md").write_text("x", encoding="utf-8")
+    t = time.time()
+    cli._memory_facts(str(tmp_path / "MEMORY.md"))
+    assert time.time() - t < 1
+
+
+def test_focus_reads_the_newest_sections_of_a_long_note(monkeypatch):
+    monkeypatch.setattr(search, "FOCUS_ROWS", 3)
+    con = _prose(
+        "skua.md",
+        "---\ndescription: Skua\n---\n"
+        + "".join(f"## S{i}\nSkua filler entry {i} about lunch.\n\n" for i in range(6))
+        + "## Last\nSkua deploys need the release ticket.\n",
+    )
+    hits = [h for h in search.search(con, "skua filler lunch", semantic=False)][:1]
+    search.focus(con, hits, "skua deploys release ticket")
+    con.close()
+    assert any("release ticket" in x for x, _ in hits[0]["focus"])

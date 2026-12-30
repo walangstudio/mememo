@@ -413,9 +413,9 @@ _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\
 
 
 _ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")
-# a bold label of 1-3 words right before the first link: "**Billing** - [x](x.md)"; "**Use pnpm, never npm** - [why](x.md)"
-# and "Use pnpm, not npm: [setup](x.md)" are rules
-_LABEL = re.compile(r"(?:\*\*\W*(?:\w+\W*){1,3}\*\*|__\W*(?:\w+\W*){1,3}__)\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
+# one bold span of 1-3 words, no rule word, right before the first link: "**Billing** - [x](x.md)". These are rules:
+# "**Use pnpm, never npm** - [why](x.md)", "**Never force-push** - [why](x.md)", "Use pnpm, not npm: [setup](x.md)"
+_LABEL = re.compile(r"(\*\*|__)([^*_\n]{1,60})\1\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
 _OWN_WORDS = 3  # per link, after the label: "[Rates](rates.md) (tiers), [Refunds](refunds.md)" still points
 
 
@@ -431,7 +431,9 @@ def _index_entry(line, topics, rules=False):
     m = _LINK.match(line)
     if m and _topic(m[1] or m[2] or "", topics):
         return True
-    label = not rules and _LABEL.match(line)
+    label = None if rules else _LABEL.match(line)
+    if label and (len(re.findall(r"\w+", label[2])) > 3 or _RULE_HEAD.search(label[2])):
+        label = None
     rest = line[label.end() :] if label else ""
     links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
     if not links or not all(_topic(x, topics) for x in links):
