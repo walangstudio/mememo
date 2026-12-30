@@ -73,6 +73,7 @@ def _prompt(data):
     plain = []  # what origin/main's pipeline returns here
     skip = set() if search.is_state(prompt) else {i for i in pinned if i[:1] != "+"}  # state: newest, pinned or not
     hits = search.search(con, prompt, lane, unknown=True, _main=plain, skip=skip)
+    search.focus(con, hits, prompt)
     con.close()
     # Said out loud: without it a model guesses, or writes a lookup it cannot run. Not for notes shown earlier.
     nothing = search.NOTHING_PINNED if pinned else search.NOTHING

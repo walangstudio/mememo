@@ -412,12 +412,26 @@ def _lane_dir(lane):
 _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")  # [Title](target "title")
 
 
-def _index_entry(line, topics):
-    """ "[Title](topic.md) - hook" pointing at one of the folder's topic files: the line only points at it."""
-    m = _LINK.match(line)
-    name = urllib.parse.unquote((m[1] or m[2] or "").split("#")[0]).strip() if m else ""
+_ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")
+_OWN_WORDS = 5  # per link: "**Billing** - [rates](rates.md), [refunds](refunds.md)" points; a sentence states
+
+
+def _topic(target, topics):
+    name = urllib.parse.unquote(target.split("#")[0]).strip()
     name = name[2:] if name.startswith("./") else name
     return "/" not in name and "\\" not in name and name.lower() in {t.lower() for t in topics}
+
+
+def _index_entry(line, topics):
+    """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label and a list of
+    them, with at most a few words of its own per link."""
+    m = _LINK.match(line)
+    if m and _topic(m[1] or m[2] or "", topics):
+        return True
+    links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(line)]
+    if not links or not all(_topic(x, topics) for x in links):
+        return False
+    return len(re.findall(r"\w+", _ANY_LINK.sub(" ", line))) <= _OWN_WORDS * len(links)
 
 
 _BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+")

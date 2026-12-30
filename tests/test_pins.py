@@ -448,3 +448,59 @@ def test_an_index_line_points_at_a_topic_file_however_its_link_is_written(tmp_pa
         cli.main(["import", str(src), "--facts", "--lane", "global"])
         assert "differs" in capsys.readouterr().out
     assert [c for _, _, _, c in pinned()] == ["Staging lives on port 7000"]  # once, after two imports
+
+
+def _prose(name, text):
+    path = os.path.join(store.mem_root(), "global", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    con = index.connect()
+    index.sweep(con)
+    return con
+
+
+def test_recall_shows_the_matching_line_of_another_section_of_a_shown_note():
+    con = _prose(
+        "heron.md",
+        "---\ndescription: Heron billing service\n---\n## Overview\nHeron billing runs nightly invoices for every"
+        " tenant.\n\n## Retries\nWebhook retries: 5 attempts, then the job parks in the dead letter queue.\n"
+        "Unrelated line about the office printer and its toner.\n",
+    )
+    hits = [h for h in search.search(con, "heron billing nightly invoices", semantic=False) if "Overview" in h["claim"]]
+    assert hits  # search picked the overview; the answer sits in another section
+    search.focus(con, hits, "heron billing webhook retries")
+    con.close()
+    block = search.recall_block(hits[:1])
+    assert "  > Webhook retries: 5 attempts" in block
+    assert "printer" not in block  # matches no asked word
+
+
+def test_two_sections_of_one_note_never_repeat_a_focus_line():
+    con = _prose(
+        "osprey.md",
+        "---\ndescription: Osprey archive\n---\n## A\nOsprey archive restores run on Sunday.\n\n## B\nOsprey"
+        " archive restores keep 30 days.\n\n## C\nOsprey archive restores need a ticket approved by ops.\n",
+    )
+    hits = search.search(con, "osprey archive restores ticket", semantic=False)
+    search.focus(con, hits, "osprey archive restores ticket")
+    con.close()
+    block = search.recall_block(hits)
+    assert block.count("need a ticket approved by ops") == 1
+
+
+def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path):
+    for name in ("rates.md", "refunds.md", "deploy.md"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text(
+        "- **Billing** \u2014 [Rates](rates.md), [Refunds](refunds.md)\n"
+        "- **Deploys**: [steps](deploy.md)\n"
+        "- **Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)\n"
+        "- **Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)\n",
+        encoding="utf-8",
+    )
+    claims = [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))]
+    assert claims == [
+        "**Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)",
+        "**Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)",  # a link import brings nothing for
+    ]

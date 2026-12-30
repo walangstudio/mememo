@@ -13,7 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff", "black"]
-vectors = ["onnxruntime", "tokenizers", "numpy"]
+vectors = ["onnxruntime", "tokenizers<1", "numpy"]  # tokenizers 1.0 moved encode off Tokenizer
 
 [project.scripts]
 mememo = "mememo.cli:main"

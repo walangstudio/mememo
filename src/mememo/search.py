@@ -467,6 +467,49 @@ def _label(h):
     return f"[{' '.join(t for t in tags if t)} | {h['path']}]"
 
 
+FOCUS_CHARS = 2000  # lines a shown note's file holds that best match the prompt; on top of BUDGET_CHARS
+FOCUS_LINE = 300
+
+
+def focus(con, hits, prompt):
+    """Give each hit "focus": the lines of its whole note (a card's pieces, or every section of a prose file) that match
+    the most prompt words, best first. A note's answer often sits in a section that matches fewer words than the one
+    search picked, since the file's description and title match every section alike."""
+    ts = terms(prompt, frozenset(), con)
+    if not ts:
+        return
+    for h in hits:
+        if h.get("card_id"):
+            rows = con.execute(
+                "select body from chunks where card_id=? and current=1 and superseded=0 order by id", (h["card_id"],)
+            )
+        else:
+            rows = con.execute(
+                "select body from chunks where path=? and card_id is null and current=1 and superseded=0 order by id",
+                (h["path"],),
+            )
+        lines = dict.fromkeys(x.strip() for (b,) in rows for x in (b or "").splitlines())
+        scored = [(_matched(ts, x), i, x) for i, x in enumerate(lines) if len(x) >= 20]
+        best = sorted((s for s in scored if s[0]), key=lambda s: (-s[0], s[1]))
+        h["focus"] = [x if len(x) <= FOCUS_LINE else x[: FOCUS_LINE - 3].rsplit(" ", 1)[0] + "..." for _, _, x in best]
+
+
+def _add_focus(lines, at, room):
+    """Round robin over the shown hits, each taking its best line not in the block yet, while room lasts. Two sections
+    of one note share its lines, so the second gets the next one."""
+    left = [(h, j, [x for x in h.get("focus") or () if x not in lines[j]]) for h, j in at]
+    given = set()
+    for _ in range(3):
+        for h, j, f in left:
+            while f and f[0] in given:
+                f.pop(0)
+            if f and len(f[0]) + 5 <= room:
+                x = f.pop(0)
+                lines[j] += "\n  > " + x
+                given.add(x)
+                room -= len(x) + 5
+
+
 def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, again=()):
     """Top 3 with verbatim body, the rest as claim lines; never cut a body mid-way. One that does not fit is left out,
     not the ones after it. What origin/main would show of the hits it returns (marked "main") is budgeted first, as
@@ -491,7 +534,7 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, ag
         used += len(entry)
     here = {h["id"] for h in hits}
     used -= sum(len(e) for i, e in planned.items() if i not in here)  # shown earlier in the session: room for the rest
-    lines = ["<mememo-recall>", HEADER]
+    lines, at = ["<mememo-recall>", HEADER], []
     for i, h in enumerate(hits):
         entry = planned.get(h["id"])
         if entry is None:
@@ -505,10 +548,12 @@ def recall_block(hits, budget=BUDGET_CHARS, shown=None, full=None, base=None, ag
             entry += "\n" + h["body"]
             used += 1 + len(h["body"])
         lines.append(entry)
+        at.append((h, len(lines) - 1))
         if shown is not None:
             shown.append(h)
         if full is not None and "\n" in entry:
             full.append(h)
+    _add_focus(lines, at, FOCUS_CHARS)
     return "\n".join([*lines, "</mememo-recall>"]) if len(lines) > 2 else ""
 
 
