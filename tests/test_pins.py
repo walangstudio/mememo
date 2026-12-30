@@ -536,6 +536,8 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "- **Never** [deploy](deploy.md) on Fridays without approval\n"
         "- **Never** run **deploy** [runbook](deploy.md)\n"
         "- **Never force-push** - [why](deploy.md)\n"
+        "- **Use pnpm** - [why](deploy.md)\n"
+        "- **Don\u2019t deploy** - [why](deploy.md)\n"
         "- **Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)\n"
         "- **Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)\n",
         encoding="utf-8",
@@ -550,6 +552,8 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "**Never** [deploy](deploy.md) on Fridays without approval",
         "**Never** run **deploy** [runbook](deploy.md)",
         "**Never force-push** - [why](deploy.md)",
+        "**Use pnpm** - [why](deploy.md)",
+        "**Don\u2019t deploy** - [why](deploy.md)",
         "**Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)",
         "**Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)",  # a link import brings nothing for
     ]
@@ -629,3 +633,16 @@ def test_a_label_and_link_followed_by_a_fact_is_kept(tmp_path):
     )
     claims = [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))]
     assert claims == ["**Prod DB**: [db](db.md) is read-only", "**Staging**: [deploy](deploy.md) port 7000"]
+
+
+def test_focus_keeps_the_newest_dated_section_when_it_comes_first(monkeypatch):
+    monkeypatch.setattr(search, "FOCUS_ROWS", 3)
+    con = _prose(
+        "murre.md",
+        "---\ndescription: Murre\n---\n## 2026-12-30 Latest\nMurre deploys need the release ticket.\n\n"
+        + "".join(f"## 2025-0{i + 1}-01 Old {i}\nMurre filler entry {i} about lunch.\n\n" for i in range(6)),
+    )
+    hits = search.search(con, "murre filler lunch", semantic=False)[:1]
+    search.focus(con, hits, "murre deploys release ticket")
+    con.close()
+    assert any("release ticket" in x for x, _ in hits[0]["focus"])

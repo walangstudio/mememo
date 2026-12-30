@@ -416,6 +416,7 @@ _ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\"
 # one bold span of 1-3 words, no rule word, right before the first link: "**Billing** - [x](x.md)". These are rules:
 # "**Use pnpm, never npm** - [why](x.md)", "**Never force-push** - [why](x.md)", "Use pnpm, not npm: [setup](x.md)"
 _LABEL = re.compile(r"(\*\*|__)([^*_\n]{1,60})\1\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
+_RULE_LABEL = re.compile(r"(?i)\b(?:no|not|avoid|use|prefer|only|don[\u2019']?t)\b")  # "**Use pnpm** - [why](x.md)"
 _GLUE = {
     "and",
     "or",
@@ -438,7 +439,7 @@ def _index_entry(line, topics, rules=False):
     if m and _topic(m[1] or m[2] or "", topics):
         return True
     label = None if rules else _LABEL.match(line)
-    if label and (len(re.findall(r"\w+", label[2])) > 3 or _RULE_HEAD.search(label[2])):
+    if label and (len(re.findall(r"\w+", label[2])) > 3 or _RULE_HEAD.search(label[2]) or _RULE_LABEL.search(label[2])):
         label = None
     rest = line[label.end() :] if label else ""
     links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
