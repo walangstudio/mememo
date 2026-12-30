@@ -531,6 +531,9 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "- Never run [deploy](deploy.md) in production.\n"
         "- Use pnpm, not npm: [setup](deploy.md)\n"
         "- Never deploy on Fridays - [why](deploy.md)\n"
+        "- **Deploys**: [runbook](deploy.md) must never run on Fridays.\n"
+        "- **Use pnpm, never npm** \u2014 [why](deploy.md)\n"
+        "- **Never** [deploy](deploy.md) on Fridays without approval\n"
         "- **Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)\n"
         "- **Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)\n",
         encoding="utf-8",
@@ -540,6 +543,9 @@ def test_an_index_line_listing_topic_files_under_a_label_is_not_a_fact(tmp_path)
         "Never run [deploy](deploy.md) in production.",  # a short rule, not a label and its links
         "Use pnpm, not npm: [setup](deploy.md)",
         "Never deploy on Fridays - [why](deploy.md)",
+        "**Deploys**: [runbook](deploy.md) must never run on Fridays.",
+        "**Use pnpm, never npm** \u2014 [why](deploy.md)",
+        "**Never** [deploy](deploy.md) on Fridays without approval",
         "**Deploys** go through the release train every Tuesday after QA signs off, see [steps](deploy.md)",
         "**Billing** \u2014 [Rates](rates.md) and [Wiki](https://wiki.example/billing)",  # a link import brings nothing for
     ]
@@ -555,3 +561,33 @@ def test_a_long_card_body_shown_in_full_is_not_repeated_as_a_focus_line():
     con.close()
     block = search.recall_block(hits)
     assert body.strip()[:200] in block and "  > " not in block
+
+
+def test_a_focus_line_said_again_later_carries_its_newest_date():
+    con = _prose(
+        "tern.md",
+        "---\ndescription: Tern hosting\n---\n## 2025-01-05 A\nTern hosting region is east for every tenant.\n\n"
+        "## 2026-06-05 B\nTern hosting region is west for every tenant.\n\n"
+        "## 2026-12-05 C\nTern hosting region is east for every tenant.\n\n## 2026-12-06 D\nTern billing is monthly.\n",
+    )
+    hits = [h for h in search.search(con, "tern billing monthly", semantic=False) if h["claim"].endswith(" D")]
+    search.focus(con, hits, "tern hosting region tenant")
+    con.close()
+    block = search.recall_block(hits[:1])
+    assert "(2026-12-05) Tern hosting region is east" in block and "(2025-01-05)" not in block
+
+
+def test_rules_heading_keeps_a_labelled_rule_with_a_link(tmp_path):
+    (tmp_path / "deploy.md").write_text("x", encoding="utf-8")
+    (tmp_path / "MEMORY.md").write_text("## Rules\n- **Deploys**: [runbook](deploy.md)\n", encoding="utf-8")
+    assert [c for _, _, c in cli._memory_facts(str(tmp_path / "MEMORY.md"))] == ["**Deploys**: [runbook](deploy.md)"]
+
+
+def test_a_one_word_prompt_gets_no_focus_lines():
+    con = _prose(
+        "auk.md", "---\ndescription: Auk\n---\n## A\nAuk runs the nightly export job.\n\n## B\nAuk owns billing.\n"
+    )
+    hits = search.search(con, "auk?", semantic=False)
+    search.focus(con, hits, "auk?")
+    con.close()
+    assert "  > " not in search.recall_block(hits)

@@ -413,9 +413,10 @@ _LINK = re.compile(r"^\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\
 
 
 _ANY_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\"]*?))(?:\s+\"[^\"]*\")?\s*\)")
-# a bold label right before the first link: "**Billing** - [x](x.md)". "Use pnpm, not npm: [setup](x.md)" is a rule
-_LABEL = re.compile(r"(?:\*\*[^*]+\*\*|__[^_]+__)\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
-_OWN_WORDS = 5  # per link, after the label: "[Rates](rates.md) (tiers), [Refunds](refunds.md)" still points
+# a bold label of 1-3 words right before the first link: "**Billing** - [x](x.md)"; "**Use pnpm, never npm** - [why](x.md)"
+# and "Use pnpm, not npm: [setup](x.md)" are rules
+_LABEL = re.compile(r"(?:\*\*\W*(?:\w+\W*){1,3}\*\*|__\W*(?:\w+\W*){1,3}__)\s*(?:[:\-\u2013\u2014]\s*)?(?=\[)")
+_OWN_WORDS = 3  # per link, after the label: "[Rates](rates.md) (tiers), [Refunds](refunds.md)" still points
 
 
 def _topic(target, topics):
@@ -424,13 +425,13 @@ def _topic(target, topics):
     return "/" not in name and "\\" not in name and name.lower() in {t.lower() for t in topics}
 
 
-def _index_entry(line, topics):
+def _index_entry(line, topics, rules=False):
     """A line that only points at the folder's topic files: "[Title](topic.md) - hook", or a label right before a list
-    of them, with at most a few words of its own per link."""
+    of them, with at most a few words of its own per link. Under a rules heading only the first: a rule is kept."""
     m = _LINK.match(line)
     if m and _topic(m[1] or m[2] or "", topics):
         return True
-    label = _LABEL.match(line)
+    label = not rules and _LABEL.match(line)
     rest = line[label.end() :] if label else ""
     links = [m[1] or m[2] or "" for m in _ANY_LINK.finditer(rest)]
     if not links or not all(_topic(x, topics) for x in links):
@@ -483,7 +484,7 @@ def _memory_facts(path):
                 out[-1] = (*out[-1][:2], f"{out[-1][2]} {line}")
             open_fact = prev
             continue
-        if _index_entry(line, topics):
+        if _index_entry(line, topics, bool(rule_level)):
             open_fact = "index"  # its wrapped lines go with it
             continue
         if nested or len(line) < 8 or line.startswith(("|", ">")):

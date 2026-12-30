@@ -473,6 +473,7 @@ FOCUS_NOTE = (
     "Lines marked > are picked for sharing words with the prompt, not because they answer it: unless a note states the"
     " answer outright, run a memory search before answering, or without a shell say you are not sure."
 )
+FOCUS_ROWS = 200
 FOCUS_MIN = 2  # asked words a line needs: one-word lines read as answers and stopped the lookup (59 real misses)
 
 
@@ -490,23 +491,25 @@ def focus(con, hits, prompt):
         if key in seen:
             h["focus"] = [(x, _focus_line(x, d, h["date"])) for x, d in seen[key]]
             continue
+        # ponytail: first FOCUS_ROWS pieces of a note; a journal of thousands of sections cost 600 ms. Scan by match if needed
         if h.get("card_id"):
             rows = con.execute(
-                "select body, date from chunks where card_id=? and current=1 and superseded=0 order by id",
+                f"select body, date from chunks where card_id=? and current=1 and superseded=0 order by id limit {FOCUS_ROWS}",
                 (h["card_id"],),
             )
         else:
             rows = con.execute(
                 "select body, date from chunks where path=? and card_id is null and current=1 and superseded=0"
-                " order by id",
+                f" order by id limit {FOCUS_ROWS}",
                 (h["path"],),
             )
         lines = {}
-        for b, d in rows:
+        for b, d in rows:  # a line said again later carries its newest date
             for x in (b or "").splitlines():
-                lines.setdefault(x.strip(), d)
+                x = x.strip()
+                lines[x] = max(lines.get(x) or "", d or "") or None
         scored = [(_matched(ts, x), i, x) for i, x in enumerate(lines) if len(x) >= 20]
-        best = sorted((s for s in scored if s[0] >= min(FOCUS_MIN, len(ts))), key=lambda s: (-s[0], s[1]))
+        best = sorted((s for s in scored if s[0] >= FOCUS_MIN), key=lambda s: (-s[0], s[1]))
         seen[key] = [(x, lines[x]) for _, _, x in best]
         h["focus"] = [(x, _focus_line(x, d, h["date"])) for x, d in seen[key]]
 
