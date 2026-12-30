@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0 - 2026-12-30
+
+From a benchmark of 59 real memory misses mined from real Claude and Codex session logs (2.6.1: 43 of 59 vs 38 for the native memory files; three runs each). No-model check on the same memory: the line that answers reaches the prompt in 34 of 59 cases, 2.6.1 in 23.
+
+- Recall adds, under each note it shows, the lines of that whole note (every section of a prose file, every piece of a card) that match the most prompt words, best first, round robin over the notes, up to 2000 chars. The answer often sat in a section that matched fewer words than the one search picked, since a file's description and title match all its sections alike.
+- `import --facts` skips MEMORY.md lines that only list topic-file links under a label (`**Billing** - [Rates](rates.md), [Refunds](refunds.md)`): 23 of 33 imported lines were such, and as pins they crowded session start down to 5 listed files (21 now).
+- The `vectors` extra pins `tokenizers<1`: 1.0 moved `encode` off `Tokenizer`, so the vector process failed to start and recall fell back to keywords.
+
 ## 2.6.1 - 2026-12-28
 
 From a second field-test run: 2.6.0 scored 17 of 22 against 20 for an organized MEMORY.md; this build scored 21 of 22, level with it (one run).
